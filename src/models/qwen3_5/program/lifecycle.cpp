@@ -40,6 +40,31 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& values, const Sequ
                                          plan.graph_probe ? moe::ResourcePurpose::GraphCalibration
                                                           : moe::ResourcePurpose::Execution);
     }
+#if NINFER_TARGET_V100
+    if (resources.replay_fold && !use_cuda_graph) {
+        device.bind_to_current_thread();
+        int least = 0, greatest = 0;
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        CUDA_CHECK(cudaStreamCreateWithPriority(&gdn_fold_stream_, cudaStreamNonBlocking, least));
+        CUDA_CHECK(cudaEventCreateWithFlags(&gdn_fold_ready_, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&gdn_fold_done_, cudaEventDisableTiming));
+        const std::size_t off_bytes = kMaximumConcurrency * sizeof(std::int64_t);
+        const std::size_t col_bytes = kMaximumConcurrency * sizeof(std::int32_t);
+        const auto align64          = [](std::size_t n) { return (n + 63U) & ~std::size_t(63U); };
+        const std::size_t dst_off   = align64(off_bytes);
+        const std::size_t col_off   = align64(dst_off + off_bytes);
+        gdn_fold_meta_              = DeviceBuffer(device.device(), col_off + align64(col_bytes));
+        auto* base                  = static_cast<std::byte*>(gdn_fold_meta_.data());
+        gdn_fold_source_offsets_    = Tensor({base, off_bytes, device.device()}, DType::I64,
+                                             {static_cast<std::int32_t>(kMaximumConcurrency)});
+        gdn_fold_destination_offsets_ =
+            Tensor({base + dst_off, off_bytes, device.device()}, DType::I64,
+                   {static_cast<std::int32_t>(kMaximumConcurrency)});
+        gdn_fold_accepted_columns_ =
+            Tensor({base + col_off, col_bytes, device.device()}, DType::I32,
+                   {static_cast<std::int32_t>(kMaximumConcurrency)});
+    }
+#endif
 }
 
 RankProgramImpl::~RankProgramImpl() {
@@ -47,10 +72,27 @@ RankProgramImpl::~RankProgramImpl() {
         drain();
     } catch (...) {
         device.bind_to_current_thread_noexcept();
+#if NINFER_TARGET_V100
+        if (gdn_fold_stream_) (void)cudaStreamSynchronize(gdn_fold_stream_);
+#endif
         (void)cudaStreamSynchronize(device.stream());
         (void)cudaStreamSynchronize(device.transfer_stream());
     }
+#if NINFER_TARGET_V100
+    device.bind_to_current_thread_noexcept();
+    if (gdn_fold_done_) (void)cudaEventDestroy(gdn_fold_done_);
+    if (gdn_fold_ready_) (void)cudaEventDestroy(gdn_fold_ready_);
+    if (gdn_fold_stream_) (void)cudaStreamDestroy(gdn_fold_stream_);
+#endif
 }
+
+#if NINFER_TARGET_V100
+void RankProgramImpl::wait_gdn_fold(cudaStream_t stream, bool clear_pending) {
+    if (!gdn_fold_pending_) return;
+    CUDA_CHECK(cudaStreamWaitEvent(stream, gdn_fold_done_, 0));
+    if (clear_pending) gdn_fold_pending_ = false;
+}
+#endif
 
 void RankProgramImpl::install_residencies(const ContextWork& work) {
     const auto vocabulary = static_cast<std::size_t>(parameters.profile->public_tokens);
@@ -99,6 +141,10 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
         context_operation =
             std::make_unique<ContextOperation>(ContextOperation{std::move(request), {}});
         context_operation->last_command = context_operation->request.command;
+#if NINFER_TARGET_V100
+        if (!context_operation->request.work.context.operations.empty())
+            wait_gdn_fold(device.transfer_stream(), false);
+#endif
         context_actions->submit(context_operation->request.work.context);
         install_residencies(std::get<ContextWork>(context_operation->request.work.operation));
         context_ready.record(device.transfer_stream());
@@ -106,6 +152,9 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
         if (compute) throw std::logic_error("Qwen3.5 compute frame is occupied");
         gpu_timer.begin();
         compute = std::make_unique<ComputeOperation>(std::move(request));
+#if NINFER_TARGET_V100
+        if (!compute->request.work.context.operations.empty()) wait_gdn_fold(device.stream());
+#endif
         compute_actions->submit(compute->request.work.context);
         initialize_inputs(*compute);
     }
@@ -171,6 +220,12 @@ void RankProgramImpl::drain() {
             throw std::runtime_error(std::string("Qwen3.5 stream drain: ") +
                                      cudaGetErrorString(status));
     };
+#if NINFER_TARGET_V100
+    if (gdn_fold_stream_) {
+        attempt([&] { wait_stream(gdn_fold_stream_); });
+        gdn_fold_pending_ = false;
+    }
+#endif
     attempt([&] { wait_stream(device.transfer_stream()); });
     attempt([&] { wait_stream(device.stream()); });
     compute.reset();

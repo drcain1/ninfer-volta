@@ -28,6 +28,9 @@ void RankProgramImpl::progress() {
         }
         if (graphs) graphs->cancel();
         if (resources.moe) resources.moe->cancel();
+#if NINFER_TARGET_V100
+        wait_gdn_fold(device.stream());
+#endif
         gpu_timer.record_retirement();
         compute_retired.record(device.stream());
         operation.stage = ComputeStage::Retiring;

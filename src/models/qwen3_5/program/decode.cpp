@@ -189,6 +189,9 @@ void RankProgramImpl::begin_target(ComputeOperation& operation) {
         }
     }
     resources.work.reset();
+#if NINFER_TARGET_V100
+    wait_gdn_fold(device.stream());
+#endif
     if (forward) prefill_timer.start();
     if (!forward) gpu_timer.begin_target();
     operation.text = std::make_unique<execution::TextRun>(

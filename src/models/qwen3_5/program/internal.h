@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "runtime/observability/gpu_timing.h"
 
 #include "ninfer/ops/kv_cache_append.h"
@@ -142,6 +143,9 @@ public:
     [[nodiscard]] const ComputeOperation& require_compute(runtime::ExecutionTicket) const;
     [[nodiscard]] ops::SamplingConfig sampling_config(const ExecutionRow&, const SamplingInput&,
                                                       std::size_t compact_row) const;
+#if NINFER_TARGET_V100
+    void wait_gdn_fold(cudaStream_t stream, bool clear_pending = true);
+#endif
 
     const execution::Parameters& parameters;
     DeviceContext& device;
@@ -173,6 +177,16 @@ public:
     std::optional<Graphs> graphs;
     std::optional<GraphMemorySummary> graph_memory;
     std::size_t workspace_lifetime_peak = 0;
+#if NINFER_TARGET_V100
+    cudaStream_t gdn_fold_stream_ = nullptr;
+    cudaEvent_t gdn_fold_ready_   = nullptr;
+    cudaEvent_t gdn_fold_done_    = nullptr;
+    bool gdn_fold_pending_        = false;
+    DeviceBuffer gdn_fold_meta_;
+    Tensor gdn_fold_source_offsets_;
+    Tensor gdn_fold_destination_offsets_;
+    Tensor gdn_fold_accepted_columns_;
+#endif
 };
 
 } // namespace ninfer::models::qwen3_5::detail

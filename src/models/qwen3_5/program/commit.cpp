@@ -34,6 +34,9 @@ void RankProgramImpl::launch_commit(ComputeOperation& operation) {
     if (device_work)
         CUDA_CHECK(cudaMemcpyAsync(frame.commit.data, frame.host_commit, sizeof(FrameCommit),
                                    cudaMemcpyHostToDevice, device.stream()));
+#if NINFER_TARGET_V100
+    bool async_gdn_fold = false;
+#endif
     if (decode) {
         const bool mtp_history =
             backend == SpeculativeBackend::Mtp && operation.speculative &&
@@ -51,11 +54,20 @@ void RankProgramImpl::launch_commit(ComputeOperation& operation) {
             else
                 execute_mtp_commit(operation.batch, mtp_history, count_tokens);
         } else {
-            if (operation.speculative)
-                resources.replay_fold->execute(
-                    frame.state_source_offsets.slice(0, 0, operation.batch),
-                    frame.commit_destination_offsets.slice(0, 0, operation.batch),
-                    frame.accepted_columns.slice(0, 0, operation.batch), device.execution_view());
+            if (operation.speculative) {
+#if NINFER_TARGET_V100
+                if (!graphs && gdn_fold_stream_ && value.context.operations.empty()) {
+                    async_gdn_fold = true;
+                } else
+#endif
+                {
+                    resources.replay_fold->execute(
+                        frame.state_source_offsets.slice(0, 0, operation.batch),
+                        frame.commit_destination_offsets.slice(0, 0, operation.batch),
+                        frame.accepted_columns.slice(0, 0, operation.batch),
+                        device.execution_view());
+                }
+            }
             const auto hidden = frame.decode_view(operation.width, operation.batch).hidden;
             ops::scatter_batch_columns(
                 hidden, frame.last_columns.slice(0, 0, operation.batch),
@@ -96,6 +108,9 @@ void RankProgramImpl::launch_commit(ComputeOperation& operation) {
     }
     if (compute_actions->occupied()) compute_actions->finish();
     if (!value.context.operations.empty()) {
+#if NINFER_TARGET_V100
+        wait_gdn_fold(device.stream());
+#endif
         compute_actions->submit(value.context);
         device_work = true;
     }
@@ -103,6 +118,33 @@ void RankProgramImpl::launch_commit(ComputeOperation& operation) {
         retire_compute();
         return;
     }
+#if NINFER_TARGET_V100
+    if (async_gdn_fold) {
+        wait_gdn_fold(device.stream());
+        const auto src = frame.state_source_offsets.slice(0, 0, operation.batch);
+        const auto dst = frame.commit_destination_offsets.slice(0, 0, operation.batch);
+        const auto col = frame.accepted_columns.slice(0, 0, operation.batch);
+        auto fold_src  = gdn_fold_source_offsets_.slice(0, 0, operation.batch);
+        auto fold_dst  = gdn_fold_destination_offsets_.slice(0, 0, operation.batch);
+        auto fold_col  = gdn_fold_accepted_columns_.slice(0, 0, operation.batch);
+        CUDA_CHECK(cudaMemcpyAsync(fold_src.data, src.data, src.bytes(), cudaMemcpyDeviceToDevice,
+                                   device.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(fold_dst.data, dst.data, dst.bytes(), cudaMemcpyDeviceToDevice,
+                                   device.stream()));
+        CUDA_CHECK(cudaMemcpyAsync(fold_col.data, col.data, col.bytes(), cudaMemcpyDeviceToDevice,
+                                   device.stream()));
+        CUDA_CHECK(cudaEventRecord(gdn_fold_ready_, device.stream()));
+        gpu_timer.record_retirement();
+        compute_retired.record(device.stream());
+        CUDA_CHECK(cudaStreamWaitEvent(gdn_fold_stream_, gdn_fold_ready_, 0));
+        resources.replay_fold->execute(fold_src, fold_dst, fold_col,
+                                       device.execution_view(gdn_fold_stream_));
+        CUDA_CHECK(cudaEventRecord(gdn_fold_done_, gdn_fold_stream_));
+        gdn_fold_pending_ = true;
+        operation.stage   = ComputeStage::Retiring;
+        return;
+    }
+#endif
     gpu_timer.record_retirement();
     compute_retired.record(device.stream());
     operation.stage = ComputeStage::Retiring;
