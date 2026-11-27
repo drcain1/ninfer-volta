@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear/kernels/q8/q8_geometry.h"
 #include "core/weight.h"
 #include "ops/linear/split/dispatch.h"
@@ -7,6 +8,9 @@
 #include "ops/linear/kernels/q8/q8_mma_launch.cuh"
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/kernels/q8/q8_sliced_k_launch.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/linear/kernels/volta/q8_qpn.cuh"
+#endif
 
 #include <array>
 #include <cstddef>
@@ -81,6 +85,15 @@ void launch_small_band(const Tensor& x, const Weight& weight, std::span<const Te
 void launch_split(const Tensor& x, Weights weights, std::span<const Tensor> out, MemoryArena*,
                   cudaStream_t stream) {
     const auto& w = weights.first;
+#if NINFER_TARGET_V100
+    if (x.ne[1] <= 16) {
+        const Output output{static_cast<__nv_bfloat16*>(out[0].data),
+                            static_cast<__nv_bfloat16*>(out[1].data),
+                            static_cast<__nv_bfloat16*>(out[2].data)};
+        launch_volta_q8_qpn<false>(x, w, output, LinearIdentityEpilogue{}, stream);
+        return;
+    }
+#endif
     if (x.ne[1] <= 48) return launch_small_band(x, w, out, stream);
     if (x.ne[1] <= 63)
         return launch_mma<Q8A16MmaSchedule<16, 64, 128, 16, 16, 1, 1>>(x, w, out, stream);

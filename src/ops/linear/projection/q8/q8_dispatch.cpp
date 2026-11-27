@@ -11,7 +11,7 @@ namespace ninfer::ops::detail {
 Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy) {
     if (!valid_linear_policy(policy)) throw std::invalid_argument("q8 linear: unsupported policy");
 #if NINFER_TARGET_V100
-    if (t > 4 && t <= 8) {
+    if (t >= 1 && t <= 16) {
         (void)select_q8_a16_launch(n, k, t);
         return launch_q8_volta_eight_tokens;
     }

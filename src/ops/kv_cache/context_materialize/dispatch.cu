@@ -1,7 +1,11 @@
+#include "core/platform.h"
 #include "ops/kv_cache/context_materialize/dispatch.h"
 #include "ops/common/host/launch.h"
 #include "ops/common/host/operands.h"
 #include "ops/kv_cache/context_materialize/projection.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/kv_cache/context_materialize/volta.cuh"
+#endif
 
 namespace ninfer::ops::detail::context_kv {
 namespace {
@@ -84,6 +88,21 @@ constexpr ContextKVMaterializeImplementation implementation() {
     return {launch_materialize<Projection, KeyPost>, KeyPost};
 }
 
+#if NINFER_TARGET_V100
+template <int Tiles>
+void launch_volta_qpn(const Tensor& x, const Tensor& positions, const Tensor& counts,
+                      const Tensor& offsets, DeviceLayers layers,
+                      ContextKVMaterializeExecutionEnvelope envelope, const Tensor& scratch,
+                      cudaStream_t stream) {
+    context_kv_volta_qpn_kernel<Tiles><<<dim3(kRows / 32, 1, 2 * kLayers), 128, 0, stream>>>(
+        static_cast<const __nv_bfloat16*>(x.data), static_cast<const int*>(positions.data),
+        static_cast<const int*>(counts.data), static_cast<const std::int64_t*>(offsets.data),
+        layers, static_cast<float*>(scratch.data), x.ne[1], x.ne[2], envelope.min_count,
+        envelope.max_count);
+    CUDA_CHECK(cudaGetLastError());
+}
+#endif
+
 } // namespace
 } // namespace ninfer::ops::detail::context_kv
 
@@ -91,6 +110,10 @@ namespace ninfer::ops::detail {
 
 ContextKVMaterializeImplementation select_context_kv_materialize(std::int32_t columns) {
     using namespace context_kv;
+#if NINFER_TARGET_V100
+    if (columns <= 8) return implementation<launch_volta_qpn<1>, true>();
+    if (columns <= 16) return implementation<launch_volta_qpn<2>, true>();
+#endif
     if (columns <= 16) return implementation<launch_grouped<16>, true>();
     if (columns <= 24) return implementation<launch_grouped<24>, true>();
     if (columns <= 32) return implementation<launch_grouped<16>, true>();

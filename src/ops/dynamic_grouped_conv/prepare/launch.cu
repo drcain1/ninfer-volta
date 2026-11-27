@@ -4,6 +4,11 @@
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/mma.cuh"
 
+#include "core/platform.h"
+#if NINFER_TARGET_V100
+#    include "ops/dynamic_grouped_conv/prepare/volta.cuh"
+#endif
+
 #include <cuda_bf16.h>
 #include <stdexcept>
 
@@ -165,6 +170,16 @@ void launch_reduce(Projection projection, const Tensor& base, const float* parti
 
 void launch_projection(Projection projection, const Tensor& input, const Weight& weight,
                        float* partial, cudaStream_t stream) {
+#if NINFER_TARGET_V100
+    if (projection.splits == 1) {
+        const int tokens = input.ne[1] * input.ne[2];
+        volta_control_projection<<<kCoefficientRows / 8, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(weight.qdata),
+            static_cast<const __nv_bfloat16*>(input.data), partial, tokens);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+#endif
     if (projection.rows == 16 && projection.splits == 8) {
         switch (projection.columns) {
         case 8:

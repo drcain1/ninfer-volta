@@ -1,9 +1,14 @@
+#include "core/platform.h"
 #include "ops/linear/swiglu/q8/launch.cuh"
 #include "ops/linear/kernels/q8/q8_instances.cuh"
 #include "ops/linear/kernels/q8/q8_geometry.h"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/common/cuda/reduce.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/linear/kernels/volta/q8_qpn.cuh"
+#    include "ops/linear/swiglu/paired_output.cuh"
+#endif
 
 #include <array>
 #include <utility>
@@ -14,6 +19,14 @@ using Geometry                       = Q8LinearGeometry<34816, 5120>;
 constexpr std::int32_t kIntermediate = Geometry::kOutputRows / 2;
 constexpr std::int32_t kLastSmallT   = 40;
 using Launch = void (*)(const Tensor&, const Weight&, Tensor&, cudaStream_t);
+
+#if NINFER_TARGET_V100
+void launch_volta_swiglu(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    launch_volta_q8_qpn<true>(
+        x, weight, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), kIntermediate},
+        SwiGluPairEpilogue{}, stream);
+}
+#endif
 
 template <int Capacity>
 void launch_tile(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
@@ -43,6 +56,9 @@ constexpr auto kLaunchers = make_launchers(std::make_index_sequence<kLastSmallT 
 } // namespace
 
 LinearSwiGluLaunch select_q8_swiglu_n34816_k5120(int tokens) {
+#if NINFER_TARGET_V100
+    if (tokens <= 16) return launch_volta_swiglu;
+#endif
     if (tokens <= 40) return kLaunchers[(tokens - 1) / 8];
     if (tokens <= 63) return launch_q8_swiglu_mma<Q8A16MmaSchedule<32, 64, 128, 16, 16, 1, 3>>;
     if (tokens <= 64) return launch_q8_swiglu_mma<Q8A16MmaSchedule<64, 64, 128, 32, 16, 1, 2>>;

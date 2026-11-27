@@ -6,6 +6,10 @@
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/kernels/q8/q8_sliced_k_launch.cuh"
 #include <cuda_bf16.h>
+#include "core/platform.h"
+#if NINFER_TARGET_V100
+#    include "ops/linear/projection/q8/v100/small.h"
+#endif
 #include <array>
 #include <utility>
 
@@ -79,6 +83,12 @@ void launch(Plan plan, const Tensor& x, const Weight& weight, const Tensor& base
     Tensor result     = projected.view({kHidden, tokens});
     switch (plan.projection) {
     case Projection::TiledMma: {
+#if NINFER_TARGET_V100
+        if (tokens <= 16) {
+            launch_q8_volta_eight_tokens(flat, weight, result, stream);
+            break;
+        }
+#endif
         const auto& launchers = x.ne[0] == 4096 ? k4096 : k17408;
         launchers[plan.tile_index](flat, weight, result, stream);
         break;

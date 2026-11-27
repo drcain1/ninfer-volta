@@ -1,8 +1,12 @@
+#include "core/platform.h"
 #include "ops/softmax_attention/sliding_window/launch.h"
 
 #include "core/device.h"
 #include "ops/common/host/operands.h"
 #include "ops/softmax_attention/kernels/context_query/cyclic.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/softmax_attention/sliding_window/volta.cuh"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -62,13 +66,33 @@ void launch_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
         throw std::invalid_argument("sliding_window_attention: inconsistent plan");
     dispatch_tokens(plan.tokens, [&]<int Tokens, int Warps>() {
         constexpr int KeyBlock = 32;
-        constexpr std::size_t SmemBytes =
-            2u * KeyBlock * kContextQueryHeadDim * sizeof(__nv_bfloat16);
         if (plan.warps != Warps)
             throw std::invalid_argument("sliding_window_attention: inconsistent query layout");
         // Window determines visibility and ring addressing, not the MMA storage layout.
         const auto partial = [&]<bool Direct>() {
             const dim3 grid(kContextQueryKVHeads, Direct ? 1 : plan.split_capacity, q.ne[3]);
+#if NINFER_TARGET_V100
+            constexpr int VoltaWarps        = sliding_window_volta_gqa_warps<Tokens>();
+            constexpr std::size_t VoltaSmem = sliding_window_volta_gqa_smem_bytes<Tokens>();
+            sliding_window_attention_volta_gqa_kernel<Tokens, Direct>
+                <<<grid, VoltaWarps * 32, VoltaSmem, stream>>>(
+                    static_cast<const __nv_bfloat16*>(q.data),
+                    static_cast<const __nv_bfloat16*>(query_k.data),
+                    static_cast<const __nv_bfloat16*>(query_v.data),
+                    static_cast<const std::int32_t*>(positions.data),
+                    static_cast<const std::int32_t*>(valid_columns.data),
+                    static_cast<const std::int64_t*>(context.k.records.byte_offsets.data),
+                    static_cast<const std::int64_t*>(context.v.records.byte_offsets.data),
+                    common::operand::state_field_base<const __nv_bfloat16>(context.k),
+                    common::operand::state_field_base<const __half>(context.v),
+                    static_cast<int>(context.padded_capacity), plan.window - 1, plan.max_context,
+                    Direct ? 1 : plan.split_capacity, scale, static_cast<float*>(partial_acc.data),
+                    static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
+                    static_cast<__nv_bfloat16*>(out.data));
+            CUDA_CHECK(cudaGetLastError());
+#else
+            constexpr std::size_t SmemBytes =
+                2u * KeyBlock * kContextQueryHeadDim * sizeof(__nv_bfloat16);
             sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, Direct>
                 <<<grid, Warps * 32, SmemBytes, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
@@ -85,6 +109,7 @@ void launch_sliding_window_attention(const Tensor& q, const Tensor& query_k, con
                     static_cast<float*>(partial_m.data), static_cast<float*>(partial_l.data),
                     static_cast<__nv_bfloat16*>(out.data));
             CUDA_CHECK(cudaGetLastError());
+#endif
         };
         if (direct) {
             partial.template operator()<true>();

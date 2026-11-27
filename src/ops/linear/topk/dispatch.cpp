@@ -1,5 +1,7 @@
 #include "ops/linear/topk/dispatch.h"
 
+#include "core/platform.h"
+
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
@@ -31,6 +33,9 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
         if (columns <= 24) return {select_topk_fp8_n248320_k5120_sliced(columns), 128};
         return select_topk_fp8_n248320_k5120_mma(columns);
     case LinearTopKProfile::Q4Mapped:
+#if NINFER_TARGET_V100
+        if (columns <= 16) return {launch_topk_q4_volta_small, 32};
+#endif
         if (columns <= 16) return {select_topk_q4_n131072_k5120_sliced(columns), 16};
         return select_topk_q4_n131072_k5120_mma(columns);
     }

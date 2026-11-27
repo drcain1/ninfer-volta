@@ -10,3 +10,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n248320_k5120/mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n248320_k5120/sliced.cu"
 )
+
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/q4/v100/small.cu")
+endif()
