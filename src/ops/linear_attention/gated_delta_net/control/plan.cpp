@@ -73,10 +73,18 @@ NormPlan select_norm_plan(Geometry geometry, std::int32_t columns) {
             break;
         }
     if (geometry.input_rows == 5120 && columns <= 42) {
+#if NINFER_TARGET_V100
+        if (columns <= 2) return {NormKernel::Simt, {}, {}, 1, 512};
+        if (columns <= 4) return {NormKernel::Simt, {}, {}, 2, 320};
+        if (columns <= 16) return {NormKernel::Simt, {}, {}, 4, 320};
+        if (columns <= 28) return {NormKernel::Simt, {}, {}, 2, 256};
+        return {NormKernel::Simt, {}, {}, 4, 256};
+#else
         if (columns <= 2) return {NormKernel::Simt, {}, {}, 1, 512};
         if (columns <= 14) return {NormKernel::Simt, {}, {}, 2, 512};
         if (columns <= 28) return {NormKernel::Simt, {}, {}, 2, 256};
         return {NormKernel::Simt, {}, {}, 4, 256};
+#endif
     }
     if (geometry.input_rows == 2048 && columns <= 16) {
         const int capacity = columns <= 6 ? 6 : columns <= 8 ? 8 : columns <= 12 ? 12 : 16;

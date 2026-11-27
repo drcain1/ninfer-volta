@@ -1,0 +1,637 @@
+#include "ninfer/ops/volta_fused.h"
+
+#include "core/device.h"
+#include "ops/common/cuda/memory.cuh"
+#include "ops/common/cuda/reduce.cuh"
+#include "ops/common/numeric/convert.cuh"
+#include "ops/common/numeric/math.cuh"
+#include "ops/linear/kernels/volta/prepared_qpn.cuh"
+#include "ops/linear_attention/gated_delta_net/input_conv/projected_conv.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <cstdint>
+#include <stdexcept>
+#include <variant>
+
+namespace ninfer::ops {
+namespace {
+
+using namespace detail;
+
+template <int Count>
+struct GmSegmentedOutput {
+    __nv_bfloat16* d0 = nullptr;
+    __nv_bfloat16* d1 = nullptr;
+    __nv_bfloat16* d2 = nullptr;
+    __nv_bfloat16* d3 = nullptr;
+    int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+
+    __device__ __forceinline__ void store(int row, int token, float value) const {
+        if (row < r0) {
+            d0[std::int64_t(token) * r0 + row] = __float2bfloat16_rn(value);
+            return;
+        }
+        row -= r0;
+        if constexpr (Count >= 2) {
+            if (row < r1) {
+                d1[std::int64_t(token) * r1 + row] = __float2bfloat16_rn(value);
+                return;
+            }
+            row -= r1;
+        }
+        if constexpr (Count >= 3) {
+            if (row < r2) {
+                d2[std::int64_t(token) * r2 + row] = __float2bfloat16_rn(value);
+                return;
+            }
+            row -= r2;
+        }
+        if constexpr (Count >= 4) {
+            if (row < r3) {
+                d3[std::int64_t(token) * r3 + row] = __float2bfloat16_rn(value);
+            }
+        }
+    }
+};
+
+template <int Tiles>
+struct GmHalfOutput {
+    half* gm;
+
+    __device__ __forceinline__ void store(int row, int token, float value) const {
+        const int group        = row >> 4;
+        const int khalf        = (row >> 3) & 1;
+        const int sub          = row & 7;
+        const int tile         = token >> 3;
+        const int r            = token & 7;
+        const std::int64_t idx = (((std::int64_t(group) * Tiles + tile) * 2 + khalf) * 8 + r) * 8 +
+                                 sub;
+        gm[idx] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(value)));
+    }
+
+    __device__ __forceinline__ void store_zero(int row, int token) const {
+        const int group        = row >> 4;
+        const int khalf        = (row >> 3) & 1;
+        const int sub          = row & 7;
+        const int tile         = token >> 3;
+        const int r            = token & 7;
+        const std::int64_t idx = (((std::int64_t(group) * Tiles + tile) * 2 + khalf) * 8 + r) * 8 +
+                                 sub;
+        gm[idx] = __ushort_as_half(0);
+    }
+};
+
+struct GmSwiGluPairEpilogue {
+    template <class Output>
+    __device__ __forceinline__ void apply_pair(const Output& output, int row, int token, float gate,
+                                               float up) const {
+        output.store(row, token, common::silu(gate) * up);
+    }
+};
+
+template <int Tiles>
+__launch_bounds__(640, 2) __global__
+    void rmsnorm_offset_d5120_to_gm_kernel(const __nv_bfloat16* __restrict__ x,
+                                           const __nv_bfloat16* __restrict__ weight,
+                                           uint4* __restrict__ out_gm, int tokens, float eps) {
+    constexpr int kBlock = 640;
+    constexpr int kWarps = kBlock / 32;
+    const int row        = static_cast<int>(blockIdx.x);
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int tile       = row >> 3;
+    const int r          = row & 7;
+    const int group      = tid >> 1;
+    const int khalf      = tid & 1;
+    const std::int64_t vec =
+        ((static_cast<std::int64_t>(group) * Tiles + tile) * 2 + khalf) * 8 + r;
+    if (row >= tokens) {
+        out_gm[vec] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+
+    const uint4 xv =
+        __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(row) * 5120) + tid);
+    const uint4 wv = __ldg(reinterpret_cast<const uint4*>(weight) + tid);
+    const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+    float sum      = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 xf = __bfloat1622float2(xp[j]);
+        sum += xf.x * xf.x + xf.y * xf.y;
+    }
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    sum            = common::warp_reduce_sum(sum);
+    __shared__ float warp_sums[kWarps];
+    __shared__ float inv_shared;
+    if (lane == 0) warp_sums[warp] = sum;
+    __syncthreads();
+    if (warp == 0) {
+        float wsum = lane < kWarps ? warp_sums[lane] : 0.0f;
+        wsum       = common::warp_reduce_sum(wsum);
+        if (lane == 0) inv_shared = rsqrtf(wsum * (1.0f / 5120.0f) + eps);
+    }
+    __syncthreads();
+    const float inv = inv_shared;
+
+    const auto* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    uint4 packed;
+    auto* dst = reinterpret_cast<half2*>(&packed);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 xf         = __bfloat1622float2(xp[j]);
+        const float2 wf         = __bfloat1622float2(wp[j]);
+        const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * inv * (wf.x + 1.0f),
+                                                        xf.y * inv * (wf.y + 1.0f));
+        dst[j]                  = __float22half2_rn(__bfloat1622float2(bf));
+    }
+    out_gm[vec] = packed;
+}
+
+template <int Tiles>
+__launch_bounds__(256) __global__
+    void sigmoid_mul_to_gm_kernel(const uint4* __restrict__ gate, const uint4* __restrict__ x,
+                                  uint4* __restrict__ out_gm, int k_vecs, int tokens) {
+    const int row  = static_cast<int>(blockIdx.x);
+    const int tile = row >> 3;
+    const int r    = row & 7;
+    if (row >= tokens) {
+        for (int v = static_cast<int>(threadIdx.x); v < k_vecs; v += 256) {
+            const int group = v >> 1;
+            const int khalf = v & 1;
+            const std::int64_t dst =
+                ((static_cast<std::int64_t>(group) * Tiles + tile) * 2 + khalf) * 8 + r;
+            out_gm[dst] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        return;
+    }
+    const std::int64_t row_base = static_cast<std::int64_t>(row) * k_vecs;
+    for (int v = static_cast<int>(threadIdx.x); v < k_vecs; v += 256) {
+        const uint4 gv = __ldg(gate + row_base + v);
+        const uint4 xv = __ldg(x + row_base + v);
+        const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
+        const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        uint4 packed;
+        auto* dst = reinterpret_cast<half2*>(&packed);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 xf         = __bfloat1622float2(xp[j]);
+            const float2 gf         = __bfloat1622float2(gp[j]);
+            const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * common::sigmoid(gf.x),
+                                                            xf.y * common::sigmoid(gf.y));
+            dst[j]                  = __float22half2_rn(__bfloat1622float2(bf));
+        }
+        const int group = v >> 1;
+        const int khalf = v & 1;
+        const std::int64_t out_idx =
+            ((static_cast<std::int64_t>(group) * Tiles + tile) * 2 + khalf) * 8 + r;
+        out_gm[out_idx] = packed;
+    }
+}
+
+template <int Tiles>
+__launch_bounds__(128) __global__
+    void silu_gated_rmsnorm_d128_to_gm_kernel(const __nv_bfloat162* __restrict__ o,
+                                              const __nv_bfloat162* __restrict__ weight,
+                                              const __nv_bfloat162* __restrict__ z,
+                                              half* __restrict__ out_gm, int heads, int tokens,
+                                              float eps) {
+    constexpr int kWarpsPerBlock = 4;
+    const int lane               = static_cast<int>(threadIdx.x) & 31;
+    const int warp               = static_cast<int>(threadIdx.x) >> 5;
+    const int flat_row           = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp;
+    const int total_rows         = Tiles * 8 * heads;
+    if (flat_row >= total_rows) return;
+    const int token = flat_row / heads;
+    const int head  = flat_row - token * heads;
+    const int tile  = token >> 3;
+    const int r     = token & 7;
+
+    auto write_pair = [&](int local_d, half2 val) {
+        const int chan  = head * 128 + local_d;
+        const int group = chan >> 4;
+        const int khalf = (chan >> 3) & 1;
+        const int sub   = chan & 7;
+        const std::int64_t off =
+            (((static_cast<std::int64_t>(group) * Tiles + tile) * 2 + khalf) * 8 + r) * 8 + sub;
+        *reinterpret_cast<half2*>(out_gm + off) = val;
+    };
+
+    if (token >= tokens) {
+        const half2 zero = __half2half2(__ushort_as_half(0));
+        write_pair(lane * 2, zero);
+        write_pair(lane * 2 + 64, zero);
+        return;
+    }
+
+    const std::int64_t row_base = static_cast<std::int64_t>(flat_row) * 64;
+    const float2 x0             = __bfloat1622float2(o[row_base + lane]);
+    const float2 x1             = __bfloat1622float2(o[row_base + lane + 32]);
+    float sum                   = x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y;
+    sum                         = common::warp_reduce_sum(sum);
+    float inv                   = lane == 0 ? rsqrtf(sum * (1.0f / 128.0f) + eps) : 0.0f;
+    inv                         = __shfl_sync(common::kFullWarpMask, inv, 0);
+
+    const float2 w0 = __bfloat1622float2(weight[lane]);
+    const float2 w1 = __bfloat1622float2(weight[lane + 32]);
+    const float2 z0 = __bfloat1622float2(z[row_base + lane]);
+    const float2 z1 = __bfloat1622float2(z[row_base + lane + 32]);
+
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0.x * inv * w0.x * common::silu(z0.x),
+                                                    x0.y * inv * w0.y * common::silu(z0.y));
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(x1.x * inv * w1.x * common::silu(z1.x),
+                                                    x1.y * inv * w1.y * common::silu(z1.y));
+    write_pair(lane * 2, __float22half2_rn(__bfloat1622float2(b0)));
+    write_pair(lane * 2 + 64, __float22half2_rn(__bfloat1622float2(b1)));
+}
+
+// High-occupancy pre-unpacked GDN norm + a/b control projection emitting GroupMajor FP16.
+template <int Tiles, int Tile, int Threads>
+__global__ __launch_bounds__(Threads) void gdn_norm_control_to_gm_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ nw,
+    const __nv_bfloat16* __restrict__ aw, const __nv_bfloat16* __restrict__ bw,
+    const float* __restrict__ alog, const float* __restrict__ bias, uint4* __restrict__ out_gm,
+    float* __restrict__ g, float* __restrict__ beta, int tokens, float eps) {
+    constexpr int D = 5120, H = 48, Warps = Threads / 32;
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+    const int head  = static_cast<int>(blockIdx.x);
+    const int first = static_cast<int>(blockIdx.y) * Tile;
+
+    float aa[Tile]{}, bb[Tile]{}, ss[Tile]{};
+    const int active_tile = max(0, min(Tile, tokens - first));
+    if (active_tile > 0) {
+        for (int base = tid * 8; base < D; base += Threads * 8) {
+            const int4 av  = common::load_vec<int4>(aw + std::int64_t(head) * D + base);
+            const int4 bv  = common::load_vec<int4>(bw + std::int64_t(head) * D + base);
+            const int4 nv  = common::load_vec<int4>(nw + base);
+            const auto* ap = reinterpret_cast<const unsigned*>(&av);
+            const auto* bp = reinterpret_cast<const unsigned*>(&bv);
+            const auto* np = reinterpret_cast<const unsigned*>(&nv);
+            // Pre-unpack a, b, and (1 + n) once across all Tile tokens.
+            float2 a_f[4], b_f[4], n_f[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                a_f[p]     = common::bf16x2_bits_to_float2(ap[p]);
+                b_f[p]     = common::bf16x2_bits_to_float2(bp[p]);
+                const float2 n = common::bf16x2_bits_to_float2(np[p]);
+                n_f[p]     = make_float2(1.0f + n.x, 1.0f + n.y);
+            }
+#pragma unroll
+            for (int t = 0; t < Tile; ++t) {
+                if (t >= active_tile) continue;
+                const int4 xv  = common::load_vec<int4>(x + std::int64_t(first + t) * D + base);
+                const auto* xp = reinterpret_cast<const unsigned*>(&xv);
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 v = common::bf16x2_bits_to_float2(xp[p]);
+                    const float z0 = v.x * n_f[p].x;
+                    const float z1 = v.y * n_f[p].y;
+                    aa[t]          = fmaf(a_f[p].x, z0, aa[t]);
+                    aa[t]          = fmaf(a_f[p].y, z1, aa[t]);
+                    bb[t]          = fmaf(b_f[p].x, z0, bb[t]);
+                    bb[t]          = fmaf(b_f[p].y, z1, bb[t]);
+                    ss[t]          = fmaf(v.x, v.x, ss[t]);
+                    ss[t]          = fmaf(v.y, v.y, ss[t]);
+                }
+            }
+        }
+    }
+
+    __shared__ float partial[3][Tile][Warps], inverse[Tile];
+#pragma unroll
+    for (int t = 0; t < Tile; ++t) {
+        aa[t] = common::warp_reduce_sum(aa[t]);
+        bb[t] = common::warp_reduce_sum(bb[t]);
+        ss[t] = common::warp_reduce_sum(ss[t]);
+        if (lane == 0) {
+            partial[0][t][warp] = aa[t];
+            partial[1][t][warp] = bb[t];
+            partial[2][t][warp] = ss[t];
+        }
+    }
+    __syncthreads();
+    if (tid < Tile) {
+        float a = 0.0f, b = 0.0f, s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < Warps; ++w) {
+            a += partial[0][tid][w];
+            b += partial[1][tid][w];
+            s += partial[2][tid][w];
+        }
+        const float inv = rsqrtf(s * (1.0f / 5120.0f) + eps);
+        inverse[tid]    = inv;
+        if (first + tid < tokens) {
+            const auto i = std::int64_t(first + tid) * H + head;
+            g[i]         = -expf(alog[head]) * common::softplus(a * inv + bias[head]);
+            beta[i]      = common::sigmoid(b * inv);
+        }
+    }
+    __syncthreads();
+
+    // Disjoint 8-element uint4 slices across the 48 heads (640 vectors total -> 14 vectors/head).
+    constexpr int kVecsTotal   = D / 8; // 640
+    constexpr int kVecsPerHead = (kVecsTotal + H - 1) / H; // 14
+    if (tid < kVecsPerHead) {
+        const int v = head * kVecsPerHead + tid;
+        if (v < kVecsTotal) {
+            const int group = v >> 1;
+            const int khalf = v & 1;
+            const uint4 nv  = __ldg(reinterpret_cast<const uint4*>(nw) + v);
+            const auto* np  = reinterpret_cast<const __nv_bfloat162*>(&nv);
+            float2 n_f[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 n = __bfloat1622float2(np[j]);
+                n_f[j]         = make_float2(1.0f + n.x, 1.0f + n.y);
+            }
+#pragma unroll
+            for (int t = 0; t < Tile; ++t) {
+                const int row = first + t;
+                if (row >= Tiles * 8) continue;
+                const int tile = row >> 3;
+                const int r    = row & 7;
+                const std::int64_t dst =
+                    ((static_cast<std::int64_t>(group) * Tiles + tile) * 2 + khalf) * 8 + r;
+                if (row >= tokens) {
+                    out_gm[dst] = make_uint4(0u, 0u, 0u, 0u);
+                } else {
+                    const uint4 xv =
+                        __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(row) * D) + v);
+                    const auto* xp  = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    const float inv = inverse[t];
+                    uint4 packed;
+                    auto* hdst = reinterpret_cast<half2*>(&packed);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 xf         = __bfloat1622float2(xp[j]);
+                        const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * inv * n_f[j].x,
+                                                                        xf.y * inv * n_f[j].y);
+                        hdst[j]                 = __float22half2_rn(__bfloat1622float2(bf));
+                    }
+                    out_gm[dst] = packed;
+                }
+            }
+        }
+    }
+}
+
+template <int Tiles, int Warps, bool Paired, class Operands, class Output, class Epilogue>
+void launch_gm_kernel(Operands p, const uint4* gm_u4, Output output, Epilogue epilogue,
+                      cudaStream_t stream) {
+    volta_gm_qpn<Tiles, Warps, 1, Paired>
+        <<<static_cast<unsigned>((p.rows + 31) / 32), Warps * 32, 0, stream>>>(p, gm_u4, output,
+                                                                               epilogue);
+}
+
+template <int Tiles, bool Paired, class Operands, class Output, class Epilogue>
+void dispatch_gm_tiles(Operands p, const uint4* gm_u4, Output output, Epilogue epilogue,
+                       cudaStream_t stream) {
+    if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) {
+        if constexpr (Tiles == 1) {
+            if (p.k == 6144)
+                launch_gm_kernel<1, 16, Paired>(p, gm_u4, output, epilogue, stream);
+            else if (p.rows <= 34816)
+                launch_gm_kernel<1, 8, Paired>(p, gm_u4, output, epilogue, stream);
+            else
+                launch_gm_kernel<1, 4, Paired>(p, gm_u4, output, epilogue, stream);
+        } else {
+            if (p.rows <= 34816)
+                launch_gm_kernel<2, 8, Paired>(p, gm_u4, output, epilogue, stream);
+            else
+                launch_gm_kernel<2, 4, Paired>(p, gm_u4, output, epilogue, stream);
+        }
+    } else {
+        launch_gm_kernel<Tiles, 8, Paired>(p, gm_u4, output, epilogue, stream);
+    }
+}
+
+template <bool Paired, class Output, class Epilogue>
+void launch_gm_linear(const void* gm_x, int k, int tokens, const Weight& w, Output output,
+                      Epilogue epilogue, cudaStream_t stream) {
+    const auto* gm_u4 = static_cast<const uint4*>(gm_x);
+    if (w.qtype == QType::NVFP4) {
+        VoltaPackedNvfp4 op{};
+        op.codes  = static_cast<const std::uint8_t*>(w.qdata);
+        op.scales = static_cast<const std::uint8_t*>(w.scales);
+        op.rows   = w.n;
+        op.k      = k;
+        op.tokens = tokens;
+        op.alpha  = 1.0f / w.weight_scale_divisor;
+        if (tokens <= 8)
+            dispatch_gm_tiles<1, Paired>(op, gm_u4, output, epilogue, stream);
+        else
+            dispatch_gm_tiles<2, Paired>(op, gm_u4, output, epilogue, stream);
+    } else {
+        VoltaPackedFp8 op{};
+        op.codes  = static_cast<const std::uint8_t*>(w.qdata);
+        op.scales = static_cast<const __nv_bfloat16*>(w.scales);
+        op.rows   = w.n;
+        op.k      = k;
+        op.tokens = tokens;
+        if (tokens <= 8)
+            dispatch_gm_tiles<1, Paired>(op, gm_u4, output, epilogue, stream);
+        else
+            dispatch_gm_tiles<2, Paired>(op, gm_u4, output, epilogue, stream);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void volta_rmsnorm_offset_to_gm(const Tensor& x, const Tensor& weight, float eps, void* out_gm,
+                                CudaExecutionView execution) {
+    const int tokens = x.ne[1];
+    auto* dst        = static_cast<uint4*>(out_gm);
+    if (tokens <= 8) {
+        rmsnorm_offset_d5120_to_gm_kernel<1><<<8, 640, 0, execution.stream()>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(weight.data), dst, tokens, eps);
+    } else {
+        rmsnorm_offset_d5120_to_gm_kernel<2><<<16, 640, 0, execution.stream()>>>(
+            static_cast<const __nv_bfloat16*>(x.data),
+            static_cast<const __nv_bfloat16*>(weight.data), dst, tokens, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void volta_sigmoid_mul_to_gm(const Tensor& gate, const Tensor& x, void* out_gm,
+                             CudaExecutionView execution) {
+    const int k_vecs = static_cast<int>(x.ne[0] * x.ne[1]) / 8;
+    const int tokens = x.ne[2];
+    auto* dst        = static_cast<uint4*>(out_gm);
+    if (tokens <= 8) {
+        sigmoid_mul_to_gm_kernel<1><<<8, 256, 0, execution.stream()>>>(
+            static_cast<const uint4*>(gate.data), static_cast<const uint4*>(x.data), dst, k_vecs,
+            tokens);
+    } else {
+        sigmoid_mul_to_gm_kernel<2><<<16, 256, 0, execution.stream()>>>(
+            static_cast<const uint4*>(gate.data), static_cast<const uint4*>(x.data), dst, k_vecs,
+            tokens);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void volta_silu_gated_rmsnorm_to_gm(const Tensor& o, const Tensor& weight, const Tensor& z,
+                                    float eps, void* out_gm, CudaExecutionView execution) {
+    const int heads  = o.ne[1];
+    const int tokens = o.ne[2];
+    auto* dst        = static_cast<half*>(out_gm);
+    if (tokens <= 8) {
+        const unsigned blocks = static_cast<unsigned>((8 * heads + 3) / 4);
+        silu_gated_rmsnorm_d128_to_gm_kernel<1><<<blocks, 128, 0, execution.stream()>>>(
+            static_cast<const __nv_bfloat162*>(o.data),
+            static_cast<const __nv_bfloat162*>(weight.data),
+            static_cast<const __nv_bfloat162*>(z.data), dst, heads, tokens, eps);
+    } else {
+        const unsigned blocks = static_cast<unsigned>((16 * heads + 3) / 4);
+        silu_gated_rmsnorm_d128_to_gm_kernel<2><<<blocks, 128, 0, execution.stream()>>>(
+            static_cast<const __nv_bfloat162*>(o.data),
+            static_cast<const __nv_bfloat162*>(weight.data),
+            static_cast<const __nv_bfloat162*>(z.data), dst, heads, tokens, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void volta_gdn_norm_control_to_gm(const Tensor& residual, const Tensor& norm_weight, float eps,
+                                  const ProjectionWeights& control, const Tensor& a_log,
+                                  const Tensor& dt_bias, void* out_gm, Tensor& g, Tensor& beta,
+                                  CudaExecutionView execution) {
+    const __nv_bfloat16* aw = nullptr;
+    const __nv_bfloat16* bw = nullptr;
+    if (const auto* single = std::get_if<SingleProjectionWeight>(&control)) {
+        aw = static_cast<const __nv_bfloat16*>(single->weight.qdata);
+        bw = aw + std::int64_t(48) * 5120;
+    } else {
+        const auto& pair = std::get<PairedProjectionWeights>(control);
+        aw               = static_cast<const __nv_bfloat16*>(pair.first.qdata);
+        bw               = static_cast<const __nv_bfloat16*>(pair.second.qdata);
+    }
+    const int tokens = residual.ne[1];
+    auto* dst        = static_cast<uint4*>(out_gm);
+    if (tokens <= 8) {
+        gdn_norm_control_to_gm_kernel<1, 2, 640><<<dim3(48, 4), 640, 0, execution.stream()>>>(
+            static_cast<const __nv_bfloat16*>(residual.data),
+            static_cast<const __nv_bfloat16*>(norm_weight.data), aw, bw,
+            static_cast<const float*>(a_log.data), static_cast<const float*>(dt_bias.data), dst,
+            static_cast<float*>(g.data), static_cast<float*>(beta.data), tokens, eps);
+    } else {
+        gdn_norm_control_to_gm_kernel<2, 2, 640><<<dim3(48, 8), 640, 0, execution.stream()>>>(
+            static_cast<const __nv_bfloat16*>(residual.data),
+            static_cast<const __nv_bfloat16*>(norm_weight.data), aw, bw,
+            static_cast<const float*>(a_log.data), static_cast<const float*>(dt_bias.data), dst,
+            static_cast<float*>(g.data), static_cast<float*>(beta.data), tokens, eps);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void volta_linear_gm_projection(const void* gm_x, std::int32_t k, std::int32_t tokens,
+                                const Weight& w, std::span<const Tensor> outputs,
+                                CudaExecutionView execution) {
+    auto dispatch = [&]<int Count>() {
+        GmSegmentedOutput<Count> out;
+        out.d0 = static_cast<__nv_bfloat16*>(outputs[0].data);
+        out.r0 = outputs[0].ne[0];
+        if constexpr (Count >= 2) {
+            out.d1 = static_cast<__nv_bfloat16*>(outputs[1].data);
+            out.r1 = outputs[1].ne[0];
+        }
+        if constexpr (Count >= 3) {
+            out.d2 = static_cast<__nv_bfloat16*>(outputs[2].data);
+            out.r2 = outputs[2].ne[0];
+        }
+        if constexpr (Count >= 4) {
+            out.d3 = static_cast<__nv_bfloat16*>(outputs[3].data);
+            out.r3 = outputs[3].ne[0];
+        }
+        launch_gm_linear<false>(gm_x, k, tokens, w, out, LinearIdentityEpilogue{},
+                                execution.stream());
+    };
+    switch (outputs.size()) {
+    case 1:
+        return dispatch.template operator()<1>();
+    case 2:
+        return dispatch.template operator()<2>();
+    case 3:
+        return dispatch.template operator()<3>();
+    case 4:
+        return dispatch.template operator()<4>();
+    default:
+        throw std::invalid_argument("Volta GM projection requires 1..4 outputs");
+    }
+}
+
+void volta_linear_gm_swiglu_to_gm(const void* gm_x, std::int32_t k, std::int32_t tokens,
+                                  const Weight& w, void* out_gm, CudaExecutionView execution) {
+    auto* dst = static_cast<half*>(out_gm);
+    if (tokens <= 8) {
+        launch_gm_linear<true>(gm_x, k, tokens, w, GmHalfOutput<1>{dst}, GmSwiGluPairEpilogue{},
+                               execution.stream());
+    } else {
+        launch_gm_linear<true>(gm_x, k, tokens, w, GmHalfOutput<2>{dst}, GmSwiGluPairEpilogue{},
+                               execution.stream());
+    }
+}
+
+void volta_linear_gm_add(const void* gm_x, std::int32_t k, std::int32_t tokens, const Weight& w,
+                         Tensor& residual, CudaExecutionView execution) {
+    auto* data = static_cast<__nv_bfloat16*>(residual.data);
+    launch_gm_linear<false>(gm_x, k, tokens, w, LinearBf16Output{data, w.n},
+                            LinearResidualAddEpilogue{{data, w.n}}, execution.stream());
+}
+
+void volta_gdn_gm_input_proj_conv_record(const void* gm_x, std::int32_t k, std::int32_t width,
+                                         std::int32_t batch, const Weight& qkvz,
+                                         const Tensor& conv_weight, ConstStateFieldView source,
+                                         const Tensor& valid_columns, Tensor& conv_record,
+                                         GdnConvOutputs out, CudaExecutionView execution) {
+    const std::int32_t columns = width * batch;
+    const std::int32_t conv_ch = conv_record.ne[0];
+    const std::int32_t val_ch  = out.z.ne[0];
+    const Tensor outputs[]{conv_record.view({conv_ch, columns}), out.z.view({val_ch, columns})};
+    volta_linear_gm_projection(gm_x, k, columns, qkvz, outputs, execution);
+    if (batch == 1 && conv_ch == 10240) {
+        launch_gdn_projected_conv_parallel_record(conv_record, conv_weight, source, valid_columns,
+                                                  out.query, out.key, out.value,
+                                                  gdn_input::ProjectedConvKernel::TokenParallel,
+                                                  execution.stream());
+    } else {
+        launch_gdn_projected_conv_record(conv_record, conv_weight, source, valid_columns, out.query,
+                                         out.key, out.value, execution.stream());
+    }
+}
+
+void volta_gdn_gm_input_proj_conv_update(const void* gm_x, std::int32_t k, std::int32_t width,
+                                         std::int32_t batch, const Weight& qkvz,
+                                         const Tensor& conv_weight, ConstStateFieldView source,
+                                         StateFieldView destination, const Tensor& valid_columns,
+                                         GdnConvOutputs out, MemoryArena& workspace,
+                                         CudaExecutionView execution) {
+    auto scope                 = workspace.scope();
+    const std::int32_t columns = width * batch;
+    const std::int32_t conv_ch = conv_weight.ne[0];
+    const std::int32_t val_ch  = out.z.ne[0];
+    Tensor projected           = workspace.alloc(DType::BF16, {conv_ch, columns});
+    const Tensor outputs[]{projected, out.z.view({val_ch, columns})};
+    volta_linear_gm_projection(gm_x, k, columns, qkvz, outputs, execution);
+    const Tensor proj_3d = projected.view({conv_ch, width, batch});
+    const gdn_input::HistoryDestination dest{
+        destination.records.storage.data,
+        static_cast<const std::int64_t*>(destination.records.byte_offsets.data), nullptr,
+        destination.field.tensor.region.offset, 0};
+    if (batch == 1 && conv_ch == 10240) {
+        launch_gdn_projected_conv_parallel_snapshot(proj_3d, conv_weight, source, valid_columns,
+                                                    dest, out.query, out.key, out.value,
+                                                    gdn_input::ProjectedConvKernel::TokenParallel,
+                                                    execution.stream());
+    } else {
+        launch_gdn_projected_conv_snapshot(proj_3d, conv_weight, source, valid_columns, dest,
+                                           out.query, out.key, out.value, execution.stream());
+    }
+}
+
+} // namespace ninfer::ops

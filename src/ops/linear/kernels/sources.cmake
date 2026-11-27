@@ -6,7 +6,9 @@ include("${CMAKE_CURRENT_LIST_DIR}/q6/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/q8/sources.cmake")
 
 if(NINFER_TARGET STREQUAL "v100")
-  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/volta/prepared.cu")
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/volta/prepared.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/volta/fused.cu")
   set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/volta/prepared.cu" PROPERTIES
     INCLUDE_DIRECTORIES "${PROJECT_SOURCE_DIR}/third_party/cutlass/include"
     COMPILE_OPTIONS "--expt-relaxed-constexpr")

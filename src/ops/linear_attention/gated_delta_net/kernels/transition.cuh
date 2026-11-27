@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/cuda/memory.cuh"
@@ -35,12 +36,27 @@ static_assert(kStateDim % kBlockDv == 0);
 
 __device__ __forceinline__ void load_qk_lane(float (&reg)[kQkPerLane], const float* base,
                                              std::uint32_t dqk_base) {
+#if NINFER_TARGET_V100
+    // State tiles are touched once per decode step: stream through L2, keep L1 for q/k/v.
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(base + dqk_base));
+    common::store_vec(reg, v);
+#else
     common::store_vec(reg, common::load_vec<float4>(base + dqk_base));
+#endif
 }
 
 __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], float* base,
                                               std::uint32_t dqk_base) {
+#if NINFER_TARGET_V100
+    const float4 v = common::load_vec<float4>(reg);
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" ::"l"(base + dqk_base), "f"(v.x),
+                 "f"(v.y), "f"(v.z), "f"(v.w));
+#else
     common::store_vec(base + dqk_base, common::load_vec<float4>(reg));
+#endif
 }
 
 inline constexpr float kQkL2NormEps = 1.0e-6f;
@@ -61,16 +77,21 @@ struct RawGatePair {
     float beta;
 };
 
+__device__ __forceinline__ void unpack_qk_lane(float (&value)[kQkPerLane],
+                                               common::Bf16x4Pack bits) {
+    const float2 lo = common::bf16x2_to_float2(bits.pair[0]);
+    const float2 hi = common::bf16x2_to_float2(bits.pair[1]);
+    value[0]        = lo.x;
+    value[1]        = lo.y;
+    value[2]        = hi.x;
+    value[3]        = hi.y;
+}
+
 __device__ __forceinline__ RawQkLane load_raw_qk_lane(const __nv_bfloat16* base,
                                                       std::uint32_t dqk_base) {
     RawQkLane out;
-    out.bits        = common::load_vec<common::Bf16x4Pack>(base + dqk_base);
-    const float2 lo = common::bf16x2_to_float2(out.bits.pair[0]);
-    const float2 hi = common::bf16x2_to_float2(out.bits.pair[1]);
-    out.value[0]    = lo.x;
-    out.value[1]    = lo.y;
-    out.value[2]    = hi.x;
-    out.value[3]    = hi.y;
+    out.bits = common::load_vec<common::Bf16x4Pack>(base + dqk_base);
+    unpack_qk_lane(out.value, out.bits);
     return out;
 }
 
@@ -115,6 +136,31 @@ __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][
                                                      float g, float beta) {
     const float alpha = expf(g);
 
+#if NINFER_TARGET_V100
+    float partial[kDvPerWarp];
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        float p = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { p += state[r][c] * key[c]; }
+        partial[r] = p;
+    }
+#pragma unroll
+    for (int offset = common::kWarpSize / 2; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            partial[r] += __shfl_xor_sync(common::kFullWarpMask, partial[r], offset,
+                                          common::kWarpSize);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        const float v_r   = __shfl_sync(common::kFullWarpMask, v_local, r, common::kWarpSize);
+        const float delta = beta * (v_r - alpha * partial[r]);
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = alpha * state[r][c] + delta * key[c]; }
+    }
+#else
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
         float partial = 0.0f;
@@ -128,6 +174,47 @@ __device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = alpha * state[r][c] + delta * key[c]; }
     }
+#endif
+}
+
+__device__ __forceinline__ void readout_normalized_and_store(
+    float (&state)[kDvPerWarp][kQkPerLane], const float (&q_norm)[kQkPerLane],
+    __nv_bfloat16* output, std::uint32_t dv_base, int lane, float scale) {
+#if NINFER_TARGET_V100
+    float partial[kDvPerWarp];
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        float p = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { p += state[r][c] * q_norm[c]; }
+        partial[r] = p;
+    }
+#pragma unroll
+    for (int offset = common::kWarpSize / 2; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int r = 0; r < kDvPerWarp; ++r) {
+            partial[r] += __shfl_xor_sync(common::kFullWarpMask, partial[r], offset,
+                                          common::kWarpSize);
+        }
+    }
+    float attn_val = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        if (lane == r) { attn_val = partial[r]; }
+    }
+    if (lane < kDvPerWarp) { output[dv_base + lane] = __float2bfloat16(attn_val * scale); }
+#else
+    float attn_val = 0.0f;
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        float partial = 0.0f;
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * q_norm[c]; }
+        partial = common::warp_sum<common::kWarpSize>(partial);
+        if (lane == r) { attn_val = partial; }
+    }
+    if (lane < kDvPerWarp) { output[dv_base + lane] = __float2bfloat16(attn_val * scale); }
+#endif
 }
 
 template <bool Normalize>
@@ -137,17 +224,7 @@ __device__ __forceinline__ void readout_and_store(float (&state)[kDvPerWarp][kQk
                                                   int lane, float scale) {
     RawQkLane q = load_raw_qk_lane(query, dqk_base);
     normalize_qk_lane<Normalize>(q.value, lane);
-
-    float attn_val = 0.0f;
-#pragma unroll
-    for (int r = 0; r < kDvPerWarp; ++r) {
-        float partial = 0.0f;
-#pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * q.value[c]; }
-        partial = common::warp_sum<common::kWarpSize>(partial);
-        if (lane == r) { attn_val = partial; }
-    }
-    if (lane < kDvPerWarp) { output[dv_base + lane] = __float2bfloat16(attn_val * scale); }
+    readout_normalized_and_store(state, q.value, output, dv_base, lane, scale);
 }
 
 struct RecurrentCoordinates {

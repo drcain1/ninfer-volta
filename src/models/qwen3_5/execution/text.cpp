@@ -1,6 +1,7 @@
 #include "models/qwen3_5/execution/text.h"
 
 #include "core/nvtx.h"
+#include "core/platform.h"
 #include "core/transfer.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/dense_mlp.h"
@@ -13,8 +14,12 @@
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/sigmoid_mul.h"
+#if NINFER_TARGET_V100
+#    include "ninfer/ops/volta_fused.h"
+#endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
 #include <initializer_list>
@@ -148,14 +153,43 @@ void TextRun::attention(const BlockParameters& block, std::uint32_t compact_laye
     const auto heads  = dimension(attn.num_attention_heads);
     const auto kv     = dimension(attn.num_key_value_heads);
 
-    const auto projection = workspace::text_attention_projection(work, cfg, tokens);
-    Tensor normalized     = projection.hidden;
-    ops::rmsnorm(residual_, block.input_norm, cfg.rms_norm_eps, true, normalized, cuda);
-    Tensor query = projection.query;
-    Tensor gate  = projection.gate;
-    Tensor key   = projection.key;
-    Tensor value = projection.value;
-    attention_projection(normalized, p, query, gate, key, value, work, cuda);
+    Tensor query;
+    Tensor gate;
+    Tensor key;
+    Tensor value;
+#if NINFER_TARGET_V100
+    const auto* single_proj       = std::get_if<ops::SingleProjectionWeight>(&p.projection);
+    const std::size_t gm_in_bytes = ops::volta_gm_buffer_bytes(5120, tokens);
+    const std::size_t qkgv_bytes =
+        std::size_t(tokens) * (2ULL * attn.query_width() + 2ULL * attn.key_width()) * 2ULL;
+    const bool use_gm_proj = tokens <= ops::kVoltaGmMaxTokens && residual_.ne[0] == 5120 &&
+                             single_proj != nullptr &&
+                             ops::volta_gm_weight_supported(single_proj->weight) &&
+                             (work.capacity() - work.used() >= gm_in_bytes + qkgv_bytes + 2048);
+    if (use_gm_proj) {
+        query = workspace::matrix(work, DType::BF16, dimension(attn.query_width()), tokens);
+        gate  = workspace::matrix(work, DType::BF16, dimension(attn.query_width()), tokens);
+        key   = workspace::matrix(work, DType::BF16, dimension(attn.key_width()), tokens);
+        value = workspace::matrix(work, DType::BF16, dimension(attn.key_width()), tokens);
+        auto gm_scope   = work.scope();
+        const auto gm_h = work.alloc_bytes(gm_in_bytes, 256);
+        ops::volta_rmsnorm_offset_to_gm(residual_, block.input_norm, cfg.rms_norm_eps, gm_h.data,
+                                        cuda);
+        const std::array outputs{query, key, gate, value};
+        ops::volta_linear_gm_projection(gm_h.data, 5120, tokens, single_proj->weight, outputs,
+                                        cuda);
+    } else
+#endif
+    {
+        const auto projection = workspace::text_attention_projection(work, cfg, tokens);
+        Tensor normalized     = projection.hidden;
+        ops::rmsnorm(residual_, block.input_norm, cfg.rms_norm_eps, true, normalized, cuda);
+        query = projection.query;
+        gate  = projection.gate;
+        key   = projection.key;
+        value = projection.value;
+        attention_projection(normalized, p, query, gate, key, value, work, cuda);
+    }
     query = query.view({dim, heads, tokens});
     gate  = gate.view({dim, heads, tokens});
     key   = key.view({dim, kv, tokens});
@@ -176,6 +210,19 @@ void TextRun::attention(const BlockParameters& block, std::uint32_t compact_laye
         qb, kb, vb, inputs_.cache_positions, inputs_.valid_columns, inputs_.kv_table_rows,
         {dim, heads, kv}, static_cast<float>(1.0 / std::sqrt(double(attn.head_dim))),
         view_.cache.batch_layer_view(compact_layer), envelope_, work, ab, cuda);
+#if NINFER_TARGET_V100
+    const auto q_width             = dimension(attn.query_width());
+    const std::size_t gm_out_bytes = ops::volta_gm_buffer_bytes(q_width, tokens);
+    if (tokens <= ops::kVoltaGmMaxTokens && (q_width % 16) == 0 &&
+        ops::volta_gm_weight_supported(p.output.weight) &&
+        work.capacity() - work.used() >= gm_out_bytes + 512) {
+        auto gm_scope   = work.scope();
+        const auto gm_o = work.alloc_bytes(gm_out_bytes, 256);
+        ops::volta_sigmoid_mul_to_gm(gate, a, gm_o.data, cuda);
+        ops::volta_linear_gm_add(gm_o.data, q_width, tokens, p.output.weight, residual_, cuda);
+        return;
+    }
+#endif
     ops::sigmoid_mul(gate, a, cuda);
     ops::linear_add(a.view({dimension(attn.query_width()), tokens}), p.output.weight, residual_,
                     p.output.policy, work, cuda);
@@ -198,43 +245,103 @@ void TextRun::gdn(const BlockParameters& block, std::uint32_t compact_layer) {
     const auto* sequence = std::get_if<SequenceUpdate>(&update_);
     const auto* replay   = std::get_if<ReplayRecords>(&update_);
 
-    const auto control = workspace::gdn_control(work, cfg, tokens);
-    Tensor h           = control.hidden;
-    Tensor g           = control.g;
-    Tensor beta        = control.beta;
-    gdn_norm_control(residual_, block.input_norm, cfg.rms_norm_eps, p, h, g, beta, work, cuda);
+    Tensor g;
+    Tensor beta;
+    Tensor z;
+    Tensor qc;
+    Tensor kc;
+    Tensor vc;
+#if NINFER_TARGET_V100
+    const auto* single_gdn_proj   = std::get_if<ops::SingleProjectionWeight>(&p.projection);
+    const std::size_t gm_in_bytes = ops::volta_gm_buffer_bytes(5120, tokens);
+    const std::size_t gdn_out_bytes =
+        std::size_t(tokens) * (2ULL * gdn.linear_num_value_heads * 4ULL +
+                               2ULL * (gdn.key_width() + gdn.value_width()) * 2ULL);
+    const std::size_t upd_proj_bytes =
+        replay ? 0ULL : std::size_t(gdn.conv_channels()) * std::size_t(tokens) * 2ULL;
+    const bool use_gm_gdn = !sequence && tokens <= ops::kVoltaGmMaxTokens &&
+                            residual_.ne[0] == 5120 && vh == 48 && single_gdn_proj != nullptr &&
+                            ops::volta_gm_weight_supported(single_gdn_proj->weight) &&
+                            ops::volta_gdn_control_supported(p.control) &&
+                            (work.capacity() - work.used() >=
+                             gm_in_bytes + gdn_out_bytes + upd_proj_bytes + 4096);
+    if (use_gm_gdn) {
+        g = workspace::matrix(work, DType::FP32, dimension(gdn.linear_num_value_heads), tokens);
+        beta =
+            workspace::matrix(work, DType::FP32, dimension(gdn.linear_num_value_heads), tokens);
+        const auto projection = workspace::gdn_projection(work, cfg, tokens);
+        z                     = projection.output_gate.view({dv, vh, tokens});
+        qc                    = projection.query;
+        kc                    = projection.key;
+        vc                    = projection.value;
 
-    const auto projection = workspace::gdn_projection(work, cfg, tokens);
-    Tensor z              = projection.output_gate.view({dv, vh, tokens});
-    Tensor qc             = projection.query;
-    Tensor kc             = projection.key;
-    Tensor vc             = projection.value;
-    if (sequence) {
-        Tensor qkv    = workspace::gdn_prefill_conv(work, cfg, tokens);
-        Tensor z_flat = z.view({dimension(gdn.value_width()), tokens});
-        gdn_projection(h, p, qkv, z_flat, work, cuda);
-        Tensor source      = view_.states.conv_tensor(compact_layer, sequence->source_offset);
-        Tensor destination = view_.states.conv_tensor(compact_layer, sequence->destination_offset);
-        ops::causal_conv1d_silu_split(qkv, p.convolution, source, destination, qc, kc, vc, cuda);
-    } else {
-        Tensor projection_input = h.view({dimension(cfg.hidden_size), width, batch});
-        Tensor query_output     = qc.view({dimension(gdn.key_width()), width, batch});
-        Tensor key_output       = kc.view({dimension(gdn.key_width()), width, batch});
-        Tensor value_output     = vc.view({dimension(gdn.value_width()), width, batch});
-        Tensor gate_output      = z.view({dimension(gdn.value_width()), width, batch});
-        const auto source = view_.states.layer_view(compact_layer, inputs_.state_source_offsets);
+        Tensor query_output = qc.view({dimension(gdn.key_width()), width, batch});
+        Tensor key_output   = kc.view({dimension(gdn.key_width()), width, batch});
+        Tensor value_output = vc.view({dimension(gdn.value_width()), width, batch});
+        Tensor gate_output  = z.view({dimension(gdn.value_width()), width, batch});
+        const auto source   = view_.states.layer_view(compact_layer, inputs_.state_source_offsets);
+
+        auto gm_scope   = work.scope();
+        const auto gm_h = work.alloc_bytes(gm_in_bytes, 256);
+        ops::volta_gdn_norm_control_to_gm(residual_, block.input_norm, cfg.rms_norm_eps, p.control,
+                                          p.a_log, p.dt_bias, gm_h.data, g, beta, cuda);
         if (replay) {
             const auto records = replay->records.layer(compact_layer, batch);
             Tensor conv_record = records.conv;
-            gdn_projection_record(projection_input, p, source.conv, inputs_.valid_columns,
-                                  conv_record, query_output, key_output, value_output, gate_output,
-                                  work, cuda);
+            ops::volta_gdn_gm_input_proj_conv_record(
+                gm_h.data, 5120, width, batch, single_gdn_proj->weight, p.convolution, source.conv,
+                inputs_.valid_columns, conv_record,
+                {query_output, key_output, value_output, gate_output}, cuda);
         } else {
-            gdn_projection_update(
-                projection_input, p, source.conv,
+            ops::volta_gdn_gm_input_proj_conv_update(
+                gm_h.data, 5120, width, batch, single_gdn_proj->weight, p.convolution, source.conv,
                 view_.states.layer_view(compact_layer, inputs_.state_destination_offsets).conv,
-                inputs_.valid_columns, query_output, key_output, value_output, gate_output, work,
+                inputs_.valid_columns, {query_output, key_output, value_output, gate_output}, work,
                 cuda);
+        }
+    } else
+#endif
+    {
+        const auto control = workspace::gdn_control(work, cfg, tokens);
+        Tensor h           = control.hidden;
+        g                  = control.g;
+        beta               = control.beta;
+        gdn_norm_control(residual_, block.input_norm, cfg.rms_norm_eps, p, h, g, beta, work, cuda);
+
+        const auto projection = workspace::gdn_projection(work, cfg, tokens);
+        z                     = projection.output_gate.view({dv, vh, tokens});
+        qc                    = projection.query;
+        kc                    = projection.key;
+        vc                    = projection.value;
+        if (sequence) {
+            Tensor qkv    = workspace::gdn_prefill_conv(work, cfg, tokens);
+            Tensor z_flat = z.view({dimension(gdn.value_width()), tokens});
+            gdn_projection(h, p, qkv, z_flat, work, cuda);
+            Tensor source = view_.states.conv_tensor(compact_layer, sequence->source_offset);
+            Tensor destination =
+                view_.states.conv_tensor(compact_layer, sequence->destination_offset);
+            ops::causal_conv1d_silu_split(qkv, p.convolution, source, destination, qc, kc, vc,
+                                          cuda);
+        } else {
+            Tensor projection_input = h.view({dimension(cfg.hidden_size), width, batch});
+            Tensor query_output     = qc.view({dimension(gdn.key_width()), width, batch});
+            Tensor key_output       = kc.view({dimension(gdn.key_width()), width, batch});
+            Tensor value_output     = vc.view({dimension(gdn.value_width()), width, batch});
+            Tensor gate_output      = z.view({dimension(gdn.value_width()), width, batch});
+            const auto source = view_.states.layer_view(compact_layer, inputs_.state_source_offsets);
+            if (replay) {
+                const auto records = replay->records.layer(compact_layer, batch);
+                Tensor conv_record = records.conv;
+                gdn_projection_record(projection_input, p, source.conv, inputs_.valid_columns,
+                                      conv_record, query_output, key_output, value_output,
+                                      gate_output, work, cuda);
+            } else {
+                gdn_projection_update(
+                    projection_input, p, source.conv,
+                    view_.states.layer_view(compact_layer, inputs_.state_destination_offsets).conv,
+                    inputs_.valid_columns, query_output, key_output, value_output, gate_output,
+                    work, cuda);
+            }
         }
     }
 
@@ -269,6 +376,19 @@ void TextRun::gdn(const BlockParameters& block, std::uint32_t compact_layer) {
         }
     }
 
+#if NINFER_TARGET_V100
+    const auto v_width             = dimension(gdn.value_width());
+    const std::size_t gm_out_bytes = ops::volta_gm_buffer_bytes(v_width, tokens);
+    if (tokens <= ops::kVoltaGmMaxTokens && dk == 128 && dv == 128 && (v_width % 16) == 0 &&
+        ops::volta_gm_weight_supported(p.output.weight) &&
+        work.capacity() - work.used() >= gm_out_bytes + 512) {
+        auto gm_scope   = work.scope();
+        const auto gm_o = work.alloc_bytes(gm_out_bytes, 256);
+        ops::volta_silu_gated_rmsnorm_to_gm(o, p.norm, z, cfg.rms_norm_eps, gm_o.data, cuda);
+        ops::volta_linear_gm_add(gm_o.data, v_width, tokens, p.output.weight, residual_, cuda);
+        return;
+    }
+#endif
     Tensor normalized = workspace::gdn_normalized_output(work, cfg, tokens).view({dv, vh, tokens});
     ops::silu_gated_rmsnorm(o, p.norm, z, cfg.rms_norm_eps, normalized, cuda);
     ops::linear_add(normalized.view({dimension(gdn.value_width()), tokens}), p.output.weight,
@@ -306,6 +426,31 @@ void TextRun::post_mixer(std::uint32_t layer, const moe::GpuCall* call) {
                                                  : nvtx::Name::VerifyPostMixer,
                             nvtx::Category::PostMixer, layer);
     auto scope = view_.workspace.scope();
+#if NINFER_TARGET_V100
+    if (const auto* dense = std::get_if<DenseParameters>(&block.ffn)) {
+        if (call) throw std::invalid_argument("GPU MoE body supplied for a dense layer");
+        const auto tokens = residual_.ne[1];
+        const auto& gu    = dense->gate_up.weight;
+        const auto& down  = dense->down.weight;
+        if (tokens <= ops::kVoltaGmMaxTokens && residual_.ne[0] == 5120 &&
+            ops::volta_gm_weight_supported(gu) && ops::volta_gm_weight_supported(down)) {
+            const std::size_t gm_h_bytes = ops::volta_gm_buffer_bytes(5120, tokens);
+            const std::size_t gm_a_bytes = ops::volta_gm_buffer_bytes(gu.n / 2, tokens);
+            if (view_.workspace.capacity() - view_.workspace.used() >=
+                gm_h_bytes + gm_a_bytes + 1024) {
+                const auto gm_h = view_.workspace.alloc_bytes(gm_h_bytes, 256);
+                const auto gm_a = view_.workspace.alloc_bytes(gm_a_bytes, 256);
+                ops::volta_rmsnorm_offset_to_gm(residual_, block.post_attention_norm,
+                                                config.rms_norm_eps, gm_h.data, view_.execution);
+                ops::volta_linear_gm_swiglu_to_gm(gm_h.data, 5120, tokens, gu, gm_a.data,
+                                                  view_.execution);
+                ops::volta_linear_gm_add(gm_a.data, gu.n / 2, tokens, down, residual_,
+                                         view_.execution);
+                return;
+            }
+        }
+    }
+#endif
     Tensor h   = workspace::post_mixer_hidden(view_.workspace, config, residual_.ne[1]);
     ops::rmsnorm(residual_, block.post_attention_norm, config.rms_norm_eps, true, h,
                  view_.execution);

@@ -23,6 +23,14 @@ __global__ __launch_bounds__(Threads) void norm_simt_kernel(
         const auto* ap = reinterpret_cast<const unsigned*>(&av);
         const auto* bp = reinterpret_cast<const unsigned*>(&bv);
         const auto* np = reinterpret_cast<const unsigned*>(&nv);
+        float2 a_f[4], b_f[4], n_f[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            a_f[p]         = common::bf16x2_bits_to_float2(ap[p]);
+            b_f[p]         = common::bf16x2_bits_to_float2(bp[p]);
+            const float2 n = common::bf16x2_bits_to_float2(np[p]);
+            n_f[p]         = make_float2(1.0f + n.x, 1.0f + n.y);
+        }
 #pragma unroll
         for (int t = 0; t < Tile; ++t) {
             if (first + t >= tokens) continue;
@@ -30,15 +38,12 @@ __global__ __launch_bounds__(Threads) void norm_simt_kernel(
             const auto* xp = reinterpret_cast<const unsigned*>(&xv);
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                const float2 a = common::bf16x2_bits_to_float2(ap[p]),
-                             b = common::bf16x2_bits_to_float2(bp[p]);
-                const float2 n = common::bf16x2_bits_to_float2(np[p]),
-                             v = common::bf16x2_bits_to_float2(xp[p]);
-                const float z0 = v.x * (1.0f + n.x), z1 = v.y * (1.0f + n.y);
-                aa[t] = fmaf(a.x, z0, aa[t]);
-                aa[t] = fmaf(a.y, z1, aa[t]);
-                bb[t] = fmaf(b.x, z0, bb[t]);
-                bb[t] = fmaf(b.y, z1, bb[t]);
+                const float2 v = common::bf16x2_bits_to_float2(xp[p]);
+                const float z0 = v.x * n_f[p].x, z1 = v.y * n_f[p].y;
+                aa[t] = fmaf(a_f[p].x, z0, aa[t]);
+                aa[t] = fmaf(a_f[p].y, z1, aa[t]);
+                bb[t] = fmaf(b_f[p].x, z0, bb[t]);
+                bb[t] = fmaf(b_f[p].y, z1, bb[t]);
                 ss[t] = fmaf(v.x, v.x, ss[t]);
                 ss[t] = fmaf(v.y, v.y, ss[t]);
             }

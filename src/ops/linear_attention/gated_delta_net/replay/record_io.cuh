@@ -133,13 +133,74 @@ struct RecordAccess {
 };
 
 template <bool Masked>
-__global__ void __launch_bounds__(common::kWarpSize* kNumWarps, 2)
+__global__ void __launch_bounds__(common::kWarpSize* kNumWarps, NINFER_TARGET_V100 ? 6 : 2)
     recurrent_record_kernel(RecordAccess<Masked> access) {
     const RecurrentCoordinates coord = access.coordinates();
     const std::int32_t valid         = access.active_columns(coord);
+#if NINFER_TARGET_V100
+    if (valid > 0) {
+        // Overlap token-0 input loads with state-tile HBM reads and prefetch query alongside
+        // key/value/gate so readout never stalls on query DRAM latency (bit-exact).
+        common::Bf16x4Pack cur_key_bits =
+            common::load_vec<common::Bf16x4Pack>(access.key_ptr(coord, 0) + coord.dqk_base);
+        common::Bf16x4Pack cur_q_bits =
+            common::load_vec<common::Bf16x4Pack>(access.query_ptr(coord, 0) + coord.dqk_base);
+        RawGatePair gate   = access.load_gate(coord, 0);
+        RawValueLane value = load_value_lane(access.value_ptr(coord, 0), coord.lane, coord.dv_base);
+
+        __align__(16) float state[kDvPerWarp][kQkPerLane];
+        load_state_tile(state, access.state_read_base(coord), coord);
+
+        RawQkLane key;
+        key.bits = cur_key_bits;
+        unpack_qk_lane(key.value, cur_key_bits);
+        access.store_key(coord, 0, key);
+        access.store_value(coord, 0, value);
+        access.store_gate(coord, 0, gate);
+        normalize_qk_lane<true>(key.value, coord.lane);
+
+        float query[kQkPerLane];
+        unpack_qk_lane(query, cur_q_bits);
+        normalize_qk_lane<true>(query, coord.lane);
+
+        for (std::int32_t token = 0; token < valid; ++token) {
+            common::Bf16x4Pack next_key_bits{};
+            common::Bf16x4Pack next_q_bits{};
+            RawGatePair next_gate{};
+            RawValueLane next_value{};
+            if (token + 1 < valid) {
+                next_key_bits = common::load_vec<common::Bf16x4Pack>(
+                    access.key_ptr(coord, token + 1) + coord.dqk_base);
+                next_q_bits = common::load_vec<common::Bf16x4Pack>(
+                    access.query_ptr(coord, token + 1) + coord.dqk_base);
+                next_gate  = access.load_gate(coord, token + 1);
+                next_value = load_value_lane(access.value_ptr(coord, token + 1), coord.lane,
+                                             coord.dv_base);
+            }
+
+            apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+            readout_normalized_and_store(state, query, access.output_ptr(coord, token),
+                                         coord.dv_base, coord.lane, access.scale);
+
+            if (token + 1 < valid) {
+                key.bits = next_key_bits;
+                unpack_qk_lane(key.value, next_key_bits);
+                gate  = next_gate;
+                value = next_value;
+                access.store_key(coord, token + 1, key);
+                access.store_value(coord, token + 1, value);
+                access.store_gate(coord, token + 1, gate);
+                normalize_qk_lane<true>(key.value, coord.lane);
+                unpack_qk_lane(query, next_q_bits);
+                normalize_qk_lane<true>(query, coord.lane);
+            }
+        }
+    }
+#else
     __align__(16) float state[kDvPerWarp][kQkPerLane];
     load_state_tile(state, access.state_read_base(coord), coord);
     run_recurrent_sequence<true, RecordEffects>(state, access, coord, valid);
+#endif
     zero_output_suffix(access, coord, valid, access.width);
 }
 

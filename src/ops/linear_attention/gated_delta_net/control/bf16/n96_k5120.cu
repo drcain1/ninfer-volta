@@ -66,8 +66,12 @@ void launch_norm_n96_k5120(const Inputs& in, const Norm& norm, GdnControlOutputs
         launch.template operator()<1, 512>();
     else if (plan.tile_cols == 2 && plan.threads == 512)
         launch.template operator()<2, 512>();
+    else if (plan.tile_cols == 2 && plan.threads == 320)
+        launch.template operator()<2, 320>();
     else if (plan.tile_cols == 2)
         launch.template operator()<2, 256>();
+    else if (plan.tile_cols == 4 && plan.threads == 320)
+        launch.template operator()<4, 320>();
     else
         launch.template operator()<4, 256>();
     CUDA_CHECK(cudaGetLastError());

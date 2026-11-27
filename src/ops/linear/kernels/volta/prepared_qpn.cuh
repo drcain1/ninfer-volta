@@ -2,12 +2,76 @@
 #include "ops/linear/kernels/volta/prepared_activation.cuh"
 
 namespace ninfer::ops::detail {
+
+// Branchless E4M3 quad decode: 4 adjacent E4M3 codes -> 2 half2 scaled by 2^-8.
+// Exact for every finite E4M3 code including all 14 subnormals.
+__device__ __forceinline__ void volta_fp8_decode_quad_fast(unsigned word, half2& lo, half2& hi) {
+    const unsigned p0 = __byte_perm(word, word, 0x0110);
+    const unsigned p1 = __byte_perm(word, word, 0x2332);
+    const unsigned v0 = ((p0 << 8) & 0x80008000u) | ((p0 << 7) & 0x3f803f80u);
+    const unsigned v1 = ((p1 << 8) & 0x80008000u) | ((p1 << 7) & 0x3f803f80u);
+    lo                = *reinterpret_cast<const half2*>(&v0);
+    hi                = *reinterpret_cast<const half2*>(&v1);
+}
+
+// Decode one E4M3 NVFP4 group scale and fold the E2M1 2^14 rebias once per 16 weights:
+// (e4m3 * 2^-8) * 2^14 = e4m3 * 64, exact and finite in FP16 for all E4M3 <= 448 (max 28672).
+// The remaining 2^8 factor is restored once per output in the FP32 epilogue.
+__device__ __forceinline__ half2 volta_nvfp4_scale_rebias(unsigned code) {
+    const unsigned packed = (code & 255u) | ((code & 255u) << 16);
+    unsigned bits         = ((packed << 8) & 0x80008000u) | ((packed << 7) & 0x3f803f80u);
+    if ((code & 127u) == 127u) bits = 0x7fff7fffu;
+    return __hmul2(*reinterpret_cast<const half2*>(&bits), __float2half2_rn(16384.f));
+}
+
+template <class Operands>
+__device__ __forceinline__ void volta_decode_packed_group(const uint4& code_word, unsigned scale_byte,
+                                                          half2 (&b)[8]) {
+    const unsigned* words = reinterpret_cast<const unsigned*>(&code_word);
+    if constexpr (volta_nvfp4_v<Operands>) {
+        const half2 sc = volta_nvfp4_scale_rebias(scale_byte);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned word = words[j / 4];
+            const int shift     = j % 4;
+            const unsigned bits = ((word << (12 - 4 * shift)) & 0x80008000u) |
+                                  (shift < 3 ? (word << (9 - 4 * shift)) & 0x0e000e00u
+                                             : (word >> 3) & 0x0e000e00u);
+            b[j] = __hmul2(*reinterpret_cast<const half2*>(&bits), sc);
+        }
+    } else {
+        volta_fp8_decode_quad_fast(words[0], b[0], b[1]);
+        volta_fp8_decode_quad_fast(words[1], b[2], b[3]);
+        volta_fp8_decode_quad_fast(words[2], b[4], b[5]);
+        volta_fp8_decode_quad_fast(words[3], b[6], b[7]);
+    }
+}
+
+__device__ __forceinline__ void volta_decode_nvfp4_u2(uint2 q2, std::uint8_t scale_byte,
+                                                      half2 (&b)[8]) {
+    const half2 sc          = volta_nvfp4_scale_rebias(scale_byte);
+    const unsigned words[2] = {q2.x, q2.y};
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const unsigned word = words[j / 4];
+        const int shift     = j % 4;
+        const unsigned bits = ((word << (12 - 4 * shift)) & 0x80008000u) |
+                              (shift < 3 ? (word << (9 - 4 * shift)) & 0x0e000e00u
+                                         : (word >> 3) & 0x0e000e00u);
+        b[j] = __hmul2(*reinterpret_cast<const half2*>(&bits), sc);
+    }
+}
+
+__device__ __forceinline__ std::int64_t volta_qpn_tile_base(int safe_row, int k) {
+    const int frag_lane = ((safe_row & 31) >> 3) * 4 + (safe_row & 3) + (((safe_row & 7) >> 2) << 4);
+    return std::int64_t(safe_row >> 5) * (k >> 4) * 32 + frag_lane;
+}
+
 template <int Tiles, int Warps, int Accumulators, bool Paired, class Operands, class Output,
           class Epilogue>
-__global__ __launch_bounds__(Warps * 32,
-                             2) void volta_prepared_qpn(Operands p, Output output,
-                                                        Epilogue epilogue,
-                                                        VoltaPreparedActivation prepared) {
+__global__ __launch_bounds__(Warps * 32, (16 / Warps) > 0 ? (16 / Warps) : 1) void
+volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
+                   VoltaPreparedActivation prepared) {
     constexpr int Threads = Warps * 32;
     __shared__ float partial[Warps][Tiles * 8 * 32];
     const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
@@ -20,32 +84,95 @@ __global__ __launch_bounds__(Warps * 32,
         const int weight_row            = volta_qpn_row<Paired>(qp * 8 + r, p.rows);
         const int safe_row              = min(weight_row, p.rows - 1);
         float c[Tiles][Accumulators][8] = {};
-        constexpr int Chunk             = volta_packed_v<Operands> ? 16 : 64;
-        const int chunks                = p.k / Chunk;
-        const int begin                 = warp * (chunks / Warps);
-        const int end                   = warp == Warps - 1 ? chunks : begin + chunks / Warps;
-        // Unroll the packed decode loop where the extra live values fit without
-        // spills. Two-tile NVFP4 batches retain the smaller register footprint.
-        constexpr int Unroll = volta_packed_v<Operands> &&
-                                       (!volta_nvfp4_v<Operands> || Tiles == 1)
-                                   ? 4
-                                   : 1;
-#pragma unroll Unroll
-        for (int chunk = begin; chunk < end; ++chunk) {
-            uint4 codes[volta_nvfp4_v<Operands> ? 2 : 4];
-            unsigned scales = 0;
-            if constexpr (volta_packed_v<Operands>) {
-                const auto offset = volta_qpn_fragment(safe_row, chunk, p.k);
-                if constexpr (volta_nvfp4_v<Operands>) {
-                    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(p.codes + offset * 8));
-                    codes[0].x      = raw.x;
-                    codes[0].y      = raw.y;
-                    scales          = p.scales[offset];
-                } else
-                    codes[0] = __ldg(reinterpret_cast<const uint4*>(p.codes + offset * 16));
-            } else {
+        if constexpr (volta_packed_v<Operands>) {
+            const int chunks             = p.k / 16;
+            const int base_c             = chunks / Warps;
+            const int rem_c              = chunks % Warps;
+            const int begin              = warp * base_c + (warp < rem_c ? warp : rem_c);
+            const int end                = begin + base_c + (warp < rem_c ? 1 : 0);
+            const std::int64_t tile_base = volta_qpn_tile_base(safe_row, p.k);
+
+            auto consume_prep = [&](int group, const half2 (&b)[8]) {
+                const auto* bv = reinterpret_cast<const unsigned*>(b);
 #pragma unroll
-                for (int i = 0; i < sizeof(codes) / sizeof(uint4); ++i) {
+                for (int tile = 0; tile < Tiles; ++tile) {
+                    uint4 raw[2]    = {};
+                    const int token = tile * 8 + r;
+                    if (token < tokens) {
+                        const auto* source =
+                            prepared.values + std::int64_t(token0 + token) * p.k + group * 16;
+                        raw[0] = __ldg(reinterpret_cast<const uint4*>(source));
+                        raw[1] = __ldg(reinterpret_cast<const uint4*>(source + 8));
+                    }
+                    const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+                    for (int j = 0; j < 8; j += 2)
+                        volta_qpn_mma(c[tile][(j / 2) % Accumulators], av[j], av[j + 1], bv[j],
+                                      bv[j + 1]);
+                }
+            };
+
+            if constexpr (volta_nvfp4_v<Operands>) {
+                constexpr int kBatch = 4;
+                int cb               = begin;
+                for (; cb + kBatch <= end; cb += kBatch) {
+                    uint2 q2[kBatch];
+                    std::uint8_t sb[kBatch];
+#pragma unroll
+                    for (int u = 0; u < kBatch; ++u) {
+                        const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
+                        q2[u]                  = __ldg(reinterpret_cast<const uint2*>(p.codes + off * 8));
+                        sb[u]                  = __ldg(p.scales + off);
+                    }
+#pragma unroll
+                    for (int u = 0; u < kBatch; ++u) {
+                        half2 b[8];
+                        volta_decode_nvfp4_u2(q2[u], sb[u], b);
+                        consume_prep(cb + u, b);
+                    }
+                }
+                for (; cb < end; ++cb) {
+                    const std::int64_t off = tile_base + std::int64_t(cb) * 32;
+                    half2 b[8];
+                    volta_decode_nvfp4_u2(__ldg(reinterpret_cast<const uint2*>(p.codes + off * 8)),
+                                          __ldg(p.scales + off), b);
+                    consume_prep(cb, b);
+                }
+            } else {
+                constexpr int kBatch = 4;
+                int cb               = begin;
+                for (; cb + kBatch <= end; cb += kBatch) {
+                    uint4 cw[kBatch];
+#pragma unroll
+                    for (int u = 0; u < kBatch; ++u) {
+                        const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
+                        cw[u]                  = __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16));
+                    }
+#pragma unroll
+                    for (int u = 0; u < kBatch; ++u) {
+                        half2 b[8];
+                        volta_decode_packed_group<Operands>(cw[u], 0u, b);
+                        consume_prep(cb + u, b);
+                    }
+                }
+                for (; cb < end; ++cb) {
+                    const std::int64_t off = tile_base + std::int64_t(cb) * 32;
+                    half2 b[8];
+                    volta_decode_packed_group<Operands>(
+                        __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16)), 0u, b);
+                    consume_prep(cb, b);
+                }
+            }
+        } else {
+            constexpr int Chunk = 64;
+            const int chunks    = p.k / Chunk;
+            const int begin     = warp * (chunks / Warps);
+            const int end       = warp == Warps - 1 ? chunks : begin + chunks / Warps;
+            for (int chunk = begin; chunk < end; ++chunk) {
+                uint4 codes[volta_nvfp4_v<Operands> ? 2 : 4];
+                unsigned scales = 0;
+#pragma unroll
+                for (int i = 0; i < int(sizeof(codes) / sizeof(uint4)); ++i) {
                     constexpr int bytes = volta_nvfp4_v<Operands> ? 32 : 64;
                     codes[i]            = __ldg(reinterpret_cast<const uint4*>(
                         p.codes +
@@ -55,72 +182,64 @@ __global__ __launch_bounds__(Warps * 32,
                 if constexpr (volta_nvfp4_v<Operands>)
                     scales = __ldg(reinterpret_cast<const unsigned*>(
                         p.scales + volta_nvfp4_scale(safe_row, chunk * 4, p.k)));
-            }
 #pragma unroll
-            for (int g = 0; g < Chunk / 16; ++g) {
-                const int group = chunk * (Chunk / 16) + g;
-                half2 b[8];
-                const unsigned* words = reinterpret_cast<const unsigned*>(codes);
-                if constexpr (volta_nvfp4_v<Operands>) {
-                    const unsigned code = (scales >> (g * 8)) & 255;
-                    const half2 sc      = volta_fp8_pair(code, code);
+                for (int g = 0; g < Chunk / 16; ++g) {
+                    const int group = chunk * (Chunk / 16) + g;
+                    half2 b[8];
+                    const unsigned* words = reinterpret_cast<const unsigned*>(codes);
+                    if constexpr (volta_nvfp4_v<Operands>) {
+                        const unsigned code = (scales >> (g * 8)) & 255;
+                        const half2 sc      = volta_fp8_pair(code, code);
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const unsigned word = words[g * 2 + j / 4];
-                        const int shift     = j % 4;
-                        const unsigned bits = ((word << (12 - 4 * shift)) & 0x80008000u) |
-                                              (shift < 3 ? (word << (9 - 4 * shift)) & 0x0e000e00u
-                                                         : (word >> 3) & 0x0e000e00u);
-                        b[j] = __hmul2(__hmul2(*reinterpret_cast<const half2*>(&bits),
-                                               __float2half2_rn(16384.f)),
-                                       sc);
-                    }
-                } else if constexpr (volta_packed_v<Operands>) {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        b[j] = volta_fp8_unscaled(words[j / 2] >> ((j % 2) * 16),
-                                                  words[j / 2] >> ((j % 2) * 16 + 8));
-                } else {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int first = (j / 4) * 8 + j % 4;
-                        b[j] = volta_fp8_pair(words[g * 4 + first / 4] >> ((first % 4) * 8),
-                                              words[g * 4 + (first + 4) / 4] >> ((first % 4) * 8));
-                    }
-                }
-#pragma unroll
-                for (int tile = 0; tile < Tiles; ++tile) {
-                    half2 a[8];
-                    const int token = tile * 8 + r;
-                    {
-                        uint4 raw[2] = {};
-                        if (token < tokens) {
-                            const auto* source =
-                                prepared.values + std::int64_t(token0 + token) * p.k + group * 16;
-                            raw[0] = __ldg(reinterpret_cast<const uint4*>(source));
-                            raw[1] = __ldg(reinterpret_cast<const uint4*>(source + 8));
+                        for (int j = 0; j < 8; ++j) {
+                            const unsigned word = words[g * 2 + j / 4];
+                            const int shift     = j % 4;
+                            const unsigned bits = ((word << (12 - 4 * shift)) & 0x80008000u) |
+                                                  (shift < 3 ? (word << (9 - 4 * shift)) & 0x0e000e00u
+                                                             : (word >> 3) & 0x0e000e00u);
+                            b[j] = __hmul2(__hmul2(*reinterpret_cast<const half2*>(&bits),
+                                                   __float2half2_rn(16384.f)),
+                                           sc);
                         }
-                        const auto* words = reinterpret_cast<const unsigned*>(raw);
-                        if constexpr (volta_packed_v<Operands>) {
+                    } else {
 #pragma unroll
-                            for (int j = 0; j < 8; ++j)
-                                reinterpret_cast<unsigned*>(a)[j] = words[j];
-                        } else
+                        for (int j = 0; j < 8; ++j) {
+                            const int first = (j / 4) * 8 + j % 4;
+                            b[j] = volta_fp8_pair(words[g * 4 + first / 4] >> ((first % 4) * 8),
+                                                  words[g * 4 + (first + 4) / 4] >>
+                                                      ((first % 4) * 8));
+                        }
+                    }
+#pragma unroll
+                    for (int tile = 0; tile < Tiles; ++tile) {
+                        half2 a[8];
+                        const int token = tile * 8 + r;
+                        {
+                            uint4 raw[2] = {};
+                            if (token < tokens) {
+                                const auto* source = prepared.values +
+                                                     std::int64_t(token0 + token) * p.k +
+                                                     group * 16;
+                                raw[0] = __ldg(reinterpret_cast<const uint4*>(source));
+                                raw[1] = __ldg(reinterpret_cast<const uint4*>(source + 8));
+                            }
+                            const auto* words_a = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
                             for (int j = 0; j < 8; j += 4) {
                                 auto* pairs = reinterpret_cast<unsigned*>(a + j);
-                                pairs[0]    = __byte_perm(words[j], words[j + 2], 0x5410);
-                                pairs[1]    = __byte_perm(words[j], words[j + 2], 0x7632);
-                                pairs[2]    = __byte_perm(words[j + 1], words[j + 3], 0x5410);
-                                pairs[3]    = __byte_perm(words[j + 1], words[j + 3], 0x7632);
+                                pairs[0]    = __byte_perm(words_a[j], words_a[j + 2], 0x5410);
+                                pairs[1]    = __byte_perm(words_a[j], words_a[j + 2], 0x7632);
+                                pairs[2]    = __byte_perm(words_a[j + 1], words_a[j + 3], 0x5410);
+                                pairs[3]    = __byte_perm(words_a[j + 1], words_a[j + 3], 0x7632);
                             }
-                    }
-                    const auto* av = reinterpret_cast<const unsigned*>(a);
-                    const auto* bv = reinterpret_cast<const unsigned*>(b);
+                        }
+                        const auto* av = reinterpret_cast<const unsigned*>(a);
+                        const auto* bv = reinterpret_cast<const unsigned*>(b);
 #pragma unroll
-                    for (int j = 0; j < 8; j += 2)
-                        volta_qpn_mma(c[tile][(j / 2) % Accumulators], av[j], av[j + 1], bv[j],
-                                      bv[j + 1]);
+                        for (int j = 0; j < 8; j += 2)
+                            volta_qpn_mma(c[tile][(j / 2) % Accumulators], av[j], av[j + 1], bv[j],
+                                          bv[j + 1]);
+                    }
                 }
             }
         }
@@ -140,7 +259,7 @@ __global__ __launch_bounds__(Warps * 32,
             float value = 0;
 #pragma unroll
             for (int w = 0; w < Warps; ++w) value += partial[w][e];
-            if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) value *= 256.f;
+            if constexpr (volta_packed_v<Operands>) value *= 256.f;
             const int row    = volta_qpn_row<Paired>(e % 32, p.rows);
             const auto& tile = prepared.tiles[token0 + e / 32];
             partial[0][e]    = row < p.rows && !tile.fallback
@@ -152,8 +271,6 @@ __global__ __launch_bounds__(Warps * 32,
     }
     const bool exceptional =
         __syncthreads_or(threadIdx.x < tokens && prepared.tiles[token0 + threadIdx.x].fallback);
-    // Handle exceptional activation rows independently; one difficult token must
-    // not force all eight queries through a serial FP32 contraction.
     if (exceptional)
         for (int e = warp; e < tokens * 32; e += Warps) {
             if (!prepared.tiles[token0 + e / 32].fallback) continue;
@@ -183,5 +300,157 @@ __global__ __launch_bounds__(Warps * 32,
     }
 }
 
+// Fast Volta QPN kernel consuming pre-staged GroupMajor FP16 activations directly:
+// Layout: gm_u4[((group * Tiles + tile) * 2 + khalf) * 8 + r], where out-of-range tokens
+// (token >= p.tokens) are zeroed by the producer. Eliminates volta_prepare_activation,
+// per-CTA fallback checks, and uncoalesced activation strides across r=0..7.
+template <int Tiles, int Warps, int Accumulators, bool Paired, class Operands, class Output,
+          class Epilogue>
+__global__ __launch_bounds__(Warps * 32, (16 / Warps) > 0 ? (16 / Warps) : 1) void
+volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Epilogue epilogue) {
+    static_assert(volta_packed_v<Operands>);
+    constexpr int Threads = Warps * 32;
+    __shared__ float partial[Warps][Tiles * 8 * 32];
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int qp         = (lane >> 2) & 3;
+    const int r          = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int weight_row = volta_qpn_row<Paired>(qp * 8 + r, p.rows);
+    const int safe_row   = min(weight_row, p.rows - 1);
+
+    float c[Tiles][Accumulators][8] = {};
+    const int chunks                = p.k / 16;
+    const int base_c                = chunks / Warps;
+    const int rem_c                 = chunks % Warps;
+    const int begin                 = warp * base_c + (warp < rem_c ? warp : rem_c);
+    const int end                   = begin + base_c + (warp < rem_c ? 1 : 0);
+    const std::int64_t tile_base    = volta_qpn_tile_base(safe_row, p.k);
+
+    auto consume_gm = [&](int group, const half2 (&b)[8]) {
+        const auto* bv = reinterpret_cast<const unsigned*>(b);
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+            const std::int64_t gbase = (std::int64_t(group) * Tiles + tile) * 16 + r;
+            const uint4 raw[2]       = {__ldg(gm_u4 + gbase), __ldg(gm_u4 + gbase + 8)};
+            const auto* av           = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+            for (int j = 0; j < 8; j += 2)
+                volta_qpn_mma(c[tile][(j / 2) % Accumulators], av[j], av[j + 1], bv[j], bv[j + 1]);
+        }
+    };
+
+    if constexpr (volta_nvfp4_v<Operands>) {
+        constexpr int kBatch = 4;
+        int cb               = begin;
+        for (; cb + kBatch <= end; cb += kBatch) {
+            uint2 q2[kBatch];
+            std::uint8_t sb[kBatch];
+#pragma unroll
+            for (int u = 0; u < kBatch; ++u) {
+                const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
+                q2[u]                  = __ldg(reinterpret_cast<const uint2*>(p.codes + off * 8));
+                sb[u]                  = __ldg(p.scales + off);
+            }
+#pragma unroll
+            for (int u = 0; u < kBatch; ++u) {
+                half2 b[8];
+                volta_decode_nvfp4_u2(q2[u], sb[u], b);
+                consume_gm(cb + u, b);
+            }
+        }
+        for (; cb < end; ++cb) {
+            const std::int64_t off = tile_base + std::int64_t(cb) * 32;
+            half2 b[8];
+            volta_decode_nvfp4_u2(__ldg(reinterpret_cast<const uint2*>(p.codes + off * 8)),
+                                  __ldg(p.scales + off), b);
+            consume_gm(cb, b);
+        }
+    } else {
+        constexpr int kBatch = 4;
+        int cb               = begin;
+        for (; cb + kBatch <= end; cb += kBatch) {
+            uint4 cw[kBatch];
+#pragma unroll
+            for (int u = 0; u < kBatch; ++u) {
+                const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
+                cw[u]                  = __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16));
+            }
+#pragma unroll
+            for (int u = 0; u < kBatch; ++u) {
+                half2 b[8];
+                volta_decode_packed_group<Operands>(cw[u], 0u, b);
+                consume_gm(cb + u, b);
+            }
+        }
+        for (; cb < end; ++cb) {
+            const std::int64_t off = tile_base + std::int64_t(cb) * 32;
+            half2 b[8];
+            volta_decode_packed_group<Operands>(
+                __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16)), 0u, b);
+            consume_gm(cb, b);
+        }
+    }
+
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int token = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            float sum       = c[tile][0][i];
+            if constexpr (Accumulators > 1) {
+#pragma unroll
+                for (int a = 1; a < Accumulators; ++a) sum += c[tile][a][i];
+            }
+            partial[warp][(tile * 8 + token) * 32 + qp * 8 + col] = sum;
+        }
+    }
+    __syncthreads();
+
+    if constexpr (Paired) {
+        const int total_pairs = Tiles * 8 * 16;
+        for (int e = threadIdx.x; e < total_pairs; e += Threads) {
+            const int token = e >> 4;
+            const int local = e & 15;
+            const int row   = int(blockIdx.x) * 16 + local;
+            if (row < p.rows / 2) {
+                if (token < p.tokens) {
+                    float g_val = 0.0f, u_val = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < Warps; ++w) {
+                        g_val += partial[w][token * 32 + local];
+                        u_val += partial[w][token * 32 + local + 16];
+                    }
+                    g_val *= 256.f * volta_weight_factor(p, row);
+                    u_val *= 256.f * volta_weight_factor(p, row + p.rows / 2);
+                    epilogue.apply_pair(output, row, token, g_val, u_val);
+                } else if constexpr (requires { output.store_zero(row, token); }) {
+                    output.store_zero(row, token);
+                }
+            }
+        }
+    } else {
+        for (int e = threadIdx.x; e < p.tokens * 32; e += Threads) {
+            const int local = e & 31;
+            const int token = e >> 5;
+            const int row   = int(blockIdx.x) * 32 + local;
+            if (row < p.rows) {
+                float value = 0.0f;
+#pragma unroll
+                for (int w = 0; w < Warps; ++w) value += partial[w][e];
+                value *= 256.f * volta_weight_factor(p, row);
+                output.store(row, token, epilogue.apply(row, token, value));
+            }
+        }
+        if constexpr (requires { output.store_zero(0, 0); }) {
+            for (int e = p.tokens * 32 + threadIdx.x; e < Tiles * 8 * 32; e += Threads) {
+                const int local = e & 31;
+                const int token = e >> 5;
+                const int row   = int(blockIdx.x) * 32 + local;
+                if (row < p.rows) output.store_zero(row, token);
+            }
+        }
+    }
+}
 
 } // namespace ninfer::ops::detail
