@@ -1,5 +1,6 @@
 #include "core/platform.h"
 #if NINFER_TARGET_V100
+#    include "ops/softmax_attention/dense/causal_cache/int8/volta_direct.h"
 #    include "ops/softmax_attention/dense/causal_cache/volta/flash.h"
 #endif
 #include "ops/softmax_attention/dense/causal_cache/int8/launch.h"
@@ -10,6 +11,7 @@
 namespace ninfer::ops::detail {
 namespace {
 
+#if !NINFER_TARGET_V100
 template <class G, int Tokens, class Input, bool Writable>
 void grouped(const CausalAttentionOperands& p, Int8KvCacheView<Writable> cache, Input input,
              CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
@@ -70,6 +72,21 @@ void execute_grouped(const Tensor& q, const Tensor& positions, float scale, Cach
     else
         grouped_instance<CausalD256H16Kv2>(p, view, input, plan.partition, partial.view(), stream);
 }
+#else
+void execute_volta_direct(const CausalAttentionOperands& p, Int8KvReadView cache,
+                          const Int8KvCausalPlan& plan, MemoryArena& workspace,
+                          cudaStream_t stream) {
+    auto scope         = workspace.scope();
+    const auto partial = allocate_causal_partials(workspace, plan.query_heads, plan.width,
+                                                  plan.partition.capacity, plan.batch);
+    auto* prepared_q   = static_cast<half*>(
+        workspace
+            .alloc_bytes(volta_direct_i8_prepared_q_bytes(plan.query_heads, plan.width, plan.batch),
+                         256)
+            .data);
+    volta_direct_i8_attention(p, cache, plan.partition, partial.view(), prepared_q, stream);
+}
+#endif
 
 template <class G, int Tokens>
 void parallel_grouped(const CausalAttentionOperands& p, Int8KvReadView cache,
@@ -130,6 +147,19 @@ void int8_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const cudaStream_t stream = execution.stream();
     const auto plan           = select_int8_kv_causal_plan(q.ne[1], q.ne[2], q.ne[3], envelope,
                                                            execution.multiprocessor_count());
+#if NINFER_TARGET_V100
+    kv::launch_paged_write(select_int8_kv_write(k.ne[1], k.ne[2], k.ne[3]), k, v, positions, valid,
+                           rows, cache, stream);
+    const auto p = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
+    const auto view =
+        make_quantized_causal_cache_view<Int8KvCacheView<false>>(cache, &valid, &rows);
+    if (plan.family == Int8KvFamily::Tiled)
+        tiled(p, view, workspace, execution.multiprocessor_count(), stream);
+    else if (plan.family == Int8KvFamily::ParallelGrouped)
+        execute_parallel(p, view, plan, workspace, stream);
+    else
+        execute_volta_direct(p, view, plan, workspace, stream);
+#else
     if (plan.family != Int8KvFamily::Grouped) {
         kv::launch_paged_write(select_int8_kv_write(k.ne[1], k.ne[2], k.ne[3]), k, v, positions,
                                valid, rows, cache, stream);
@@ -146,6 +176,7 @@ void int8_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                                           static_cast<const __nv_bfloat16*>(v.data)},
                         plan, workspace, out, stream);
     }
+#endif
 }
 
 void int8_kv_cached_attention(const Tensor& q, const Tensor& positions, float scale,
@@ -156,17 +187,20 @@ void int8_kv_cached_attention(const Tensor& q, const Tensor& positions, float sc
     const auto plan =
         select_int8_kv_causal_plan(q.ne[1], q.ne[2], 1, envelope, execution.multiprocessor_count());
     const auto view = single_row_paged_kv_batch_view(cache);
+    const auto p    = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
+    const auto read = make_quantized_causal_cache_view<Int8KvCacheView<false>>(view);
     if (plan.family == Int8KvFamily::Tiled)
-        tiled(make_causal_operands(q, positions, out, scale, envelope.max_visible_keys),
-              make_quantized_causal_cache_view<Int8KvCacheView<false>>(view), workspace,
-              execution.multiprocessor_count(), stream);
+        tiled(p, read, workspace, execution.multiprocessor_count(), stream);
     else if (plan.family == Int8KvFamily::ParallelGrouped)
-        execute_parallel(make_causal_operands(q, positions, out, scale, envelope.max_visible_keys),
-                         make_quantized_causal_cache_view<Int8KvCacheView<false>>(view), plan,
-                         workspace, stream);
-    else
+        execute_parallel(p, read, plan, workspace, stream);
+    else {
+#if NINFER_TARGET_V100
+        execute_volta_direct(p, read, plan, workspace, stream);
+#else
         execute_grouped(q, positions, scale, view, nullptr, nullptr, CausalCachedInput{}, plan,
                         workspace, out, stream);
+#endif
+    }
 }
 
 } // namespace ninfer::ops::detail

@@ -1,5 +1,6 @@
 #include "core/platform.h"
 #if NINFER_TARGET_V100
+#    include "ops/softmax_attention/dense/causal_cache/int8/volta_direct.h"
 #    include "ops/softmax_attention/dense/causal_cache/volta/flash.h"
 #endif
 #include "ops/softmax_attention/dense/causal_cache/int8/plan.h"
@@ -44,9 +45,11 @@ Int8KvCausalPlan select_int8_kv_causal_plan(int heads, int width, int batch,
             : sms;
     CausalKvPartition partition{1, causal_partition_target(budget, independent_tiles)};
     // Bound partial traffic by keeping enough KV work in each split.
-    // Volta's emulated INT8 QK is latency-sensitive: keep short contexts spread
-    // across SMs instead of assigning 128/256 keys to a handful of CTAs.
-    partition.key_shift = NINFER_TARGET_V100 ? 6 : (width == 1 ? 7 : 8) - (heads == 16 ? 1 : 0);
+    // On Volta, native HMMA direct INT8 operates on 32-key tiles and saturates SMs at 1K+ with
+    // key_shift=5 (32 keys/split min).
+    partition.key_shift = NINFER_TARGET_V100
+                              ? (family == Int8KvFamily::Grouped ? 5 : 6)
+                              : (width == 1 ? 7 : 8) - (heads == 16 ? 1 : 0);
     partition.capacity  = partition.active(envelope.max_visible_keys);
     return {family, heads, width, batch, envelope, partition};
 }
@@ -62,6 +65,11 @@ std::size_t int8_kv_workspace_bytes(int heads, int batch, int min_width, int max
         const int splits = plan.partition.capacity;
         WorkspaceLayoutBuilder layout;
         (void)allocate_causal_partials(layout, heads, width, splits, batch);
+#if NINFER_TARGET_V100
+        if (plan.family == Int8KvFamily::Grouped) {
+            (void)layout.alloc_bytes(volta_direct_i8_prepared_q_bytes(heads, width, batch), 256);
+        }
+#endif
         maximum = std::max(maximum, layout.peak_bytes(1));
     }
 #if NINFER_TARGET_V100
