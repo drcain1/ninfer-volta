@@ -52,6 +52,12 @@ void q8_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, fl
         return launch_q8_swiglu_n2048_k4096(x, w, out, limit, clamped, stream);
 #endif
     if (clamped) throw std::invalid_argument("q8 linear_swiglu: unsupported clamped geometry");
+#if NINFER_TARGET_V100
+    if (w.layout == QuantLayout::VoltaQpn && w.n == 34816 && w.k == 5120) {
+        select_q8_swiglu_n34816_k5120(1)(x, w, out, stream);
+        return;
+    }
+#endif
     select_q8_linear_swiglu(w.n, w.k, x.ne[1])(x, w, out, stream);
 }
 } // namespace ninfer::ops::detail

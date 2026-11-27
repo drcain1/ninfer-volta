@@ -81,21 +81,22 @@ void launch(Plan plan, const Tensor& x, const Weight& weight, const Tensor& base
     const int tokens  = x.ne[1] * x.ne[2];
     const Tensor flat = x.view({x.ne[0], tokens});
     Tensor result     = projected.view({kHidden, tokens});
-    switch (plan.projection) {
-    case Projection::TiledMma: {
 #if NINFER_TARGET_V100
-        if (tokens <= 16) {
-            launch_q8_volta_eight_tokens(flat, weight, result, stream);
+    if (tokens <= 16 || weight.layout == QuantLayout::VoltaQpn) {
+        launch_q8_volta_eight_tokens(flat, weight, result, stream);
+    } else
+#endif
+    {
+        switch (plan.projection) {
+        case Projection::TiledMma: {
+            const auto& launchers = x.ne[0] == 4096 ? k4096 : k17408;
+            launchers[plan.tile_index](flat, weight, result, stream);
             break;
         }
-#endif
-        const auto& launchers = x.ne[0] == 4096 ? k4096 : k17408;
-        launchers[plan.tile_index](flat, weight, result, stream);
-        break;
-    }
-    case Projection::MmaK128:
-        launch_q8_a16_mma_r64x32_t64_k128_a1(flat, weight, result, stream);
-        break;
+        case Projection::MmaK128:
+            launch_q8_a16_mma_r64x32_t64_k128_a1(flat, weight, result, stream);
+            break;
+        }
     }
     const dim3 grid((kHidden + 255) / 256, tokens);
     finish_kernel<<<grid, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(projected.data),

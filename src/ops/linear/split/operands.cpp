@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear/split/dispatch.h"
 #include "ops/common/host/operands.h"
 
@@ -43,7 +44,9 @@ void validate_weight(const Weight& w) {
     const bool q8   = w.qtype == QType::Q8_G32_FP16;
     const bool q5   = w.qtype == QType::Q5_G64_FP16;
     const int group = q8 ? 32 : 64;
-    require(w.layout == QuantLayout::RowSplit && w.group == group && w.group_size == group &&
+    const bool layout_ok = w.layout == QuantLayout::RowSplit ||
+                           (NINFER_TARGET_V100 && q8 && w.layout == QuantLayout::VoltaQpn);
+    require(layout_ok && w.group == group && w.group_size == group &&
                 w.scale_dtype == DType::FP16 && operand::aligned(w.scales, q8 ? 16 : 4) &&
                 (q5 ? operand::aligned(w.qhigh, 16) && w.high_plane_bytes > 0
                     : !w.qhigh && !w.high_plane_bytes),

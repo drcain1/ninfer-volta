@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/dynamic_grouped_conv/operands.h"
 #include "ops/common/host/operands.h"
 
@@ -44,7 +45,9 @@ std::uint64_t required_q8_payload_bytes(std::int32_t input_rows) {
 
 void validate_add_weight(const Weight& weight, std::int32_t input_rows) {
     const std::uint64_t payload_bytes = required_q8_payload_bytes(input_rows);
-    if (weight.qtype != QType::Q8_G32_FP16 || weight.layout != QuantLayout::RowSplit ||
+    const bool layout_ok = weight.layout == QuantLayout::RowSplit ||
+                           (NINFER_TARGET_V100 && weight.layout == QuantLayout::VoltaQpn);
+    if (weight.qtype != QType::Q8_G32_FP16 || !layout_ok ||
         weight.scale_dtype != DType::FP16 || weight.group_size != 32 || weight.group != 32 ||
         weight.ndim != 2 || weight.n != kHidden || weight.k != input_rows ||
         weight.shape[0] != kHidden || weight.shape[1] != input_rows || weight.shape[2] != 1 ||

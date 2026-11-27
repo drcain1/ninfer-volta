@@ -88,6 +88,15 @@ void volta_gdn_gm_input_proj_conv_update(const void* gm_x, std::int32_t k, std::
                                          GdnConvOutputs out, MemoryArena& workspace,
                                          CudaExecutionView execution);
 
+// Load-time in-place prepacking of Q8/Q4 RowSplit weights into coalesced VoltaQpn layout.
+void volta_prepack_q8_qpn(Weight& weight, CudaExecutionView execution);
+void volta_prepack_q4_qpn(Weight& weight, CudaExecutionView execution);
+
+// Stage [K, tokens] BF16 (K%16==0, 1<=tokens<=16) into stream-local GroupMajor FP16 scratch.
+// Returns nullptr if staging is unavailable (e.g., unsupported K or uninitialized during capture).
+const void* volta_stage_bf16_to_gm(const void* bf16_x, std::int32_t k, std::int32_t tokens,
+                                   cudaStream_t stream);
+
 } // namespace ninfer::ops
 
 #endif

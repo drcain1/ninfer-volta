@@ -12,7 +12,10 @@
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 #include <variant>
 
 namespace ninfer::ops {
@@ -441,7 +444,262 @@ void launch_gm_linear(const void* gm_x, int k, int tokens, const Weight& w, Outp
     CUDA_CHECK(cudaGetLastError());
 }
 
+__device__ __forceinline__ int qpn_prepack_row(std::int64_t tile, int lane) {
+    return static_cast<int>(tile * 32) + ((lane >> 2) & 3) * 8 + (lane & 3) +
+           ((lane & 16) ? 4 : 0);
+}
+
+// Q8 codes: [N/32 tile][K/128 block][8 16B slices][lane] (512B coalesced warp loads).
+__global__ void prepack_q8_codes_kernel(const std::uint8_t* __restrict__ input,
+                                        std::uint8_t* __restrict__ output, int n, int k) {
+    const std::int64_t idx   = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int blocks         = k / 128;
+    const std::int64_t count = static_cast<std::int64_t>(n / 32) * blocks * 8 * 32;
+    if (idx >= count) return;
+    const int lane           = static_cast<int>(idx & 31);
+    const int slice          = static_cast<int>((idx >> 5) & 7);
+    const std::int64_t tb    = idx >> 8;
+    const int block          = static_cast<int>(tb % blocks);
+    const std::int64_t tile  = tb / blocks;
+    const int row            = qpn_prepack_row(tile, lane);
+    reinterpret_cast<uint4*>(output)[idx] = *reinterpret_cast<const uint4*>(
+        input + static_cast<std::int64_t>(row) * k + block * 128 + slice * 16);
+}
+
+// Q8 scales: [N/32 tile][K/128 block][lane] x 4 FP16 (256B coalesced warp loads).
+__global__ void prepack_q8_scales_kernel(const std::uint8_t* __restrict__ input,
+                                         std::uint8_t* __restrict__ output, int n, int k) {
+    const std::int64_t idx   = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int blocks         = k / 128;
+    const std::int64_t count = static_cast<std::int64_t>(n / 32) * blocks * 32;
+    if (idx >= count) return;
+    const int lane                = static_cast<int>(idx & 31);
+    const std::int64_t tb         = idx >> 5;
+    const int block               = static_cast<int>(tb % blocks);
+    const std::int64_t tile       = tb / blocks;
+    const int row                 = qpn_prepack_row(tile, lane);
+    const std::int64_t row_sbytes = static_cast<std::int64_t>(k / 32) * 2;
+    reinterpret_cast<uint2*>(output)[idx] = *reinterpret_cast<const uint2*>(
+        input + static_cast<std::int64_t>(row) * row_sbytes + block * 8);
+}
+
+// Q4 codes: [N/32 tile][K/64 group][half(0..1)][lane] x 16B (512B coalesced warp loads).
+__global__ void prepack_q4_codes_kernel(const std::uint8_t* __restrict__ input,
+                                        std::uint8_t* __restrict__ output, int n,
+                                        std::int64_t groups) {
+    const std::int64_t idx   = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t count = static_cast<std::int64_t>(n / 32) * groups * 64;
+    if (idx >= count) return;
+    const int lane           = static_cast<int>(idx & 31);
+    const int half_idx       = static_cast<int>((idx >> 5) & 1);
+    const std::int64_t tg    = idx >> 6;
+    const std::int64_t group = tg % groups;
+    const std::int64_t tile  = tg / groups;
+    const int row            = qpn_prepack_row(tile, lane);
+    const auto* src          = reinterpret_cast<const uint4*>(
+                          input + (static_cast<std::int64_t>(row) * groups + group) * 32) +
+                      half_idx;
+    reinterpret_cast<uint4*>(output)[idx] = *src;
+}
+
+// Q4 scales: [N/32 tile][K/64 group][lane] x 2B (64B coalesced warp loads).
+__global__ void prepack_q4_scales_kernel(const std::uint16_t* __restrict__ input,
+                                         std::uint16_t* __restrict__ output, int n,
+                                         std::int64_t groups) {
+    const std::int64_t idx   = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int64_t count = static_cast<std::int64_t>(n / 32) * groups * 32;
+    if (idx >= count) return;
+    const int lane           = static_cast<int>(idx & 31);
+    const std::int64_t tg    = idx >> 5;
+    const std::int64_t group = tg % groups;
+    const std::int64_t tile  = tg / groups;
+    output[idx] = input[static_cast<std::int64_t>(qpn_prepack_row(tile, lane)) * groups + group];
+}
+
+struct ScopedTempCudaBuffer {
+    void* ptr = nullptr;
+    explicit ScopedTempCudaBuffer(std::size_t bytes) { CUDA_CHECK(cudaMalloc(&ptr, bytes)); }
+    ~ScopedTempCudaBuffer() {
+        if (ptr) (void)cudaFree(ptr);
+    }
+    ScopedTempCudaBuffer(const ScopedTempCudaBuffer&)            = delete;
+    ScopedTempCudaBuffer& operator=(const ScopedTempCudaBuffer&) = delete;
+};
+
 } // namespace
+
+void volta_prepack_q8_qpn(Weight& weight, CudaExecutionView execution) {
+    if (weight.qtype != QType::Q8_G32_FP16)
+        throw std::invalid_argument("volta_prepack_q8_qpn: expected Q8_G32_FP16 weight");
+    if (weight.layout == QuantLayout::VoltaQpn) return;
+    const int n = weight.n, k = weight.k;
+    if (weight.layout != QuantLayout::RowSplit || n <= 0 || k <= 0 || n % 32 != 0 || k % 128 != 0 ||
+        weight.padded_shape[1] != k || weight.qdata == nullptr || weight.scales == nullptr)
+        throw std::invalid_argument("volta_prepack_q8_qpn: requires aligned N%32 K%128 RowSplit");
+
+    const std::size_t code_bytes  = static_cast<std::size_t>(n) * static_cast<std::size_t>(k);
+    const std::size_t scale_bytes = static_cast<std::size_t>(n) * static_cast<std::size_t>(k / 32) * 2;
+    const cudaStream_t stream     = execution.stream();
+    ScopedTempCudaBuffer scratch(code_bytes);
+
+    const std::int64_t code_items = static_cast<std::int64_t>(n / 32) * (k / 128) * 8 * 32;
+    prepack_q8_codes_kernel<<<static_cast<unsigned>((code_items + 255) / 256), 256, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weight.qdata), static_cast<std::uint8_t*>(scratch.ptr), n,
+        k);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(weight.qdata), scratch.ptr, code_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+
+    const std::int64_t scale_items = static_cast<std::int64_t>(n / 32) * (k / 128) * 32;
+    prepack_q8_scales_kernel<<<static_cast<unsigned>((scale_items + 255) / 256), 256, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weight.scales), static_cast<std::uint8_t*>(scratch.ptr), n,
+        k);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(weight.scales), scratch.ptr, scale_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    weight.layout = QuantLayout::VoltaQpn;
+}
+
+void volta_prepack_q4_qpn(Weight& weight, CudaExecutionView execution) {
+    if (weight.qtype != QType::Q4_G64_FP16)
+        throw std::invalid_argument("volta_prepack_q4_qpn: expected Q4_G64_FP16 weight");
+    if (weight.layout == QuantLayout::VoltaQpn) return;
+    const int n = weight.n, k = weight.k;
+    if (weight.layout != QuantLayout::RowSplit || n <= 0 || k <= 0 || n % 32 != 0 || k % 64 != 0 ||
+        weight.padded_shape[1] != k || weight.qdata == nullptr || weight.scales == nullptr)
+        throw std::invalid_argument("volta_prepack_q4_qpn: requires aligned N%32 K%64 RowSplit");
+
+    const std::int64_t groups     = k / 64;
+    const std::int64_t items      = static_cast<std::int64_t>(n / 32) * groups * 32;
+    const std::size_t code_bytes  = static_cast<std::size_t>(items) * 32;
+    const std::size_t scale_bytes = static_cast<std::size_t>(items) * 2;
+    const cudaStream_t stream     = execution.stream();
+    ScopedTempCudaBuffer scratch(code_bytes);
+
+    prepack_q4_codes_kernel<<<static_cast<unsigned>((items * 2 + 255) / 256), 256, 0, stream>>>(
+        static_cast<const std::uint8_t*>(weight.qdata), static_cast<std::uint8_t*>(scratch.ptr), n,
+        groups);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(weight.qdata), scratch.ptr, code_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+
+    prepack_q4_scales_kernel<<<static_cast<unsigned>((items + 255) / 256), 256, 0, stream>>>(
+        static_cast<const std::uint16_t*>(weight.scales),
+        static_cast<std::uint16_t*>(scratch.ptr), n, groups);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(weight.scales), scratch.ptr, scale_bytes,
+                               cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    weight.layout = QuantLayout::VoltaQpn;
+}
+
+namespace {
+
+template <int Tiles>
+__global__ __launch_bounds__(256) void stage_bf16_to_gm_kernel(
+    const __nv_bfloat16* __restrict__ x, uint4* __restrict__ out_gm, int k, int tokens,
+    int total_vecs) {
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (idx >= total_vecs) return;
+    // idx layout: ((group * Tiles + tile) * 2 + khalf) * 8 + r
+    const int r       = idx & 7;
+    const int khalf   = (idx >> 3) & 1;
+    const int gt      = idx >> 4;
+    const int tile    = (Tiles == 1) ? 0 : (gt & 1);
+    const int group   = (Tiles == 1) ? gt : (gt >> 1);
+    const int token   = tile * 8 + r;
+    if (token >= tokens) {
+        out_gm[idx] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const int kbase = group * 16 + khalf * 8;
+    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
+        x + static_cast<std::int64_t>(token) * k + kbase));
+    const auto* pairs = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    uint4 packed;
+    auto* dst = reinterpret_cast<half2*>(&packed);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 fv = __bfloat1622float2(pairs[j]);
+        dst[j]          = __floats2half2_rn(fv.x, fv.y);
+    }
+    out_gm[idx] = packed;
+}
+
+struct StageScratchEntry {
+    void* ptr            = nullptr;
+    std::size_t capacity = 0;
+};
+
+struct StageKey {
+    int device;
+    cudaStream_t stream;
+    bool operator==(const StageKey&) const = default;
+};
+
+struct StageKeyHash {
+    std::size_t operator()(const StageKey& key) const noexcept {
+        return std::hash<int>{}(key.device) ^
+               (std::hash<std::uintptr_t>{}(reinterpret_cast<std::uintptr_t>(key.stream)) << 1);
+    }
+};
+
+void* get_stage_scratch(cudaStream_t stream, std::size_t bytes) {
+    constexpr std::size_t kMaxStageBytes = std::size_t{32768} * 16 * sizeof(half); // 1 MiB
+    if (bytes > kMaxStageBytes) return nullptr;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    static std::mutex mutex;
+    static std::unordered_map<StageKey, StageScratchEntry, StageKeyHash> buffers;
+    const std::lock_guard<std::mutex> lock(mutex);
+    auto& entry = buffers[{device, stream}];
+    if (entry.ptr && entry.capacity >= bytes) return entry.ptr;
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
+        capture != cudaStreamCaptureStatusNone) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    if (!entry.ptr) {
+        if (cudaMalloc(&entry.ptr, kMaxStageBytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            entry.ptr      = nullptr;
+            entry.capacity = 0;
+            return nullptr;
+        }
+        entry.capacity = kMaxStageBytes;
+    }
+    return entry.ptr;
+}
+
+} // namespace
+
+const void* volta_stage_bf16_to_gm(const void* bf16_x, std::int32_t k, std::int32_t tokens,
+                                   cudaStream_t stream) {
+    if (!bf16_x || k <= 0 || (k & 15) != 0 || tokens < 1 || tokens > kVoltaGmMaxTokens)
+        return nullptr;
+    const std::size_t bytes = volta_gm_buffer_bytes(k, tokens);
+    void* scratch           = get_stage_scratch(stream, bytes);
+    if (!scratch) return nullptr;
+    const int tiles      = tokens <= 8 ? 1 : 2;
+    const int total_vecs = (k / 16) * tiles * 16;
+    const unsigned grid  = static_cast<unsigned>((total_vecs + 255) / 256);
+    if (tiles == 1) {
+        stage_bf16_to_gm_kernel<1><<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(bf16_x), static_cast<uint4*>(scratch), k, tokens,
+            total_vecs);
+    } else {
+        stage_bf16_to_gm_kernel<2><<<grid, 256, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(bf16_x), static_cast<uint4*>(scratch), k, tokens,
+            total_vecs);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return scratch;
+}
 
 void volta_rmsnorm_offset_to_gm(const Tensor& x, const Tensor& weight, float eps, void* out_gm,
                                 CudaExecutionView execution) {

@@ -86,7 +86,7 @@ void launch_split(const Tensor& x, Weights weights, std::span<const Tensor> out,
                   cudaStream_t stream) {
     const auto& w = weights.first;
 #if NINFER_TARGET_V100
-    if (x.ne[1] <= 16) {
+    if (x.ne[1] <= 16 || w.layout == QuantLayout::VoltaQpn) {
         const Output output{static_cast<__nv_bfloat16*>(out[0].data),
                             static_cast<__nv_bfloat16*>(out[1].data),
                             static_cast<__nv_bfloat16*>(out[2].data)};

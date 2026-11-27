@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ninfer/ops/linear_topk.h"
 #include "ops/linear/topk/dispatch.h"
 
@@ -21,8 +22,13 @@ void execute(const Tensor& hidden, const Weight& head, detail::LinearTopKProfile
     }
     detail::validate_topk_io(hidden, ids, scores);
     detail::validate_topk_head(head, profile, id_map);
+    const int max_chunk =
+#if NINFER_TARGET_V100
+        head.layout == QuantLayout::VoltaQpn ? 16 :
+#endif
+        detail::kLinearTopKMaxChunkColumns;
     for (int first = 0; first < hidden.ne[1];) {
-        const int columns  = std::min(detail::kLinearTopKMaxChunkColumns, hidden.ne[1] - first);
+        const int columns  = std::min(max_chunk, hidden.ne[1] - first);
         const auto x       = hidden.slice(1, first, columns);
         auto out_ids       = ids.slice(1, first, columns);
         auto out_scores    = scores.slice(1, first, columns);

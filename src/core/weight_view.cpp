@@ -357,6 +357,14 @@ Weight native_weight(const WeightView& view, float input_divisor) {
                 throw std::invalid_argument("Volta NVFP4 requires a positive finite divisor");
             out.weight_scale_divisor = region.parent->weight_divisors[0];
             out.scale_dtype          = DType::FP8_E4M3FN;
+        } else if (g.format == QType::Q8_G32_FP16 || g.format == QType::Q4_G64_FP16) {
+            out.padded_shape[1] = dimension(g.padded_columns);
+            out.scale_dtype     = DType::FP16;
+            out.scale_ne[0]     = dimension(g.padded_columns / g.group_size);
+            out.scale_ne[1]     = out.n;
+            out.scale_nb[0]     = 2;
+            out.scale_nb[1]     = static_cast<std::int64_t>(g.scale_row_bytes);
+            out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
         } else {
             out.scale_dtype = DType::BF16;
             out.scale_ne[0] = out.n;

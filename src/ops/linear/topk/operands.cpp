@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear/topk/dispatch.h"
 #include "ops/common/host/operands.h"
 
@@ -61,8 +62,10 @@ void require_q8(const Weight& head) {
 }
 
 void require_q4(const Weight& head) {
+    const bool layout_ok = head.layout == QuantLayout::RowSplit ||
+                           (NINFER_TARGET_V100 && head.layout == QuantLayout::VoltaQpn);
     const bool common =
-        head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit &&
+        head.qtype == QType::Q4_G64_FP16 && layout_ok &&
         head.scale_dtype == DType::FP16 && head.group_size == 64 && head.group == 64 &&
         head.ndim == 2 && head.n == detail::kLinearTopKMappedRows &&
         head.k == detail::kLinearTopKHidden && head.shape[0] == head.n && head.shape[1] == head.k &&

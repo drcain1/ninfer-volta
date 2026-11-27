@@ -98,8 +98,10 @@ static void execute_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor
     const bool fp8_weight   = w.qtype == QType::FP8_E4M3FN_ROW_BF16;
     const bool nvfp4_weight = w.qtype == QType::NVFP4;
     if (!fp8_weight && !nvfp4_weight) {
-        const int group = q8_weight ? 32 : 64;
-        if (w.layout != QuantLayout::RowSplit || w.scale_dtype != DType::FP16 || w.ndim != 2 ||
+        const int group      = q8_weight ? 32 : 64;
+        const bool layout_ok = w.layout == QuantLayout::RowSplit ||
+                               (NINFER_TARGET_V100 && q8_weight && w.layout == QuantLayout::VoltaQpn);
+        if (!layout_ok || w.scale_dtype != DType::FP16 || w.ndim != 2 ||
             w.shape[0] != w.n || w.shape[1] != w.k || w.group_size != group || w.group != group ||
             w.qdata == nullptr || w.scales == nullptr ||
             (q8_weight && (w.qhigh != nullptr || w.high_plane_bytes != 0)))

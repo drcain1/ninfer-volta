@@ -1,6 +1,10 @@
 #include "models/qwen3_5/load.h"
 
+#include "core/platform.h"
 #include "models/common/bindings.h"
+#if NINFER_TARGET_V100
+#    include "ninfer/ops/volta_fused.h"
+#endif
 
 namespace ninfer::models::qwen3_5 {
 
@@ -75,6 +79,73 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     }
     auto bound = resolve_weights(std::move(pending), backing, plan.devices_);
     auto banks = moe::bind_banks(definition->expert_banks(), backing, plan.bank_devices_);
+#if NINFER_TARGET_V100
+    if (definition->config().draft && definition->config().draft->dflash2 &&
+        definition->weights().draft) {
+        auto prepack_parent = [&](const WeightParent* parent, bool paired) {
+            if (!parent || parent->device != device.device()) return;
+            auto& mutable_parent = const_cast<WeightParent&>(*parent);
+            auto& g              = mutable_parent.geometry;
+            if (g.layout != QuantLayout::RowSplit || g.shape.size() != 2) return;
+            const auto n = g.shape[0], k = g.shape[1];
+            if (g.padded_columns != k || (n % (paired ? 64 : 32)) != 0) return;
+            Weight w{};
+            w.device          = mutable_parent.device;
+            w.qtype           = g.format;
+            w.layout          = g.layout;
+            w.n               = static_cast<std::int32_t>(n);
+            w.k               = static_cast<std::int32_t>(k);
+            w.padded_shape[0] = w.n;
+            w.padded_shape[1] = w.k;
+            w.qdata           = mutable_parent.data;
+            w.scales          = mutable_parent.data + g.scale_offset;
+            if (g.format == QType::Q8_G32_FP16 && (k % 128) == 0) {
+                ops::volta_prepack_q8_qpn(w, device.transfer_view());
+                g.layout = QuantLayout::VoltaQpn;
+            } else if (g.format == QType::Q4_G64_FP16 && !paired && (k % 64) == 0) {
+                ops::volta_prepack_q4_qpn(w, device.transfer_view());
+                g.layout = QuantLayout::VoltaQpn;
+            }
+        };
+        const auto& draft = *definition->weights().draft;
+        for (const auto& layer : draft.layers) {
+            const auto& a   = layer.attention;
+            const auto& qv  = bound.at(a.query.index).view;
+            const auto& kv  = bound.at(a.key.index).view;
+            const auto& vv  = bound.at(a.value.index).view;
+            const auto& ckv = bound.at(a.context_key.index).view;
+            const auto& cvv = bound.at(a.context_value.index).view;
+            const bool qkv_shared_with_context =
+                !qv.parts.empty() &&
+                ((!ckv.parts.empty() && ckv.parts[0].parent == qv.parts[0].parent) ||
+                 (!cvv.parts.empty() && cvv.parts[0].parent == qv.parts[0].parent));
+            if (!qkv_shared_with_context && qv.parts.size() == 1 && kv.parts.size() == 1 &&
+                vv.parts.size() == 1 && qv.parts[0].parent &&
+                qv.parts[0].parent == kv.parts[0].parent &&
+                qv.parts[0].parent == vv.parts[0].parent && qv.parts[0].begin == 0 &&
+                qv.parts[0].end == kv.parts[0].begin && kv.parts[0].end == vv.parts[0].begin &&
+                vv.parts[0].end == qv.parts[0].parent->geometry.elements) {
+                prepack_parent(qv.parts[0].parent, false);
+            }
+            const auto& ov = bound.at(a.output.index).view;
+            if (is_complete_weight(ov)) prepack_parent(ov.parts.front().parent, false);
+            const auto& gv = bound.at(layer.mlp.gate.index).view;
+            const auto& uv = bound.at(layer.mlp.up.index).view;
+            if (gv.parts.size() == 1 && uv.parts.size() == 1 && gv.parts[0].parent &&
+                gv.parts[0].parent == uv.parts[0].parent && gv.parts[0].begin == 0 &&
+                gv.parts[0].end == uv.parts[0].begin &&
+                uv.parts[0].end == gv.parts[0].parent->geometry.elements) {
+                prepack_parent(gv.parts[0].parent, true);
+            }
+            const auto& dv = bound.at(layer.mlp.down.index).view;
+            if (is_complete_weight(dv)) prepack_parent(dv.parts.front().parent, false);
+        }
+        if (definition->weights().proposal) {
+            const auto& hv = bound.at(definition->weights().proposal->head.index).view;
+            if (is_complete_weight(hv)) prepack_parent(hv.parts.front().parent, false);
+        }
+    }
+#endif
     return std::unique_ptr<ModelShard>(new ModelShard(std::move(definition), std::move(backing),
                                                       std::move(bound), std::move(banks)));
 }
