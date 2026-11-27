@@ -250,6 +250,16 @@ CudaHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) const
     return registered.subspan(offset, parent.geometry.bytes);
 }
 
+void MaterializedArtifact::expose_registered_parent(ObjectHandle handle) {
+    if (has_device(handle)) return;
+    const auto mapping = host_transfer_view(handle);
+    if (!mapping.device_address) throw ArtifactError("weight requires a registered Host backing");
+    auto parent = host_parent(handle);
+    parent.device = mapping.cuda_device;
+    parent.data = static_cast<const std::byte*>(mapping.device_address);
+    tensors_[object_storage_[handle.index]->index].device = std::move(parent);
+}
+
 const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) const {
     if (!has_device(handle)) { throw ArtifactError("object has no device weight backing"); }
     return *tensors_[object_storage_[handle.index]->index].device;

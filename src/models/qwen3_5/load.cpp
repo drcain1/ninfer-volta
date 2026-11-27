@@ -14,7 +14,8 @@ ResolvedLoadPlan::ResolvedLoadPlan(const artifact::Reader& reader,
 
 ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
                               std::shared_ptr<const ModelDefinition> definition, Device cuda,
-                              std::optional<Device> main_experts) {
+                              std::optional<Device> main_experts,
+                              DraftGatherPlacement draft_gathers) {
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("model definition belongs to another artifact");
     const auto expert_device = main_experts.value_or(cuda);
@@ -32,14 +33,30 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         }
     }
     std::vector<artifact::PlacementRequest> requests;
-    for (std::size_t i = 0; i < devices.size(); ++i)
-        for (const auto& part : definition->parameter({i}).binding.parts)
-            requests.push_back({part.object, devices[i],
-                                devices[i] == Device::cpu() ? artifact::HostAccess::CudaTransfer
-                                                            : artifact::HostAccess::CpuOnly});
+    std::vector<artifact::ObjectHandle> mapped_objects;
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        const auto& weights     = definition->weights();
+        const bool is_codebook  = weights.draft && weights.draft->selector &&
+                                  (i == weights.draft->selector->predecessor_codebook.index ||
+                                   i == weights.draft->selector->successor_codebook.index);
+        const bool is_embedding = i == weights.text.token_embedding.index;
+        const bool mapped =
+            (draft_gathers == DraftGatherPlacement::SelectorCodebooks && is_codebook) ||
+            (draft_gathers == DraftGatherPlacement::AllDraftGathers &&
+             (is_codebook || is_embedding));
+        const auto storage_device = mapped ? Device::cpu() : devices[i];
+        for (const auto& part : definition->parameter({i}).binding.parts) {
+            requests.push_back({part.object, storage_device,
+                                storage_device == Device::cpu() ? artifact::HostAccess::CudaTransfer
+                                                                : artifact::HostAccess::CpuOnly});
+            if (mapped) mapped_objects.push_back(part.object);
+        }
+    }
     auto storage = artifact::plan_materialization(reader, requests);
-    return {reader, std::move(definition), std::move(storage), std::move(devices),
-            std::move(banks)};
+    ResolvedLoadPlan plan(reader, std::move(definition), std::move(storage), std::move(devices),
+                          std::move(banks));
+    plan.mapped_objects_ = std::move(mapped_objects);
+    return plan;
 }
 
 std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceContext& device,
@@ -48,6 +65,7 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     auto definition = std::move(plan.definition_);
     auto backing    = artifact::materialize(*plan.reader_, std::move(plan.materialization_),
                                             device.transfer_view(), observer);
+    for (auto object : plan.mapped_objects_) backing.expose_registered_parent(object);
     std::vector<PendingWeight> pending;
     pending.reserve(definition->weight_data().size());
     for (std::size_t i = 0; i < definition->weight_data().size(); ++i) {

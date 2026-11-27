@@ -4,6 +4,8 @@
 
 namespace ninfer::models::qwen3_5 {
 
+enum class DraftGatherPlacement { Device, SelectorCodebooks, AllDraftGathers };
+
 // One local materialization. The Reader remains alive until materialize_model returns;
 // the definition and all resulting storage survive independently of it.
 class ResolvedLoadPlan {
@@ -22,7 +24,7 @@ public:
 private:
     friend ResolvedLoadPlan resolve_load(const artifact::Reader&,
                                          std::shared_ptr<const ModelDefinition>, Device,
-                                         std::optional<Device>);
+                                         std::optional<Device>, DraftGatherPlacement);
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
     ResolvedLoadPlan(const artifact::Reader&, std::shared_ptr<const ModelDefinition>,
@@ -31,11 +33,13 @@ private:
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializationPlan materialization_;
     std::vector<Device> devices_, bank_devices_;
+    std::vector<artifact::ObjectHandle> mapped_objects_;
 };
 
-[[nodiscard]] ResolvedLoadPlan resolve_load(const artifact::Reader&,
-                                            std::shared_ptr<const ModelDefinition>, Device,
-                                            std::optional<Device> main_experts = {});
+[[nodiscard]] ResolvedLoadPlan
+resolve_load(const artifact::Reader&, std::shared_ptr<const ModelDefinition>, Device,
+             std::optional<Device> main_experts = {},
+             DraftGatherPlacement draft_gathers = DraftGatherPlacement::Device);
 [[nodiscard]] std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                             const StartupObserver* = nullptr);
 

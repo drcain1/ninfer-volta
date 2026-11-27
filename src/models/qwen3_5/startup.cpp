@@ -24,6 +24,20 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
                            resident.materialization().host_capacity_bytes});
+#if NINFER_TARGET_V100
+    if (options.speculative.backend == SpeculativeBackend::DFlash2) {
+        const auto codebooks =
+            resolve_load(reader_, definition_, device, {}, DraftGatherPlacement::SelectorCodebooks);
+        placements_.push_back({WeightPlacement::HostSelectorCodebooks,
+                               codebooks.materialization().device_capacity_bytes,
+                               codebooks.materialization().host_capacity_bytes});
+        const auto mapped =
+            resolve_load(reader_, definition_, device, {}, DraftGatherPlacement::AllDraftGathers);
+        placements_.push_back({WeightPlacement::HostDraftGathers,
+                               mapped.materialization().device_capacity_bytes,
+                               mapped.materialization().host_capacity_bytes});
+    }
+#endif
     if (architecture_ == Architecture::Qwen3_5Moe) {
         offload_ = detail::describe_moe_plan(*definition_, *profile, options.moe);
         if (offload_) {
@@ -85,9 +99,15 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
 
 std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, WeightPlacement placement,
                                                  const StartupObserver& observer) {
+    const auto gathers = placement == WeightPlacement::HostSelectorCodebooks
+                             ? DraftGatherPlacement::SelectorCodebooks
+                             : placement == WeightPlacement::HostDraftGathers
+                                   ? DraftGatherPlacement::AllDraftGathers
+                                   : DraftGatherPlacement::Device;
     auto resolved =
         resolve_load(reader_, definition_, device.device(),
-                     placement == WeightPlacement::HostExperts ? Device::cpu() : device.device());
+                     placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(),
+                     gathers);
     return materialize_model(std::move(resolved), device, &observer);
 }
 

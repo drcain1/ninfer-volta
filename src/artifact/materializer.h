@@ -45,6 +45,8 @@ public:
     [[nodiscard]] std::span<const std::byte> host_bytes(ObjectHandle handle) const;
     [[nodiscard]] bool has_device(ObjectHandle handle) const noexcept;
     // Empty for an ordinary Host parent. Registration uses materialize's execution device.
+    // Expose registered, immutable gather weights to CUDA using the existing owner's mapping.
+    void expose_registered_parent(ObjectHandle);
     [[nodiscard]] CudaHostView host_transfer_view(ObjectHandle handle) const;
     [[nodiscard]] const WeightParent& parent(StorageId, Device) const;
 
