@@ -1,18 +1,18 @@
 # NInfer Volta (`sm_70`)
 
-Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `40dec5ff`).
+Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `5aaa6486`).
 
-Built specifically to push **DFlash2 speculative decoding (`K=7`) with CUDA graphs** close to the V100's HBM2 ceiling while keeping full **232,000-token context**, INT8 KV cache, prefix reuse, vision, and 2-lane concurrency inside a single 32 GB card—with no Python inference runtime.
+Built specifically to push **DFlash2 speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill** close to the V100's hardware ceilings while keeping full **232,000-token context**, INT8 KV cache, prefix reuse, vision, and 2-lane concurrency inside a single 32 GB card—with no Python inference runtime.
 
 ## Highlights
 
-Measured on a single **Tesla V100 PCIe 32 GB (170 W)** running **Swift 1.5 Qwen3.8 27B OrcaRouter NVFP4** at **232K max context** (`int8` KV, `8.59 GiB` host cache, vision + prefix reuse enabled, 2 lanes):
+Measured on a single **Tesla V100 PCIe 32 GB (170 W, stock 877.5 MHz HBM2)** running **Swift 1.5 Qwen3.8 27B OrcaRouter NVFP4** at **232K max context** (`int8` KV, `8.59 GiB` host cache, vision + prefix reuse enabled, 2 lanes):
 
-- **105.7 tok/s** mean single-stream decode at 1K context (**156.8 tok/s** peak request, **34.7 ms/round**, **1.10 s** TTFT)
-- **85.9 tok/s** single-stream decode at 24K context (**92.2 tok/s** at 6K, **96.1 tok/s** short)
-- **160.7 tok/s** aggregate decode across 2 concurrent requests (`80.9 + 80.0 tok/s`, `31.2 GiB` VRAM)
+- **104.8–105.7 tok/s** mean single-stream decode at 1K context (**153.4–156.8 tok/s** peak request, **34.7 ms/round**, **1.04 s** TTFT)
+- **0 → 230K prefill in 6m 52s** (`411.6 s`, down from `11m 42s` / `702.4 s` — **1.71×** faster overall, **1.86×** at 200K–230K): **1,023 tok/s** (`0→32K`), **815 tok/s** (`32K→64K`), **501 tok/s** (`125K→150K`), **379 tok/s** (`200K→230K`)
+- **156.7–160.7 tok/s** aggregate decode across 2 concurrent requests (`31.2 GiB` VRAM)
 - **232K context fit** (~269.5K device KV tokens + 8.59 GiB pinned host prefix cache, verified through 231,892-token warm continuations with zero swap and zero prefix loss)
-- **Lossless quality & exact verification**: 100% token-exact greedy match against `--spec none`; `bf16` linear-state perplexity **5.1387** vs `fp32` **5.1391** (`8K/4K` windows, 15,193 tokens)
+- **Lossless quality**: `wikipedia_en.txt` (`8K/4K`, `int8` KV, `bf16` linear state) **PPL 5.8397** vs prior **5.8393** (`+0.000075` NLL); `ninfer-ppl-1m-v1 / quick` (`261,167` scored tokens) **PPL 4.2388** at **588.1 tok/s**
 - **No artifact repacking for DFlash2**: standard `pack_volta` v3 `.ninfer` artifacts prepack all DFlash2 Q8/Q4 weights in place on GPU at load time
 
 ## What's under the hood for V100
@@ -20,53 +20,55 @@ Measured on a single **Tesla V100 PCIe 32 GB (170 W)** running **Swift 1.5 Qwen3
 Upstream NInfer targets Blackwell / Hopper (`sm_100`/`sm_120`) and drops `sm_70`. This port implements native Volta (`mma.sync.m8n8k4`) kernels and runtime scheduling without assuming hardware FP4, FP8, BF16 tensor cores, or TMA:
 
 - **Host-mapped DFlash2 gather weights**: keeps the 1.42 GiB token embedding and DFlash2 selector tables in pinned CUDA host memory so full 232K context + vision + 2 lanes fits cleanly in 32 GB VRAM (`~31.2 GiB` peak).
-- **Single-graph CUDA graphs + async GDN fold**: runs DFlash2 proposal and target verification in a single fused CUDA graph (`--cuda-graph`) while overlapping GDN `replay_fold` asynchronously on a side stream via `cudaEventWaitExternal` (`commit` overhead `0.04 ms/round`).
+- **Single-graph CUDA graphs + async GDN fold**: runs DFlash2 proposal and target verification in a single fused CUDA graph (`--cuda-graph`) while overlapping GDN `replay_fold` asynchronously on a side stream via `cudaEventWaitExternal` (`commit` overhead `0.04–0.05 ms/round`).
 - **Load-time `VoltaQpn` prepacking & GroupMajor FP16 kernels**: prepacks all DFlash2 Q8/Q4 proposal weights (including `feature_projection` and 32-row-aligned shared `qkv`/`context_kv` slices) into coalesced quadpair-split-N layouts at load time (`draft` `4.42 ms/round` including context-KV append).
 - **Fused GroupMajor FP16 target verification**: fuses RMSNorm, sigmoid-mul, SiLU-gated RMSNorm, and GDN norm+control directly into GroupMajor FP16 activations, feeding tuned `volta_gm_qpn` NVFP4/FP8 GEMMs (`720–813 GB/s` sustained, per-shape warp scheduling, `__ldcs` streaming loads, branchless NVFP4 scale rebias, `STACK:0 LOCAL:0`).
-- **8-lane subwarp GDN recurrence & single-wave conv/control**: parallel `smem` Q/K normalization overlapped behind `__ldcs` state-tile reads (`3` warp shuffles instead of `5`), `80×128` single-wave projected conv, and `Tile=4` GDN norm/control (`target` `30.1 ms/round` at 1K, `29.4 ms/round` short).
+- **High-throughput Volta HMMA prefill attention (`volta_prefill`)**: 8 warps (`128` grouped query rows/CTA, `2×2` warp HMMA tiles), `Bc=64` overlayed K/V in 96 KB smem, register-shuffled `P` (zero smem `P`), conflict-free XOR swizzles for Q/K/V, `STS.128` V staging, double-buffered register prefetch, constant-stride `QK^T` addressing, and an unmasked interior causal fast path (**2.5×** faster at 64K–192K, `REG:255 STACK:0`).
+- **Volta HMMA chunked GDN prefill & 8-lane decode**: dedicated `DV=32` 4-warp `HMMA.884` GDN recurrence (`30.7 KB` smem, 3 CTAs/SM, `REG:136–145 STACK:0`, always-on power-of-2 dynamic scaling with exact FP32 `solve @ R` and `mqk @ Delta`, **~4.5×** faster) and 4-warp `HMMA.884` `prepare_kernel` (`REG:70–78 STACK:0`, **~9.8×** faster), paired with 8-lane subwarp decode recurrence (`3` warp shuffles), single-wave `80×128` conv, and `Tile=4` norm/control.
+- **Hybrid CUTLASS Volta prefill GEMM & vectorized epilogue**: `GemmIdentityThreadblockSwizzle<8>` with hybrid `128×128×32` (`N >= 12288` or `M < 1024`) / `128×256×32` dispatch and vectorized `float4`/`bf16x4` `volta_finish_gemm_vec4` for SwiGLU and residual-add (`REG:38–55 STACK:0`).
 - **Volta HMMA paged INT8 attention & BF16 linear state**: native `sm_70` `direct_i8`/`staged_i8` paged causal attention and `--linear-state-dtype bf16` (FP32 internal recurrence with BF16 state storage, adding ~10.5K GPU KV tokens and halving host-cache state checkpoint size).
 
 ## Benchmarks
 
-All runs on a single **Tesla V100 PCIe 32 GB** (170 W, stock dynamic clocks), **Swift 1.5 Qwen3.8 27B OrcaRouter NVFP4**, greedy (`temperature=0`), thinking off, 256 output tokens, 232K context limit, `int8` KV, `8.59 GiB` host cache, vision, and 2 lanes.
+All runs on a single **Tesla V100 PCIe 32 GB** (170 W, stock 877.5 MHz HBM2), **Swift 1.5 Qwen3.8 27B OrcaRouter NVFP4**, greedy (`temperature=0`), thinking off, 256 output tokens, 232K context limit, `int8` KV, `8.59 GiB` host cache, vision, and 2 lanes.
 
 ### Speculative modes at 1K context (18 cold natural-text requests: 6 prompts × 3 repeats)
 
 | Mode | Mean tok/s | Peak req | TTFT (ms) | tok/rnd | ms/rnd | target / draft / commit (ms) | Device KV |
 | --- | ---: | ---: | ---: | ---: | ---: | --- | ---: |
 | MTP4 (`--spec mtp -k 4 --cuda-graph`, fp32 state) | **72.47** | — | 1,151.8 | 3.018 | 42.68 | 36.05 / 5.79 / 0.64 | ~259K |
-| DFlash2 K=7 (`--cuda-graph`, `--linear-state-dtype fp32`) | **103.96** | 155.99 | **1,098.2** | 3.626 | 34.86 | 30.08 / 4.55 / 0.05 | ~259K |
-| **DFlash2 K=7 (`--cuda-graph`, `--linear-state-dtype bf16`)** | **105.65** | **156.81** | **1,103.1** | 3.666 | **34.70** | **30.09 / 4.42 / 0.04** | **~269.5K** |
+| DFlash2 K=7 (`--cuda-graph`, `--linear-state-dtype fp32`, `68f0d17c`) | **103.96** | 155.99 | 1,098.2 | 3.626 | 34.86 | 30.08 / 4.55 / 0.05 | ~259K |
+| **DFlash2 K=7 (`--cuda-graph`, `--linear-state-dtype bf16`, `5ed940b0`)** | **104.84** | **153.37** | **1,042.7** | **3.640** | **34.71** | **30.09 / 4.42 / 0.05** | **~269.5K** |
 
 `K=7` (`width <= 8`) stays within single-tile (`Tiles=1`) Volta HMMA verification and outperforms `K=11` (`100.8 tok/s`, `42.3 ms/rnd`) and `K=15` (`96.0 tok/s`, `38.4 ms/rnd`).
 
 ### Context sweep (DFlash2 K=7, `--cuda-graph`, `bf16` linear state, 232K capacity)
 
-| Context | Mean prompt | Mean decode tok/s | TTFT (ms) | tok/rnd | ms/rnd | target / draft / commit (ms) |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Short (6 reqs) | 40 tok | **96.08** | 132.2 | 3.244 | 33.75 | 29.42 / 4.14 / 0.04 |
-| 1K (18 reqs) | 1,044 tok | **105.65** | 1,103.1 | 3.666 | 34.70 | 30.09 / 4.42 / 0.04 |
-| 6K (6 reqs) | 5,915 tok | **92.20** | 5,805.2 | 3.240 | 35.11 | 30.45 / 4.46 / 0.04 |
-| 24K (6 reqs) | 24,088 tok | **85.88** | 27,788.9 | 3.182 | 37.03 | 32.33 / 4.50 / 0.04 |
+| Context | Mean prompt | Mean decode tok/s | TTFT (`68f0d17c` → `5ed940b0`) | Prefill tok/s | ms/rnd | target / draft / commit (ms) |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| Short (6 reqs) | 40 tok | **98.83** | `132.2 →` **127.9 ms** | 313.2 | 33.7 | 29.4 / 4.1 / 0.05 |
+| 1K (18 reqs) | 1,044 tok | **104.84** | `1,103.1 →` **1,042.7 ms** | 1,001.2 | 34.71 | 30.09 / 4.42 / 0.05 |
+| 6K (6 reqs) | 5,915 tok | **91.01** | `5,805.2 →` **5,316.8 ms** | **1,112.5** | 35.1 | 30.5 / 4.4 / 0.05 |
+| 24K (6 reqs) | 24,088 tok | **81.88** | `27,788.9 →` **23,339.9 ms** | **1,032.2** | 37.0 | 32.3 / 4.5 / 0.05 |
 
-- **2-stream concurrency** (`--max-concurrency 2`, 2×256 tokens): **160.69 tok/s** aggregate (`80.91 + 80.03 tok/s`, peak VRAM `31,982 MiB`).
+- **2-stream concurrency** (`--max-concurrency 2`, 2×256 tokens): **156.67 tok/s** aggregate (`78.03 + 78.82 tok/s`, peak VRAM `31,982 MiB`).
 
-### Long-context prefill scaling & cache stability (`0 → 230K`)
+### Long-context prefill scaling & cache stability (`0 → 230K`, stock 877.5 MHz)
 
-Incremental prefill across a single growing conversation (`232K` max context, `int8` KV, `bf16` linear state, `8.59 GiB` host cache, `prefill-chunk 2048`, DFlash2 K=7 CUDA graphs) scales smoothly with attention length—with no prefill stall or throughput cliff around 150K:
+Incremental prefill across a single growing conversation (`232K` max context, `int8` KV, `bf16` linear state, `8.59 GiB` host cache, `prefill-chunk 2048`, DFlash2 K=7 CUDA graphs) cuts full `0 → 230K` prefill from **11m 42s (`702.4 s`)** down to **6m 52s (`411.6 s`, 1.71× faster)**—with **1.80×–1.86×** speedups across `150K → 230K` and zero prefill stalls or cache losses:
 
-| Context band | Prompt tokens | New tokens | Band time | Marginal prefill | Cumulative `0→N` | Decode (tool call) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `0 → 32K` | 32,326 | 32,234 | 39.4 s | **818.7 tok/s** | 39.4 s | 127.9 tok/s |
-| `32K → 64K` | 64,378 | 32,028 | 58.9 s | **543.8 tok/s** | 1m 38s | 98.6 tok/s |
-| `64K → 100K` | 100,430 | 36,028 | 88.8 s | **405.6 tok/s** | 3m 07s | 109.6 tok/s |
-| `100K → 125K` | 125,482 | 25,028 | 76.1 s | **328.9 tok/s** | 4m 23s | 104.2 tok/s |
-| `125K → 150K` | 150,534 | 25,028 | 87.7 s | **285.5 tok/s** | 5m 51s | 98.9 tok/s |
-| `150K → 175K` | 176,084 | 24,029 | 96.9 s | **247.9 tok/s** | 7m 28s | 94.5 tok/s |
-| `175K → 200K` | 201,137 | 25,029 | 112.7 s | **222.0 tok/s** | 9m 21s | 83.3 tok/s |
-| `200K → 230K` | 230,053 | 28,892 | 141.8 s | **203.7 tok/s** | 11m 42s | 86.3 tok/s |
+| Context band | Prompt tokens | New tokens | `68f0d17c` | **`5ed940b0`** | Speedup | Marginal prefill | Cumulative `0→N` | Decode (tool call) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0 → 32K` | 32,326 | 32,234 | 39.4 s | **31.5 s** | **1.25×** | **1,023.0 tok/s** | 0m 32s | 133.7 tok/s |
+| `32K → 64K` | 64,378 | 32,028 | 58.9 s | **39.3 s** | **1.50×** | **815.3 tok/s** | 1m 11s | 123.6 tok/s |
+| `64K → 100K` | 100,430 | 36,028 | 88.8 s | **53.8 s** | **1.65×** | **670.3 tok/s** | 2m 05s | 114.1 tok/s |
+| `100K → 125K` | 125,482 | 25,028 | 76.1 s | **44.5 s** | **1.71×** | **562.0 tok/s** | 2m 49s | 108.2 tok/s |
+| `125K → 150K` | 150,534 | 25,028 | 87.7 s | **50.0 s** | **1.75×** | **500.7 tok/s** | 3m 39s | 103.1 tok/s |
+| `150K → 175K` | 176,084 | 24,029 | 96.9 s | **54.0 s** | **1.80×** | **445.4 tok/s** | 4m 33s | 98.2 tok/s |
+| `175K → 200K` | 201,137 | 25,029 | 112.7 s | **62.3 s** | **1.81×** | **401.8 tok/s** | 5m 35s | 94.3 tok/s |
+| `200K → 230K` | 230,053 | 28,892 | 141.8 s | **76.3 s** | **1.86×** | **378.8 tok/s** | **6m 52s** | 89.2 tok/s |
 
-- **150K warm-cache & eviction stress test (61 requests total)**: 22 warm continuations at ~150K–152K interleaved with 2 forced prefix edits, 2 approval interruptions, and 12 rounds × 2 competing 4.4K requests (~105K competing tokens) completed with **0 cache losses**, **0.99 s** median TTFT (**1.06 s** worst, **0.21 s** exact repeat), max **76** recomputed tokens, and **0.049 s** max output gap.
+- **150K warm-cache & eviction stress test (61 requests total)**: 21 warm continuations at ~150K–152K interleaved with 2 forced prefix edits, 2 approval interruptions, and 12 rounds × 2 competing 4.4K requests (~105K competing tokens) completed with **0 cache losses**, **0.99 s** median TTFT (`0.61–0.63 s` clean warm continuation, **1.12 s** worst, **0.23 s** exact repeat), and max **76** recomputed tokens.
 - **230K warm resumption & memory**: after two competing 4.4K requests at 230,122 tokens, warm continuation retained `230,046 / 230,122` cached tokens (**1.37 s** TTFT); peak VRAM stayed at **31,982 MiB**, peak server RSS **11.18 GiB**, and **0 KiB** server swap.
 
 ## Requirements
