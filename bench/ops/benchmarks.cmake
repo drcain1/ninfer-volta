@@ -21,6 +21,10 @@ ninfer_add_op_bench(ninfer_axial_rope_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/a
 ninfer_add_op_bench(ninfer_add_bias_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/add_bias_bench.cu")
 ninfer_add_op_bench(ninfer_gelu_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/gelu_bench.cu")
 ninfer_add_op_bench(ninfer_layer_norm_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/layer_norm_bench.cu")
+ninfer_add_op_bench(ninfer_logit_softcap_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/logit_softcap_bench.cu")
+ninfer_add_op_bench(ninfer_weighted_sum_rmsnorm_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/weighted_sum_rmsnorm_bench.cu")
+ninfer_add_op_bench(ninfer_scaled_residual_add_layer_norm_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/scaled_residual_add_layer_norm_bench.cu")
 ninfer_add_op_bench(ninfer_embedding_interpolate_add_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/embedding_interpolate_add_bench.cu")
 ninfer_add_op_bench(ninfer_scatter_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/scatter_bench.cu")
 ninfer_add_op_bench(ninfer_scatter_bf16_batch_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/scatter_bf16_batch_bench.cu")
@@ -77,8 +81,14 @@ if(NINFER_TARGET STREQUAL "dgx_spark")
   target_link_libraries(ninfer_moe_native_bench PRIVATE ninfer_artifact)
 endif()
 if(NINFER_TARGET STREQUAL "rtx5090")
+  ninfer_add_op_bench(ninfer_moe_softcap_bench
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/moe/softcap.cu")
+  target_include_directories(ninfer_moe_softcap_bench PRIVATE "${PROJECT_SOURCE_DIR}/tests")
   ninfer_add_op_bench(ninfer_moe_cpu_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/moe/cpu.cpp")
   target_link_libraries(ninfer_moe_cpu_bench PRIVATE ninfer_cpu_executor)
+  ninfer_add_op_bench(ninfer_loop_message_bench
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/loop_message_bench.cu")
+  target_link_libraries(ninfer_loop_message_bench PRIVATE CUDA::cublas)
 endif()
 ninfer_add_op_bench(ninfer_linear_pair_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_pair_bench.cu")
 ninfer_add_op_bench(ninfer_context_kv_materialize_bench
@@ -90,6 +100,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/gdn_input_proj/benchmarks.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/ple/benchmarks.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/qsa/benchmarks.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/kpool_mla/benchmarks.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/relative/benchmarks.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/gated_delta_net/benchmarks.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/benchmarks.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_control/benchmarks.cmake")
@@ -131,3 +142,10 @@ ninfer_add_op_bench(ninfer_linear_bias_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/
 
 ninfer_add_op_bench(ninfer_context_kv_materialize_bf16_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/context_kv_materialize_bf16_bench.cu")
+
+ninfer_add_op_bench(ninfer_block_attn_res_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/block_attn_res_bench.cu")
+ninfer_add_op_bench(ninfer_short_conv_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/short_conv_bench.cu")
+ninfer_add_op_bench(ninfer_markov_head_bench
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/markov_head_bench.cu")

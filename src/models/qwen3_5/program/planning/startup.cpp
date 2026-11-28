@@ -637,6 +637,8 @@ void validate_target_options(const execution::ModelProfile& profile, DeviceConte
                                         std::to_string(kDFlashDecodeMaximumDrafts) + "]");
         }
         break;
+    case SpeculativeBackend::DSpark:
+        throw std::invalid_argument("DSpark speculative backend is not supported by Qwen3.5");
     }
     constexpr int required_capability = NINFER_TARGET_V100 ? 70 : 120;
     if (device.compute_capability() != required_capability) {
