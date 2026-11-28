@@ -50,7 +50,24 @@ All runs on a single **Tesla V100 PCIe 32 GB** (170 W, stock dynamic clocks), **
 | 24K (6 reqs) | 24,088 tok | **85.88** | 27,788.9 | 3.182 | 37.03 | 32.33 / 4.50 / 0.04 |
 
 - **2-stream concurrency** (`--max-concurrency 2`, 2×256 tokens): **160.69 tok/s** aggregate (`80.91 + 80.03 tok/s`, peak VRAM `31,982 MiB`).
-- **232K long-context stress replay**: 53/53 requests completed up to **231,892 tokens** (cold 230K prefill, 23 warm cached continuations at 2.2 s median TTFT, 12 rounds of competing requests, near-limit concurrent continuation, 0 full-prefix losses, 0 KiB server swap, `11.1 GiB` peak server RSS).
+
+### Long-context prefill scaling & cache stability (`0 → 230K`)
+
+Incremental prefill across a single growing conversation (`232K` max context, `int8` KV, `bf16` linear state, `8.59 GiB` host cache, `prefill-chunk 2048`, DFlash2 K=7 CUDA graphs) scales smoothly with attention length—with no prefill stall or throughput cliff around 150K:
+
+| Context band | Prompt tokens | New tokens | Band time | Marginal prefill | Cumulative `0→N` | Decode (tool call) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0 → 32K` | 32,326 | 32,234 | 39.4 s | **818.7 tok/s** | 39.4 s | 127.9 tok/s |
+| `32K → 64K` | 64,378 | 32,028 | 58.9 s | **543.8 tok/s** | 1m 38s | 98.6 tok/s |
+| `64K → 100K` | 100,430 | 36,028 | 88.8 s | **405.6 tok/s** | 3m 07s | 109.6 tok/s |
+| `100K → 125K` | 125,482 | 25,028 | 76.1 s | **328.9 tok/s** | 4m 23s | 104.2 tok/s |
+| `125K → 150K` | 150,534 | 25,028 | 87.7 s | **285.5 tok/s** | 5m 51s | 98.9 tok/s |
+| `150K → 175K` | 176,084 | 24,029 | 96.9 s | **247.9 tok/s** | 7m 28s | 94.5 tok/s |
+| `175K → 200K` | 201,137 | 25,029 | 112.7 s | **222.0 tok/s** | 9m 21s | 83.3 tok/s |
+| `200K → 230K` | 230,053 | 28,892 | 141.8 s | **203.7 tok/s** | 11m 42s | 86.3 tok/s |
+
+- **150K warm-cache & eviction stress test (61 requests total)**: 22 warm continuations at ~150K–152K interleaved with 2 forced prefix edits, 2 approval interruptions, and 12 rounds × 2 competing 4.4K requests (~105K competing tokens) completed with **0 cache losses**, **0.99 s** median TTFT (**1.06 s** worst, **0.21 s** exact repeat), max **76** recomputed tokens, and **0.049 s** max output gap.
+- **230K warm resumption & memory**: after two competing 4.4K requests at 230,122 tokens, warm continuation retained `230,046 / 230,122` cached tokens (**1.37 s** TTFT); peak VRAM stayed at **31,982 MiB**, peak server RSS **11.18 GiB**, and **0 KiB** server swap.
 
 ## Requirements
 
