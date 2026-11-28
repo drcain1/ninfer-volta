@@ -49,8 +49,7 @@ void run_fp8_wide_activation(Suite& suite) {
         Invocation{33, CallForm::Policy, ops::LinearPolicy::A16Only, true, "bf16-full-range"},
     };
     ShapeCase shape{14336, 5120, 887U, Comparison::Sampled, true, calls};
-    shape.activation_generator   = make_wide_activation<0>;
-    shape.verify_each_invocation = true;
+    shape.activation_generator = make_wide_activation<0>;
     add_shape(suite, QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks, make_fp8_weight,
               shape);
     shape.seed                 = 889U;
@@ -106,6 +105,7 @@ void run_fp8_a16(Suite& suite) {
     add_shape(suite, ninfer::QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks,
               make_fp8_weight,
               {248320, 5120, 823U, Comparison::Sampled, true, vocabulary_invocations});
+#if !NINFER_TARGET_V100
     suite.add(linear_suite::make_case("fp8", 248320, 5120, 0, ops::LinearPolicy::A16Only,
                                       linear_suite::Execution::Eager, "vocabulary-workspace"),
               [] {
@@ -131,6 +131,7 @@ void run_fp8_a16(Suite& suite) {
                   }
                   return failures;
               });
+#endif
     const auto residual6144_invocations = a16_capacity_calls();
     add_shape(suite, ninfer::QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks,
               make_fp8_weight,

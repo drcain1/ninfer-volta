@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/recurrence/chunked/launch.h"
 #include "ops/common/numeric/math.h"
 #include "ops/common/numeric/math.cuh"
@@ -11,12 +12,50 @@
 namespace ninfer::ops::detail::gated_delta_net::chunked {
 namespace {
 
+#if NINFER_TARGET_V100
+__device__ __forceinline__ void volta_prepare_hmma_rc(float (&c)[8], unsigned a0, unsigned a1,
+                                                      unsigned b0, unsigned b1) {
+#    if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    asm("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]), "+f"(c[4]), "+f"(c[5]), "+f"(c[6]),
+          "+f"(c[7])
+        : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+#    else
+    (void)c;
+    (void)a0;
+    (void)a1;
+    (void)b0;
+    (void)b1;
+#    endif
+}
+
+__device__ __forceinline__ void volta_prepare_pow2_norm(float max_abs, float& scale,
+                                                        float& inv_scale) {
+    if (!(max_abs > 0.f) || !isfinite(max_abs)) {
+        scale     = 1.f;
+        inv_scale = 1.f;
+        return;
+    }
+    const int exp   = static_cast<int>((__float_as_uint(max_abs) >> 23) & 0xffu) - 127;
+    const int shift = max(-120, min(120, 8 - exp));
+    scale           = __uint_as_float(static_cast<unsigned>(127 + shift) << 23);
+    inv_scale       = __uint_as_float(static_cast<unsigned>(127 - shift) << 23);
+}
+#endif
+
 struct PrepareShared {
     QkChunk qk;
     ControlChunk control;
     float prefix[kChunkSize];
     float beta[kChunkSize];
     float lower[kChunkSize * kChunkSize];
+#if NINFER_TARGET_V100
+    __align__(16) half q_h[kChunkSize][kStateDim + 8];
+    __align__(16) half k_h[kChunkSize][kStateDim + 8];
+    float wmax_q[8];
+    float wmax_k[8];
+#endif
 };
 
 __device__ __forceinline__ ChunkIndexEntry sequence_for_chunk(const ChunkIndexEntry* index,
@@ -95,11 +134,51 @@ __global__ __launch_bounds__(256,
             k[i] *= ki;
         }
     }
-#pragma unroll
+#if NINFER_TARGET_V100
+    float q_rep[8], k_rep[8];
+    float mq = 0.f, mk = 0.f;
+#    pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const __nv_bfloat16 qb              = __float2bfloat16_rn(q[i]);
+        const __nv_bfloat16 kb              = __float2bfloat16_rn(k[i]);
+        sm.qk.q[vector_index(row, col + i)] = qb;
+        sm.qk.k[vector_index(row, col + i)] = kb;
+        q_rep[i]                            = __bfloat162float(qb);
+        k_rep[i]                            = __bfloat162float(kb);
+        if constexpr (!Normalize) {
+            mq = fmaxf(mq, fabsf(q_rep[i]));
+            mk = fmaxf(mk, fabsf(k_rep[i]));
+        }
+    }
+    if constexpr (Normalize) {
+        constexpr float kNormScale = 256.f;
+        __align__(16) half2 qh2[4], kh2[4];
+#    pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qh2[j] = __floats2half2_rn(q_rep[j * 2] * kNormScale, q_rep[j * 2 + 1] * kNormScale);
+            kh2[j] = __floats2half2_rn(k_rep[j * 2] * kNormScale, k_rep[j * 2 + 1] * kNormScale);
+        }
+        *reinterpret_cast<uint4*>(&sm.q_h[row][col]) = *reinterpret_cast<const uint4*>(qh2);
+        *reinterpret_cast<uint4*>(&sm.k_h[row][col]) = *reinterpret_cast<const uint4*>(kh2);
+    } else {
+        const int warp = tid >> 5;
+#    pragma unroll
+        for (int step = 16; step; step >>= 1) {
+            mq = fmaxf(mq, __shfl_xor_sync(0xffffffffu, mq, step));
+            mk = fmaxf(mk, __shfl_xor_sync(0xffffffffu, mk, step));
+        }
+        if (lane == 0) {
+            sm.wmax_q[warp] = mq;
+            sm.wmax_k[warp] = mk;
+        }
+    }
+#else
+#    pragma unroll
     for (int i = 0; i < 8; ++i) {
         sm.qk.q[vector_index(row, col + i)] = __float2bfloat16_rn(q[i]);
         sm.qk.k[vector_index(row, col + i)] = __float2bfloat16_rn(k[i]);
     }
+#endif
     if (tid < 32) sm.control.padding[tid] = 0;
     if (tid < kChunkSize) {
         const auto off = static_cast<std::int64_t>(start + (Packed && tid >= length ? 0 : tid)) *
@@ -120,17 +199,84 @@ __global__ __launch_bounds__(256,
     __syncthreads();
 
     // Both products consume the same represented Q/K that recurrence will load.
+#if NINFER_TARGET_V100
+    float inv_q = 1.f, inv_k = 1.f;
+    if constexpr (!Normalize) {
+        float max_q = 0.f, max_k = 0.f;
+#    pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            max_q = fmaxf(max_q, sm.wmax_q[w]);
+            max_k = fmaxf(max_k, sm.wmax_k[w]);
+        }
+        float sc_q, sc_k;
+        volta_prepare_pow2_norm(max_q, sc_q, inv_q);
+        volta_prepare_pow2_norm(max_k, sc_k, inv_k);
+        __align__(16) half2 qh2[4], kh2[4];
+#    pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qh2[j] = __floats2half2_rn(q_rep[j * 2] * sc_q, q_rep[j * 2 + 1] * sc_q);
+            kh2[j] = __floats2half2_rn(k_rep[j * 2] * sc_k, k_rep[j * 2 + 1] * sc_k);
+        }
+        *reinterpret_cast<uint4*>(&sm.q_h[row][col]) = *reinterpret_cast<const uint4*>(qh2);
+        *reinterpret_cast<uint4*>(&sm.k_h[row][col]) = *reinterpret_cast<const uint4*>(kh2);
+        __syncthreads();
+    }
+    if (tid < 128) {
+        const int warp  = tid >> 5;
+        const int qp    = (lane >> 2) & 3;
+        const int h     = lane >> 4;
+        const int t     = lane & 3;
+        const int a_row = (warp & 1) * 8 + t + 4 * h;
+        const int b_row = (qp & 1) * 8 + t + 4 * h;
+        const half* ap  = (warp < 2) ? &sm.k_h[a_row][0] : &sm.q_h[a_row][0];
+        const half* bp  = &sm.k_h[b_row][0];
+        float acc[8]    = {};
+#    pragma unroll 8
+        for (int d = 0; d < kStateDim; d += 8) {
+            const uint4 a8 = *reinterpret_cast<const uint4*>(ap + d);
+            const uint4 b8 = *reinterpret_cast<const uint4*>(bp + d);
+            volta_prepare_hmma_rc(acc, a8.x, a8.y, b8.x, b8.y);
+            volta_prepare_hmma_rc(acc, a8.z, a8.w, b8.z, b8.w);
+        }
+        if (qp < 2) {
+            const float inv_a = (warp < 2) ? inv_k : inv_q;
+            const int r0      = (warp & 1) * 8 + (lane & 1) + 4 * h;
+            const int r1      = r0 + 2;
+            const int c0      = qp * 8 + (lane & 2);
+            const auto emit   = [&](int r, int c, float raw) {
+                const float scaled = Normalize ? raw * (1.f / 65536.f) : (raw * inv_a) * inv_k;
+                // Do not evaluate upper-triangle exponentials: g can be strongly negative.
+                const float value =
+                    r >= c ? scaled *
+                                 common::exp2_approx((sm.prefix[r] - sm.prefix[c]) * common::kLog2E)
+                           : 0.0F;
+                if (warp < 2)
+                    sm.lower[r * kChunkSize + c] = r > c ? sm.beta[r] * value : 0.0F;
+                else
+                    sm.control.mqk[square_index(r, c)] = value;
+            };
+            emit(r0, c0 + 0, acc[0]);
+            emit(r0, c0 + 1, acc[1]);
+            emit(r1, c0 + 0, acc[2]);
+            emit(r1, c0 + 1, acc[3]);
+            emit(r0, c0 + 4, acc[4]);
+            emit(r0, c0 + 5, acc[5]);
+            emit(r1, c0 + 4, acc[6]);
+            emit(r1, c0 + 5, acc[7]);
+        }
+    }
+#else
     if (tid < 64) {
         const auto* a = tid < 32 ? sm.qk.k : sm.qk.q;
         float acc[2][4]{};
-#pragma unroll
+#    pragma unroll
         for (int offset = 0; offset < kStateDim; offset += 16) {
             unsigned af[4];
             common::ldmatrix_x4(
                 af[0], af[1], af[2], af[3],
                 common::smem_addr(a + vector_index((lane & 7) + ((lane >> 3) & 1) * 8,
                                                    offset + (lane >> 4) * 8)));
-#pragma unroll
+#    pragma unroll
             for (int n = 0; n < 2; ++n) {
                 unsigned bf[2];
                 common::ldmatrix_x2(
@@ -141,9 +287,9 @@ __global__ __launch_bounds__(256,
                                  af[3], bf[0], bf[1]);
             }
         }
-#pragma unroll
+#    pragma unroll
         for (int n = 0; n < 2; ++n) {
-#pragma unroll
+#    pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int r = lane / 4 + (i / 2) * 8;
                 const int c = n * 8 + (lane & 3) * 2 + (i & 1);
@@ -159,6 +305,7 @@ __global__ __launch_bounds__(256,
             }
         }
     }
+#endif
     __syncthreads();
     if (tid < 32) {
         const int c = lane & 15;
