@@ -1,9 +1,8 @@
 #include "models/common/vision/window.h"
 #include "core/layout.h"
+#include "models/qwen3_5/program/frames.h"
 #include "models/qwen3_5/state/decoder_state.h"
 #include "models/common/qwen/vision/control.h"
-
-#include "models/common/qwen/prefix_identity.h"
 
 #include <algorithm>
 #include <array>
@@ -144,6 +143,122 @@ void test_decoder_layout() {
         "K8V4 Text/MTP asymmetric page record payload bytes");
 }
 
+void test_frame_layout() {
+    constexpr std::uint32_t capacity = 128;
+    constexpr std::array rows{1U, 9U, 10U, 64U, capacity};
+    constexpr std::array backends{ninfer::SpeculativeBackend::None, ninfer::SpeculativeBackend::Mtp,
+                                  ninfer::SpeculativeBackend::DFlash2};
+    const auto check_regions = [](std::vector<ninfer::LayoutRegion> regions, std::size_t bytes,
+                                  std::size_t maximum) {
+        expect(bytes <= maximum, "compact controls exceed their maximum backing");
+        std::sort(regions.begin(), regions.end(),
+                  [](const auto& a, const auto& b) { return a.offset < b.offset; });
+        std::size_t end = 0;
+        for (const auto& region : regions) {
+            expect(region.bytes && region.offset >= end && region.offset % region.alignment == 0 &&
+                       region.offset + region.bytes <= bytes,
+                   "control fields overlap or exceed their aligned slab");
+            end = region.offset + region.bytes;
+        }
+    };
+    for (const auto backend : backends) {
+        const auto drafts = backend == ninfer::SpeculativeBackend::Mtp       ? 3U
+                            : backend == ninfer::SpeculativeBackend::DFlash2 ? 15U
+                                                                             : 0U;
+        const q35::FrameSpec spec{.hidden         = 16,
+                                  .output_rows    = 32,
+                                  .public_tokens  = 32,
+                                  .prefill_chunk  = 128,
+                                  .batch_capacity = capacity,
+                                  .draft_window   = drafts,
+                                  .backend        = backend};
+        ninfer::LayoutBuilder builder;
+        const auto frame = q35::plan_frames(builder, spec);
+        std::array<std::size_t, 3> previous{};
+        for (const auto count : rows) {
+            const auto control = q35::plan_frame_controls(spec, count);
+            const auto& in     = control.ingress;
+            const auto& commit = control.commit;
+            const auto& out    = control.egress;
+            const auto width   = drafts + 1;
+            std::vector<ninfer::LayoutRegion> input_regions, commit_regions, output_regions;
+            const auto tensor = [&](auto& regions, const ninfer::TensorRegion& value,
+                                    ninfer::DType dtype, std::int32_t x, std::int32_t y = 1) {
+                expect(value.dtype == dtype &&
+                           value.shape == std::array<std::int32_t, 4>{x, y, 1, 1} &&
+                           value.region.bytes == std::size_t(x) * y * ninfer::dtype_size(dtype),
+                       "control field does not match its physical row geometry");
+                regions.push_back(value.region);
+            };
+            for (const auto* field :
+                 {&in.live_rows, &in.anchors, &in.frontiers, &in.backend_frontiers, &in.extents,
+                  &in.valid_columns, &in.proposal_valid_columns, &in.proposal_live_rows,
+                  &in.main_table_rows, &in.backend_table_rows, &in.residency_slots, &in.rope_deltas,
+                  &in.sampling_positions, &in.history_skip})
+                tensor(input_regions, *field, ninfer::DType::I32, count);
+            for (const auto* field : {&in.state_source_offsets, &in.state_destination_offsets})
+                tensor(input_regions, *field, ninfer::DType::I64, count);
+            tensor(input_regions, in.previous_rope, ninfer::DType::I32, count, 3);
+            tensor(input_regions, in.decode_positions, ninfer::DType::I32, count * width);
+            tensor(input_regions, in.decode_rope, ninfer::DType::I32, count * width, 3);
+            expect(in.sampling.bytes == count * sizeof(ninfer::ops::SamplingConfig),
+                   "sampling controls retain unused resident rows");
+            input_regions.push_back(in.sampling);
+            if (backend == ninfer::SpeculativeBackend::Mtp) {
+                tensor(input_regions, in.step_positions, ninfer::DType::I32, count, drafts);
+                tensor(input_regions, in.step_valid, ninfer::DType::I32, count, drafts);
+                tensor(input_regions, in.step_rope, ninfer::DType::I32, 3 * count, drafts);
+            }
+            tensor(commit_regions, commit.state_destination_offsets, ninfer::DType::I64, count);
+            for (const auto* field :
+                 {&commit.last_columns, &commit.accepted_columns, &commit.count_columns,
+                  &commit.draft_append_starts, &commit.draft_append_ends})
+                tensor(commit_regions, *field, ninfer::DType::I32, count);
+            tensor(output_regions, out.tokens, ninfer::DType::I32, width, count);
+            tensor(output_regions, out.counts, ninfer::DType::I32, count);
+            check_regions(std::move(input_regions), in.bytes, frame.ingress.bytes);
+            check_regions(std::move(commit_regions), commit.bytes, frame.commit.bytes);
+            check_regions(std::move(output_regions), out.bytes, frame.egress.bytes);
+            const std::array sizes{in.bytes, commit.bytes, out.bytes};
+            const std::array maximum{frame.host.ingress.bytes, frame.host.commit.bytes,
+                                     frame.host.egress.bytes};
+            for (std::size_t i = 0; i < sizes.size(); ++i) {
+                expect(sizes[i] >= previous[i] && sizes[i] <= maximum[i],
+                       "control transfer size is not monotone or exceeds Host backing");
+                if (count == 1)
+                    expect(sizes[i] < maximum[i], "one-row transfer includes resident capacity");
+            }
+            previous = sizes;
+        }
+        if (frame.mtp) {
+            ninfer::HostBuffer backing(builder.finish(256));
+            ninfer::HostBuffer ingress(frame.ingress.bytes);
+            q35::MtpFrame mtp(backing.span(), *frame.mtp);
+            for (const auto count : rows) {
+                const auto controls     = q35::plan_frame_controls(spec, count);
+                mtp.step_positions      = controls.ingress.step_positions.bind(ingress.span());
+                mtp.step_valid_columns  = controls.ingress.step_valid.bind(ingress.span());
+                mtp.step_rope_positions = controls.ingress.step_rope.bind(ingress.span());
+                const auto step         = mtp.step_view(1, count);
+                const auto proposals    = mtp.proposals(count);
+                expect(proposals.ne[0] == static_cast<int>(drafts) &&
+                           proposals.ne[1] == static_cast<int>(count) &&
+                           proposals.nb[0] == capacity * sizeof(ninfer::TokenId) &&
+                           proposals.nb[1] == sizeof(ninfer::TokenId),
+                       "MTP proposal view lost its allocated draft-step stride");
+                expect(static_cast<const std::byte*>(step.ids.data) -
+                                   static_cast<const std::byte*>(mtp.drafts.data) ==
+                               capacity * sizeof(ninfer::TokenId) &&
+                           static_cast<const std::byte*>(step.positions.data) -
+                                   static_cast<const std::byte*>(mtp.step_positions.data) ==
+                               count * sizeof(std::int32_t) &&
+                           step.rope_positions.nb[1] == count * sizeof(std::int32_t),
+                       "MTP step confuses resident proposal and physical control strides");
+            }
+        }
+    }
+}
+
 void test_visual_embedding_windows() {
     ninfer::models::vision::WindowPlan plan;
     plan.outputs     = {{0, 0, {2, 4, 7}}};
@@ -215,231 +330,14 @@ void test_vision_control() {
            "window borrows only its temporal patch ranges");
 }
 
-ninfer::models::qwen::PreparedPromptData identity_prompt(std::uint8_t digest_byte = 1) {
-    ninfer::models::qwen::PreparedPromptData prompt;
-    prompt.token_ids   = {10, 248056, 248056, 11};
-    prompt.token_types = {0, static_cast<std::uint8_t>(ninfer::models::frontend::Modality::Image),
-                          static_cast<std::uint8_t>(ninfer::models::frontend::Modality::Image), 0};
-    prompt.positions   = {0, 1, 1, 3, 0, 1, 1, 3, 0, 1, 2, 3};
-    prompt.rope_delta  = 0;
-    auto item =
-        ninfer::models::frontend::VisionItem{.modality = ninfer::models::frontend::Modality::Image,
-                                             .grid     = {.temporal = 1, .height = 2, .width = 4},
-                                             .patch_begin = 0,
-                                             .patch_count = 8,
-                                             .token_spans = {{.begin = 1, .count = 2}}};
-    item.content_digest.fill(digest_byte);
-    prompt.vision_items.push_back(std::move(item));
-    return prompt;
-}
-
-void append_text_token(ninfer::models::qwen::PreparedPromptData& prompt, ninfer::TokenId token,
-                       std::int32_t position) {
-    const std::size_t old_tokens = prompt.token_ids.size();
-    std::vector<std::int32_t> positions;
-    positions.reserve(3 * (old_tokens + 1));
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        const auto begin =
-            prompt.positions.begin() + static_cast<std::ptrdiff_t>(axis * old_tokens);
-        positions.insert(positions.end(), begin, begin + static_cast<std::ptrdiff_t>(old_tokens));
-        positions.push_back(position);
-    }
-    prompt.token_ids.push_back(token);
-    prompt.token_types.push_back(0);
-    prompt.positions = std::move(positions);
-}
-
-void test_prefix_identity() {
-    ninfer::models::qwen::PreparedPromptData original = identity_prompt();
-    std::vector<ninfer::TokenId> ledger               = original.token_ids;
-    ninfer::models::qwen::ResidentPrefixIdentity resident;
-    ninfer::models::qwen::PrefixShortlistDigests digests;
-    resident.reserve(16);
-    resident.assign(original);
-    digests.reserve(16);
-    digests.assign(original);
-
-    expect(
-        ninfer::models::qwen::prefix_matches(original, ledger, resident, original.token_ids.size()),
-        "identical multimodal prefix identity");
-
-    ninfer::models::qwen::PreparedPromptData changed_media = identity_prompt(2);
-    expect(!ninfer::models::qwen::prefix_matches(changed_media, ledger, resident,
-                                                 changed_media.token_ids.size()),
-           "different media content must not reuse placeholder tokens");
-    expect(ninfer::models::qwen::prefix_matches(changed_media, ledger, resident, 1),
-           "media wholly after the frontier does not affect prefix identity");
-    expect(!ninfer::models::qwen::prefix_matches(original, ledger, resident, 2),
-           "frontier must not divide one Vision item");
-
-    ninfer::models::qwen::PreparedPromptData changed_position = identity_prompt();
-    changed_position.positions[0] += 1;
-    expect(!ninfer::models::qwen::prefix_matches(changed_position, ledger, resident,
-                                                 changed_position.token_ids.size()),
-           "different MRoPE positions must not reuse resident state");
-
-    ninfer::models::qwen::PreparedPromptData changed_decomposition = identity_prompt();
-    changed_decomposition.identity.rewrite_execution_frontiers     = {1};
-    expect(!ninfer::models::qwen::prefix_matches(changed_decomposition, ledger, resident,
-                                                 changed_decomposition.token_ids.size()),
-           "different GDN execution decomposition must not reuse resident state");
-    changed_decomposition.identity.rewrite_execution_frontiers = {4};
-    expect(ninfer::models::qwen::prefix_matches(changed_decomposition, ledger, resident, 3),
-           "execution decomposition wholly after the frontier changed prefix identity");
-
-    ninfer::models::qwen::PreparedPromptData resident_future = identity_prompt();
-    resident_future.identity.rewrite_execution_frontiers     = {1, 4};
-    ninfer::models::qwen::ResidentPrefixIdentity resident_with_future;
-    resident_with_future.assign(resident_future);
-    ninfer::models::qwen::PreparedPromptData incoming_future = identity_prompt();
-    incoming_future.identity.rewrite_execution_frontiers     = {1, 3};
-    expect(ninfer::models::qwen::prefix_matches(incoming_future, ledger, resident_with_future, 1),
-           "resident execution decomposition after the frontier changed prefix identity");
-    expect(!ninfer::models::qwen::prefix_matches(incoming_future, ledger, resident_with_future, 3),
-           "different execution decomposition inside the frontier reused resident state");
-
-    ninfer::models::qwen::PrefixShortlistDigests future_digest;
-    future_digest.assign(resident_future);
-    ninfer::models::qwen::PrefixShortlistDigests incoming_digest;
-    incoming_digest.assign(incoming_future);
-    expect(future_digest.at(1) == incoming_digest.at(1),
-           "future execution boundaries changed an earlier content shortlist");
-    expect(future_digest.at(3) != incoming_digest.at(3),
-           "different in-prefix execution boundaries shared a shortlist digest");
-
-    resident.append_generated(1, original.rope_delta);
-    ledger.push_back(12);
-    const std::array<ninfer::TokenId, 1> generated{12};
-    digests.append_generated(generated, original.rope_delta);
-    append_text_token(original, 12, 4);
-    ninfer::models::qwen::PrefixShortlistDigests rebuilt;
-    rebuilt.assign(original);
-    expect(digests.at(ledger.size()) == rebuilt.at(ledger.size()),
-           "incremental generated-token shortlist diverged from a full rebuild");
-    expect(ninfer::models::qwen::prefix_matches(original, ledger, resident, ledger.size()),
-           "generated multimodal continuation identity");
-
-    ninfer::models::qwen::PreparedPromptData accepted_rebuild = identity_prompt();
-    const std::array<ninfer::TokenId, 3> proposed{20, 21, 22};
-    const std::span<const ninfer::TokenId> accepted(proposed.data(), 2);
-    std::vector<ninfer::TokenId> accepted_ledger = accepted_rebuild.token_ids;
-    accepted_ledger.insert(accepted_ledger.end(), accepted.begin(), accepted.end());
-    ninfer::models::qwen::ResidentPrefixIdentity accepted_resident;
-    ninfer::models::qwen::PrefixShortlistDigests accepted_digests;
-    accepted_resident.assign(accepted_rebuild);
-    accepted_digests.assign(accepted_rebuild);
-    accepted_resident.append_generated(accepted.size(), accepted_rebuild.rope_delta, 1);
-    accepted_digests.append_generated(accepted, accepted_rebuild.rope_delta, 1);
-    append_text_token(accepted_rebuild, accepted[0], 4);
-    append_text_token(accepted_rebuild, accepted[1], 5);
-    accepted_rebuild.identity.rewrite_execution_frontiers = {5};
-    ninfer::models::qwen::PrefixShortlistDigests rebuilt_accepted_digests;
-    rebuilt_accepted_digests.assign(accepted_rebuild);
-    expect(ninfer::models::qwen::prefix_matches(accepted_rebuild, accepted_ledger,
-                                                accepted_resident, accepted_ledger.size()) &&
-               accepted_digests.at(accepted_ledger.size()) ==
-                   rebuilt_accepted_digests.at(accepted_ledger.size()),
-           "accepted generated prefix and rebuilt history formed different cache identities");
-
-    const ninfer::models::qwen::PreparedPromptData prompt_only = identity_prompt();
-    resident.truncate(prompt_only.token_ids.size());
-    digests.truncate(prompt_only.token_ids.size());
-    ledger.resize(prompt_only.token_ids.size());
-    ninfer::models::qwen::PrefixShortlistDigests prompt_digest;
-    prompt_digest.assign(prompt_only);
-    expect(digests.at(ledger.size()) == prompt_digest.at(ledger.size()),
-           "truncated shortlist did not restore the original frontier digest");
-    expect(ninfer::models::qwen::prefix_matches(prompt_only, ledger, resident, ledger.size()),
-           "truncated multimodal continuation identity");
-}
-
-void test_regular_prefix_identity() {
-    const auto prompt = [](std::size_t count, std::int32_t origin = 0) {
-        ninfer::models::qwen::PreparedPromptData value;
-        value.token_ids.assign(count, 12);
-        value.token_types.assign(count, 0);
-        value.positions.resize(3 * count);
-        for (std::size_t axis = 0; axis < 3; ++axis) {
-            for (std::size_t i = 0; i < count; ++i) {
-                value.positions[axis * count + i] = origin + static_cast<std::int32_t>(i);
-            }
-        }
-        return value;
-    };
-    auto original = prompt(128, 7);
-    ninfer::models::qwen::ResidentPrefixIdentity left, right;
-    left.assign(original);
-    right.assign(original);
-    expect(left.equals(right), "independently prepared regular position identities differ");
-    const auto check_against_input = [&](const auto& value, const auto& identity) {
-        // matches reads the stored arrays against the public input, without the prefix shortcut.
-        for (std::size_t count = 0; count <= value.token_ids.size(); ++count) {
-            expect(left.prefix_equals(identity, count) == left.matches(value, count),
-                   "resident identity comparison disagrees with the prepared input");
-        }
-    };
-    for (std::size_t axis = 0; axis < 3; ++axis) {
-        auto changed = original;
-        changed.positions[axis * 128 + 64] += 1;
-        right.assign(changed);
-        check_against_input(changed, right);
-    }
-    auto changed            = original;
-    changed.token_types[64] = 1;
-    right.assign(changed);
-    check_against_input(changed, right);
-    changed = prompt(128, 8);
-    right.assign(changed);
-    check_against_input(changed, right);
-    changed                                      = original;
-    changed.identity.rewrite_execution_frontiers = {64};
-    right.assign(changed);
-    check_against_input(changed, right);
-
-    left.append_generated(2, 7);
-    right.assign(prompt(130, 7));
-    expect(left.equals(right), "regular generated positions differ from a full rebuild");
-    left.append_generated(1, 8);
-    right.assign(prompt(131, 7));
-    expect(left.prefix_equals(right, 130) && !left.equals(right),
-           "a changed generated position was ignored");
-    left.truncate(128);
-    left.append_generated(3, 7);
-    expect(left.equals(right), "truncation retained discarded position differences");
-
-    left.truncate(0);
-    left.append_generated(3, -4);
-    right.assign(prompt(3, -4));
-    expect(left.equals(right), "empty truncated identity retained an old position origin");
-    ninfer::models::qwen::ResidentPrefixIdentity saved = left;
-    right.assign(prompt(3, 11));
-    left.swap(right);
-    expect(right.equals(saved) && !left.equals(saved), "swap lost the exact position identity");
-    left.clear();
-    left.append_generated(3, -4);
-    expect(left.equals(saved), "cleared identity retained its prior position metadata");
-    auto moved = std::move(left);
-    left.append_generated(1, 0);
-    left.append_generated(1, 1);
-    right.assign(prompt(2));
-    expect(moved.equals(saved) && left.prefix_equals(right, 1) && !left.equals(right),
-           "reusing a moved-from identity ignored a new position difference");
-
-    auto vision       = identity_prompt();
-    auto other_vision = identity_prompt(2);
-    left.assign(vision);
-    right.assign(other_vision);
-    check_against_input(other_vision, right);
-}
 
 } // namespace
 
 int main() {
     test_decoder_layout();
+    test_frame_layout();
     test_visual_embedding_windows();
     test_vision_control();
-    test_prefix_identity();
-    test_regular_prefix_identity();
     if (failures != 0) {
         std::cerr << failures << " Qwen3.5 runtime mechanism checks failed\n";
         return 1;

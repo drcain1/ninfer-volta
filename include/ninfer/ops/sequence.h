@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/tensor.h"
+#include "ninfer/ops/ragged.h"
 #include <cstdint>
 
 namespace ninfer::ops {
@@ -31,15 +32,51 @@ struct CausalPairOutputs {
 // [W,B] in, [P,C] out. Optional I32 rope [W,A,B], previous_rope [A,B], output rope [P,A,C]
 // either all exist, A=1 or 3, or are all absent. These tensors have positive, element-aligned,
 // non-overlapping strides. prefix/skip_first[B], optional rows[C], output lengths[C] are
-// contiguous I32. W,P>=1, B,C=1..8. Caller supplies rows in {-1} union [0,B), 0<=prefix<=W,
+// contiguous I32. W,P,B,C>=1. Caller supplies rows in {-1} union [0,B), 0<=prefix<=W,
 // skip_first in {0,1}, n<=P, and positive consumed positions. Read-only inputs may alias;
 // output ranges are mutually disjoint and disjoint from all inputs. Copies bits exactly,
 // including coordinates. No workspace or persistent effects; Device controls are read on replay.
 void prepare_causal_pairs(const CausalPairInputs& input, const CausalPairOutputs& output,
                           CudaExecutionView execution);
 
+struct RaggedCausalPairInputs {
+    RaggedSequenceView ragged; // S_in segments over N_in input tokens.
+    Tensor hidden;             // BF16 [D, N_in].
+    Tensor previous_hidden;    // BF16 [D, B_prev].
+    Tensor ids;                // I32 [N_in].
+    Tensor positions;          // I32 [N_in].
+    Tensor rope;               // Optional I32 [N_in, A], A in {1, 3}.
+    Tensor previous_rope;      // Optional I32 [A, B_prev].
+    Tensor input_segments; // Optional I32 [S_out] in [0, S_in); empty means identity (S_out==S_in).
+    Tensor previous_rows;  // Optional I32 [S_out] in [0, B_prev); empty means input_segments[m].
+    Tensor skip_first;     // I32 [S_out] in {0, 1}.
+};
+
+struct RaggedCausalPairOutputs {
+    RaggedSequenceView ragged; // S_out non-empty segments over N_out paired tokens.
+    Tensor hidden;             // BF16 [D, N_out].
+    Tensor ids;                // I32 [N_out].
+    Tensor positions;          // I32 [N_out].
+    Tensor rope;               // Optional I32 [N_out, A].
+};
+
 /**
- *   For row b and 0<=j<=K:
+ * Packed ragged form of prepare_causal_pairs. For output segment m in [0, S_out), let
+ * b = input_segments[m] (or m when absent), r = previous_rows[m] (or b when absent),
+ * skip = skip_first[m], and output length L_out = out.ragged.segment_length(m) >= 1,
+ * requiring L_out == in.ragged.segment_length(b) - skip. The caller guarantees the Device
+ * selectors, skip values, and their agreement with the output lengths. For 0 <= j < L_out and i = j
+ * + skip, in_col = in.ragged.cu_seqlens[b] + i, out_col = out.ragged.cu_seqlens[m] + j:
+ *   out.hidden[:, out_col] = in.hidden[:, in_col - 1] if i > 0 else in.previous_hidden[:, r];
+ *   out.ids[out_col]       = in.ids[in_col];
+ *   out.positions[out_col] = in.positions[in_col] - 1;
+ *   out.rope[out_col, :]   = in.rope[in_col - 1, :] if i > 0 else in.previous_rope[:, r].
+ */
+void prepare_causal_pairs(const RaggedCausalPairInputs& input,
+                          const RaggedCausalPairOutputs& output, CudaExecutionView execution);
+
+/**
+ *   For row b and 0<=j<W:
  *     verify_ids[j,b] = anchors[b]                         when j=0
  *                       drafts[j-1,b]                     when 0<j<=Pcur[b]
  *                       anchors[b]                        otherwise;
@@ -47,8 +84,8 @@ void prepare_causal_pairs(const CausalPairInputs& input, const CausalPairOutputs
  *
  *   All tensors are I32, contiguous except drafts, which permits positive, naturally aligned,
  *   non-overlapping strides. anchors/base_positions/current_extents are [B], drafts is
- *   [K,B] with K>=1 and B>=1, and verify_ids/positions are [K+1,B]. Each current extent is in
- *   [0,K]. Inputs and outputs do not overlap.
+ *   [D,B] with D,B>=1, and verify_ids/positions are [W,B] with W>=2. The caller provides
+ *   current_extents[b] in [0,min(D,W-1)]. Inputs and outputs do not overlap.
  *
  *   Writes every physical output element, including safe invalid-tail values. Inputs remain
  *   unchanged.
@@ -104,11 +141,12 @@ void prepare_autoregressive_round(const Tensor& verify_ids, const Tensor& next_a
  *   ids[i,b]       = mask_id,                         1 <= i < W
  *   positions[i,b] = lengths[b] + min(i, V[b] - 1),  0 <= i < W
  *
- * where V[b]=valid_columns[b] and 1 <= V[b] <= W. Repeating the last valid position makes the
+ * where V[b]=valid_columns[b] and 0 <= V[b] <= W. V[b]=0 writes zero IDs and positions
+ * without reading anchors or lengths. Repeating the last valid position makes the
  * invalid physical tail safe for downstream fixed-width execution; valid_columns remains the
  * authority that excludes those rows from mathematical work and persistent-state updates.
  *
- * The registered domain is W=1..16, B=1..8, and nonnegative mask_id. The caller guarantees
+ * The registered domain is W=1..16, B>=1, and nonnegative mask_id. The caller guarantees
  * nonnegative lengths whose final valid positions fit I32. Inputs are unchanged, every output
  * element is overwritten, and the Op owns no workspace or persistent state.
  */
@@ -124,10 +162,10 @@ void prepare_masked_block(const Tensor& anchors, const Tensor& lengths, const Te
  * positions is contiguous I32 [W,B], and counts is I32 [B]. For N=ends[b]-starts[b], columns j<N
  * copy source[:,j,lanes[b]], use absolute position starts[b]+j, and publish counts[b]=N. The
  * physical tail j>=N is zero-filled and repeats the final live position (or starts[b] when N=0).
- * The caller guarantees 0<=N<=W and 0<=lanes[b]<C. D must be divisible by eight and all BF16
- * column starts must be 16-byte aligned. Physical W is independent of the live prefix N.
- * The three outputs are pairwise non-overlapping and do not overlap any input. Read-only inputs
- * may alias one another. Inputs remain unchanged; all
+ * The caller guarantees 0<=N<=W and, when N>0, 0<=lanes[b]<C. Empty rows do not read lanes or
+ * source. D must be divisible by eight and all BF16 column starts must be 16-byte aligned. Physical
+ * W is independent of the live prefix N. The three outputs are pairwise non-overlapping and do not
+ * overlap any input. Read-only inputs may alias one another. Inputs remain unchanged; all
  * destination, position and count elements are overwritten exactly. The Op needs no transient
  * workspace and supports CUDA Graph capture/replay with changing device metadata.
  */

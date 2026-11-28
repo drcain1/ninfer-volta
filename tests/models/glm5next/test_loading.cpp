@@ -1,5 +1,6 @@
 #include "models/glm5next/load.h"
 #include "models/glm5next/execution/parameters.h"
+#include "models/glm5next/program/internal.h"
 
 #include <algorithm>
 #include <array>
@@ -121,7 +122,7 @@ void selection_and_planning(const std::filesystem::path& directory) {
                             .parent->geometry.format == QType::Q4_G64_FP16,
                 "Main/full-vocabulary proposal formats differ");
         const auto& k = std::get<glm::KdaWeights>(w.text.layers[0].mixer);
-        const auto& d = std::get<glm::DenseWeights>(w.text.layers[0].ffn);
+        const auto& d = std::get<models::DenseWeights>(w.text.layers[0].ffn);
         const auto& m = std::get<glm::MoeWeights>(w.text.layers[1].ffn);
         require(full->input(k.query).weight.parts.front().parent->geometry.format ==
                         QType::Q8_G32_FP16 &&
@@ -131,7 +132,7 @@ void selection_and_planning(const std::filesystem::path& directory) {
                         QType::Q8_G32_FP16,
                 "official recipe formats differ");
         require(full->uses(m.gate).front().policy == ops::LinearPolicy::AllowA4 &&
-                    full->uses(m.gate).front().activation_input_divisor == 0.5F &&
+                    full->uses(m.gate).front().calibration_view().scalar_divisor() == 0.5F &&
                     full->uses(w.mtp->moe.gate).front().policy == ops::LinearPolicy::AllowA8,
                 "expert use policy or activation divisor lost");
         source_words(reader, *full, directory);
@@ -241,7 +242,173 @@ void matrix_words(const BoundWeight& weight, const Encoded& expected, std::uint6
                   scale_offset(e, erow + row, column_start / group + i),
                   a.format == QType::NVFP4 ? 1 : 2);
     }
-    if (a.format == QType::NVFP4) equal(a.divisor_offset, e.divisor_offset, 4);
+    if (a.format == QType::NVFP4) equal(a.matrix_scale_offset, e.matrix_scale_offset, 4);
+}
+
+void draft_loading(const std::filesystem::path& directory, DeviceContext* device = nullptr) {
+    artifact::Reader reader(directory / "model.ninfer");
+    for (const auto head : {ProposalHead::Full, ProposalHead::Optimized}) {
+        const auto definition = glm::read_definition(
+            reader,
+            {.vision = true, .speculative = SpeculativeBackend::DFlash2, .proposal_head = head});
+        const auto& config = definition->config();
+        const auto& w      = definition->weights();
+        const auto& d      = w.draft.value();
+        require(!config.mtp && !w.mtp && config.draft && w.vision &&
+                    definition->expert_banks().size() == 1 &&
+                    config.draft->training_block_size == 8 && config.draft->rope_theta == 10000.F,
+                "DFlash2 selection retained MTP or lost its configuration");
+        for (const auto& parameter : definition->parameters())
+            require(!parameter.name.starts_with("mtp/"), "DFlash2 loading selected MTP weights");
+        for (const auto& rank : glm::plan_parallel(*definition, deployment(1)).ranks) {
+            auto load = glm::resolve_rank_load(reader, definition, rank, Device::cuda(0));
+            std::unique_ptr<glm::ModelShard> model;
+            if (device) model = glm::materialize_model(std::move(load), *device);
+            const auto data   = device ? model->weight_data() : load.weight_data();
+            const auto region = [&](WeightId id) {
+                return contiguous_weight_region(data[id.index].view);
+            };
+            const auto shared = [&](WeightId a, WeightId b) {
+                const auto x = region(a), y = region(b);
+                require(x.parent == y.parent && x.begin == y.begin && x.end == y.end,
+                        "DFlash2 shared weight was duplicated or sliced differently");
+            };
+            require(rank.draft && rank.draft->query_heads.size == 2 &&
+                        rank.draft->key_value_heads.size == 1 &&
+                        rank.draft->intermediate.size == 128 &&
+                        data[d.feature_projection.index].view.shape == artifact::Shape{64, 256},
+                    "DFlash2 TP partition differs");
+            shared(d.token_embedding, w.text.embedding);
+            if (head == ProposalHead::Full)
+                shared(d.output_head, w.text.head);
+            else
+                require(region(d.output_head).parent->geometry.format == QType::Q4_G64_FP16 &&
+                            region(d.output_head).parent != region(w.text.head).parent,
+                        "DFlash2 optimized head selection differs");
+            require(data[d.output_head.index].view.shape == artifact::Shape{8, 128},
+                    "DFlash2 head did not follow the vocabulary partition");
+            for (const auto& layer : d.layers) {
+                const auto& a = layer.attention;
+                contiguous(data, {a.key, a.value, a.query});
+                contiguous(data, {layer.mlp.gate, layer.mlp.up});
+                shared(a.key, a.context_key);
+                shared(a.value, a.context_value);
+                require(data[a.key.index].view.shape == artifact::Shape{32, 128} &&
+                            data[a.query.index].view.shape == artifact::Shape{64, 128} &&
+                            data[a.output.index].view.shape == artifact::Shape{128, 64} &&
+                            data[layer.mlp.down.index].view.shape == artifact::Shape{128, 128},
+                        "DFlash2 local projection geometry differs");
+            }
+            if (!device) continue;
+            for (std::size_t i = 0; i < definition->parameters().size(); ++i) {
+                const auto& parameter = definition->parameter({i});
+                if (!parameter.name.starts_with("dflash2/") && parameter.name != "proposal/head")
+                    continue;
+                const auto& local  = data[i].view.shape;
+                const auto& global = parameter.shape;
+                const auto row    = local.front() != global.front() ? rank.rank * local.front() : 0;
+                const auto column = local.back() != global.back() ? rank.rank * local.back() : 0;
+                matrix_words(data[i], source(reader, *definition, {i}), row, column);
+            }
+        }
+    }
+}
+
+void packed_prefill_inputs(const glm::execution::Parameters& parameters, DeviceContext& device) {
+    glm::ExecutionPlan plan;
+    plan.profile = parameters.profile;
+    plan.shape   = {.max_context = 64, .max_concurrency = 2, .prefill_chunk = 8};
+    plan.batches = std::make_shared<const BatchExecutionPlan>(
+        make_batch_execution_spec(plan.shape.max_concurrency, 1, false));
+    plan.state = glm::plan_state(*plan.profile);
+    LayoutBuilder layout;
+    const auto& text = plan.profile->config.text;
+    plan.main        = glm::plan_cache(layout, text.mla, text.mla_layers, plan.shape.max_context,
+                                       plan.shape.max_concurrency, ops::KpoolMlaStorage::BFloat16,
+                                       KvCacheVectorFormat::BFloat16);
+    plan.frame       = glm::plan_frame(layout, *plan.profile, plan.shape);
+    plan.fixed_bytes = layout.finish(256);
+    plan.mapping_elements      = plan.main.tables.page_offsets.region.bytes / sizeof(std::int64_t);
+    plan.pinned_output_bytes   = plan.frame.egress.bytes;
+    plan.capacity.device_bytes = 3 * plan.state.owner.image_bytes;
+    plan.capacity.runtime_reservation_bytes = plan.reservation_bytes();
+    const auto image_bytes = static_cast<std::int64_t>(plan.state.owner.image_bytes);
+    // The loading fixture has small matrices. Exercise the rank's actual ingress without
+    // dispatching the model mixers, which require production Op geometry.
+    glm::detail::RankProgramImpl rank(
+        parameters, std::make_unique<glm::Resources>(std::move(plan), device), device, {});
+    glm::ForwardWork forward{.kind = glm::ForwardKind::Prefill};
+    forward.rows.resize(2);
+    for (std::uint32_t row = 0; row < forward.rows.size(); ++row) {
+        forward.rows[row].member     = {{row + 1, 1}, {{row}, 1}};
+        forward.rows[row].main_table = {0, row, 1};
+    }
+    forward.rows[0].ids               = {1, 2};
+    forward.rows[0].states            = {{0, {0, image_bytes}}};
+    forward.rows[1].states            = {{0, {2 * image_bytes, 2 * image_bytes}}};
+    forward.rows[1].main_frontier     = 5;
+    forward.rows[1].sampling_position = 5;
+    forward.rows[1].sample            = true;
+    forward.sample                    = glm::SampleKind::FirstToken;
+
+    const auto prepare = [&](const glm::ForwardWork& prefill) {
+        glm::Work work{{}, prefill};
+        glm::prepare_batch(work, *rank.contract().batches);
+        rank.contract().validate(work, runtime::FrameKind::Compute);
+        rank.compute = std::make_unique<glm::detail::ComputeFrame>();
+        rank.compute->result.rows.resize(prefill.rows.size());
+        rank.prepare_packed_inputs(std::get<glm::ForwardWork>(work.operation));
+        device.synchronize();
+    };
+    prepare(forward);
+    const auto& frame  = *rank.compute;
+    const auto& packed = *frame.packed;
+    const auto own     = packed.update.owner_tokens[0];
+    require(frame.tokens == 2 && own.begin == 0 && own.size == 2 &&
+                frame.batch.attention.positions.data == frame.batch.positions.data &&
+                frame.result.rows[0].processed == 2 && frame.result.rows[1].processed == 0 &&
+                packed.sampled_members == std::vector<std::uint32_t>{1} &&
+                packed.update.ragged.num_seqs() == 1,
+            "packed rank ingress confused the first owner, sampled slot, or cache-hit row");
+    const auto& ingress         = *rank.frame.packed_prefill;
+    std::int64_t sampled_offset = -1;
+    CUDA_CHECK(cudaMemcpy(&sampled_offset, rank.resources.tensor(ingress.sampled_offsets).data,
+                          sizeof(sampled_offset), cudaMemcpyDeviceToHost));
+    require(sampled_offset == 2 * image_bytes, "slot zero did not select cached hidden state");
+
+    auto cached = forward.rows.back();
+    forward.rows.pop_back();
+    forward.sample = glm::SampleKind::None;
+    prepare(forward);
+    require(rank.compute->tokens == 2 && rank.compute->sampling_members().empty() &&
+                rank.compute->result.rows[0].processed == 2,
+            "packed rank ingress rejected an unsampled prefill");
+
+    // A constrained cache hit gathers hidden state and waits for its decision before the head.
+    cached.constrained = true;
+    const auto source =
+        rank.resources.states.image(true).tensor(rank.resources.plan.state.hidden, 2 * image_bytes);
+    CUDA_CHECK(cudaMemsetAsync(source.data, 0x3f, source.bytes(), device.stream()));
+    glm::Work hit{{},
+                  glm::ForwardWork{.kind   = glm::ForwardKind::Prefill,
+                                   .sample = glm::SampleKind::FirstToken,
+                                   .rows   = {cached}}};
+    glm::prepare_batch(hit, *rank.contract().batches);
+    rank.bindings[cached.member.residency.lane.value] = cached.member;
+    rank.validate_work(hit, runtime::FrameKind::Compute);
+    rank.compute.reset();
+    const runtime::ExecutionTicket ticket{{1}, 1, {runtime::FrameKind::Compute, 0, 1}};
+    rank.start({ticket, {1}, std::move(hit)});
+    const auto event = rank.poll();
+    require(event && std::holds_alternative<runtime::DecisionNeeded>(*event) &&
+                rank.compute->tokens == 0 && rank.compute->result.rows[0].processed == 0,
+            "non-visual cache hit did not enter packed sampling");
+    device.synchronize();
+    std::vector<std::uint16_t> hidden(text.hidden);
+    CUDA_CHECK(cudaMemcpy(hidden.data(), rank.compute->sampled_hidden.data, source.bytes(),
+                          cudaMemcpyDeviceToHost));
+    require(std::ranges::all_of(hidden, [](auto word) { return word == 0x3f3f; }),
+            "cache hit read hidden state from the wrong slot");
 }
 
 void materialization(const std::filesystem::path& directory, DeviceContext& device,
@@ -292,6 +459,17 @@ void materialization(const std::filesystem::path& directory, DeviceContext& devi
     const auto profile = glm::execution::describe_model(model->definition(), model->weight_data(),
                                                         model->expert_data(), model->rank_plan());
     const glm::execution::Parameters parameters(*model, profile);
+    if (size == 1) {
+        artifact::Reader reader(directory / "model.ninfer");
+        auto definition = glm::read_definition(reader, {});
+        auto text       = glm::materialize_model(
+            glm::resolve_rank_load(reader, definition, glm::plan_single_rank(*definition),
+                                         device.device()),
+            device);
+        auto text_profile = glm::execution::describe_model(text->definition(), text->weight_data(),
+                                                           text->expert_data(), text->rank_plan());
+        packed_prefill_inputs(glm::execution::Parameters(*text, std::move(text_profile)), device);
+    }
     const auto& prepared_kda =
         std::get<glm::execution::KdaParameters>(parameters.text.layers[0].mixer);
     require(prepared_kda.dt_bias.dtype == DType::FP32 &&
@@ -302,12 +480,15 @@ void materialization(const std::filesystem::path& directory, DeviceContext& devi
         std::get<glm::execution::MlaParameters>(parameters.text.layers[1].mixer);
     const auto& mla_config  = model->definition().config().text.mla;
     const auto history_rows = mla_config.latent_dim + 2 * mla_config.index_dim;
-    require(prepared_mla.prepare[0].a_projection.qdata ==
-                    prepared_mla.prepare[1].a_projection.qdata &&
-                prepared_mla.prepare[0].a_projection.qdata ==
-                    prepared_mla.prepare[2].a_projection.qdata &&
-                prepared_mla.prepare[2].a_projection.n == history_rows &&
-                prepared_mla.prepare[1].a_projection.n == history_rows + mla_config.query_lowrank,
+    const auto& full =
+        std::get<ops::SingleProjectionWeight>(prepared_mla.prepare[0].weights).weight;
+    const auto& query_history =
+        std::get<ops::SingleProjectionWeight>(prepared_mla.prepare[1].weights).weight;
+    const auto& history =
+        std::get<ops::SingleProjectionWeight>(prepared_mla.prepare[2].weights).weight;
+    require(full.qdata == query_history.qdata && full.qdata == history.qdata &&
+                history.n == history_rows &&
+                query_history.n == history_rows + mla_config.query_lowrank,
             "MLA preparation did not bind continuous history/query prefixes");
     require(parameters.text.embedding.qdata == parameters.mtp->embedding.qdata &&
                 (!optimized ? parameters.text.head.weight.qdata == parameters.mtp->head.weight.qdata
@@ -320,7 +501,7 @@ void materialization(const std::filesystem::path& directory, DeviceContext& devi
                         .weights.routed.bank.count == 2,
             "prepared bias parent or global expert domain differs");
     const auto& k   = std::get<glm::KdaWeights>(w.text.layers[0].mixer);
-    const auto& d   = std::get<glm::DenseWeights>(w.text.layers[0].ffn);
+    const auto& d   = std::get<models::DenseWeights>(w.text.layers[0].ffn);
     const auto& m   = std::get<glm::MoeWeights>(w.text.layers[1].ffn);
     const auto part = size == 1 ? 0U : rank * 64U;
     for (const auto id : {k.query, k.key, k.value, k.forget_b, k.gate_b, m.shared.gate, m.shared.up,
@@ -360,7 +541,7 @@ void materialization(const std::filesystem::path& directory, DeviceContext& devi
     for (const auto& e : expert_words) {
         const auto& bank = model->experts({e.bank}).view();
         require(bank.count == 2, "local EP bank lost the global routing domain");
-        const auto& matrix = e.down ? bank.down : bank.gate_up;
+        const auto& matrix      = e.down ? bank.down : bank.gate_up;
         const auto& description = model->expert_data()[e.bank];
         const auto& g           = e.down ? description.down : description.gate_up;
         const auto rows = g.shape[g.shape.size() - 2], columns = g.shape.back();
@@ -411,7 +592,7 @@ void materialization(const std::filesystem::path& directory, DeviceContext& devi
         }
         if (e.bank == 0) {
             float divisor = 0;
-            CUDA_CHECK(cudaMemcpy(&divisor, matrix.divisors + e.expert, sizeof(float),
+            CUDA_CHECK(cudaMemcpy(&divisor, matrix.matrix_scales + e.expert, sizeof(float),
                                   cudaMemcpyDeviceToHost));
             require(divisor == e.divisor, "resident expert divisor lost global-ID addressing");
         }
@@ -429,6 +610,7 @@ int main(int argc, char** argv) {
         const std::filesystem::path directory(argv[1]);
         if (std::string_view(argv[2]) == "--host") {
             selection_and_planning(directory);
+            draft_loading(directory);
         } else {
             require(std::string_view(argv[2]) == "--gpu", "unknown loading test mode");
             int count = 0;
@@ -440,6 +622,7 @@ int main(int argc, char** argv) {
             materialization(directory, device, 2, 1, false);
             materialization(directory, device, 2, 0, true, 1);
             materialization(directory, device, 2, 1, true, 1);
+            draft_loading(directory, &device);
         }
         std::cout << "PASS GLM conversion, binding and rank loading\n";
         return 0;

@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <cmath>
 #include <cuda_fp8.h>
 
@@ -15,23 +16,23 @@ namespace ninfer::tool::kpool {
 // physical reservation are independent. Shared pages are read-only prefix pages.
 struct IndexerCase {
     std::vector<int> ends, valid, reserve_ends;
-    int envelope = 0, shared_prefix = 0;
+    int shared_prefix = 0;
+    std::optional<ops::ContextBucket> bucket;
     bool contiguous_pages = false;
 
     int table_end(int fallback) const {
-        return std::max(fallback, std::max(envelope, reserve_ends.empty()
-                                                         ? 0
-                                                         : *std::max_element(reserve_ends.begin(),
-                                                                             reserve_ends.end())));
+        return reserve_ends.empty() ? fallback
+                                    : std::max(fallback, *std::max_element(reserve_ends.begin(),
+                                                                           reserve_ends.end()));
     }
 
     int pages(int batch, int fallback) const {
         if (ends.empty()) return batch * std::max(1, (fallback + 63) / 64);
         int count = shared_prefix / 64;
-        for (int b = 0; b < batch; ++b)
-            count +=
-                (reserve_ends.empty() ? (ends.at(b) + 63) / 64 : (reserve_ends.at(b) + 63) / 64) -
-                shared_prefix / 64;
+        for (int b = 0; b < batch; ++b) {
+            const int reserved = reserve_ends.empty() ? ends.at(b) : reserve_ends.at(b);
+            count += std::max(0, (reserved + 63) / 64 - shared_prefix / 64);
+        }
         return std::max(1, count);
     }
 };
@@ -48,7 +49,7 @@ struct IndexerFixture {
     PackedKVFixture packed;
     ops::ConstKpoolIndexCacheView cache;
     ops::KpoolBlockSelection selection;
-    ops::KpoolExecutionEnvelope envelope;
+    ops::ContextBucket bucket;
     std::vector<std::uint16_t> keys;
     std::vector<std::uint8_t> key_codes, key_scales;
     DeviceBuffer scratch;
@@ -73,11 +74,12 @@ struct IndexerFixture {
           packed(cuda.device(), layout.page.geometry, physical_pages),
           cache(layout.layer(PagedRecordView{packed.storage(), tables.view, 64}, layer).index),
           selection{ids.view, counts.view, ends.view},
-          envelope{std::uint32_t(shape.envelope ? shape.envelope : end)},
+          bucket(shape.bucket ? *shape.bucket : ops::select_context_bucket(end)),
           keys(initialize_history ? std::size_t(physical_pages) * 16 * 128 : 0),
           workspace_bytes(ops::kpool_indexer_workspace_capacity_bytes(
-              {32, 128}, index_format, envelope, B, 1, T, cuda.multiprocessor_count())) {
-        if (T <= 0 || B < 1 || B > 8 || E < 0 || E > 1048576 || (E && E < T))
+              {32, 128}, index_format, ops::ContextBucketRange{bucket}, B, 1, T,
+              cuda.multiprocessor_count())) {
+        if (T <= 0 || B < 1 || E < 0 || E > 1048576 || (E && E < T))
             throw std::invalid_argument("Indexer fixture T/B/end");
         plane_index = packed.plane_index(cache.keys.plane);
         if (index_format == KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0)
@@ -93,8 +95,9 @@ struct IndexerFixture {
                                                        : ragged ? std::max(1, T - b)
                                                                 : T)
                                                     : shape.valid.at(b);
-            if (n < 0 || n > T || row_end < n || row_end > int(envelope.max_visible_tokens) ||
-                (n && row_end - n < shape.shared_prefix))
+            if (n < 0 || n > T || row_end < n ||
+                (n && (row_end > int(ops::context_bucket_tokens(bucket)) ||
+                       row_end - n < shape.shared_prefix)))
                 throw std::invalid_argument("invalid per-row history");
             valid.at(b)     = n;
             selectors.at(b) = n ? B - 1 - b : -1;
@@ -137,6 +140,43 @@ struct IndexerFixture {
         valid.upload();
         selectors.upload();
         tables.upload();
+    }
+
+    // Reuse the same physical histories and allocation addresses across a token sweep.
+    void resize_queries(int tokens, CudaExecutionView cuda) {
+        if (tokens <= 0 || tokens > E || std::size_t(tokens) * B > counts.host.size())
+            throw std::invalid_argument("Indexer fixture token capacity");
+        T                  = tokens;
+        const auto reshape = [](auto& buffer, std::initializer_list<int> shape) {
+            auto view   = Tensor::metadata(buffer.view.dtype, shape);
+            view.data   = buffer.view.data;
+            view.device = buffer.view.device;
+            buffer.view = view;
+        };
+        reshape(query, {128, 32, T, B});
+        reshape(coeff, {32, T, B});
+        reshape(positions, {T, B});
+        reshape(ids, {512, T * B});
+        reshape(counts, {T * B});
+        reshape(ends, {T * B});
+        selection       = {ids.view, counts.view, ends.view};
+        workspace_bytes = ops::kpool_indexer_workspace_capacity_bytes(
+            {32, 128}, cache.format, ops::ContextBucketRange{bucket}, B, 1, T,
+            cuda.multiprocessor_count());
+        workspace = std::make_unique<MemoryArena>(scratch.span().subspan(256, workspace_bytes));
+    }
+
+    void reset_tokens(int tokens, bool ragged, CudaExecutionView cuda) {
+        resize_queries(tokens, cuda);
+        for (int b = 0; b < B; ++b) {
+            const int n     = ragged && b == B - 1 ? 0 : ragged ? std::max(1, T - b) : T;
+            valid.at(b)     = n;
+            selectors.at(b) = n ? B - 1 - b : -1;
+            for (int t = 0; t < T; ++t) positions.at(t, b) = t < n ? E - T + t : -1;
+        }
+        positions.upload();
+        valid.upload();
+        selectors.upload();
     }
 
     void upload_keys() {
@@ -190,7 +230,7 @@ struct IndexerFixture {
 
     void launch(CudaExecutionView cuda) {
         ops::kpool_indexer(query.view, coeff.view, cache,
-                           {positions.view, valid.view, selectors.view}, envelope, *workspace,
+                           {positions.view, valid.view, selectors.view}, bucket, *workspace,
                            selection, cuda);
     }
 

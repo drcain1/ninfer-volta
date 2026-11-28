@@ -76,9 +76,9 @@ volta_q8_qpn_kernel(Q8LinearOperands p, const uint4* __restrict__ gm_x, Output o
             const std::int64_t cbase = static_cast<std::int64_t>(b) * 256;
 #pragma unroll
             for (int s = 0; s < 2 * kBlk; ++s) {
-                cw[s] = __ldg(codes_u4 + cbase + s * 32);
+                cw[s] = __ldcs(codes_u4 + cbase + s * 32);
             }
-            const uint2 packed = __ldg(scales_u2 + static_cast<std::int64_t>(b) * 32);
+            const uint2 packed = __ldcs(scales_u2 + static_cast<std::int64_t>(b) * 32);
             const auto* sc     = reinterpret_cast<const std::uint16_t*>(&packed);
 #pragma unroll
             for (int e = 0; e < kBlk; ++e) scv[e] = sc[e];

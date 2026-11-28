@@ -4,6 +4,7 @@
 #include "core/cyclic_kv_cache.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
+#include "ninfer/ops/ragged.h"
 
 
 #include <cstdint>
@@ -44,6 +45,37 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
                      PagedKVLayerView cache, CudaExecutionView execution);
 
 /**
+ * Append every packed K/V row of a ragged batch to batched paged growing-cache storage.
+ *
+ * k/v are contiguous 16-byte-aligned BF16 [D,Hkv,N] for N=ragged.total_tokens(), positions is
+ * contiguous device I32 [N], and table_rows is contiguous device I32 [S] for S=ragged.num_seqs().
+ * Each packed token t in [0,N) belongs to segment s=ragged.token_to_seq[t] and is encoded at
+ * logical position positions[t] through page table row table_rows[s]. Supports D=256/Hkv=2|4 with
+ * any storage codec defined by single-sequence kv_cache_append, and D=128/Hkv=8 with BF16 K and
+ * FP16 V record-local planes [128,64,8]. Every addressed code/value and scale is overwritten, no
+ * unrelated cache row is read or written, inputs are unchanged, and cache storage does not overlap
+ * any input, metadata tensor, or page offset table. The caller guarantees nonnegative materialized
+ * logical positions within cache capacity and distinct destination slots across packed tokens.
+ */
+void kv_cache_append(const Tensor& k, const Tensor& v, const RaggedSequenceView& ragged,
+                     const Tensor& positions, const Tensor& table_rows,
+                     PagedKVBatchLayerView cache, CudaExecutionView execution);
+
+/**
+ * Append every packed K/V row of a ragged batch to StateImage cyclic storage.
+ *
+ * k/v are contiguous 16-byte-aligned BF16 [128,8,N] for N=ragged.total_tokens() and positions is
+ * contiguous device I32 [N]. Each packed token t in [0,N) belongs to segment
+ * s=ragged.token_to_seq[t] and is written to cyclic slot positions[t] mod capacity of record
+ * cache.k.records.byte_offsets[s] (D=128, Hkv=8, capacity 2048 or 4096), storing K bit-for-bit and
+ * V as FP16_RNE(BF16 input). Each segment appends at most capacity tokens, cache storage does not
+ * overlap inputs or record offsets, inputs are unchanged, and unaddressed slots are preserved.
+ */
+void kv_cache_append(const Tensor& k, const Tensor& v, const RaggedSequenceView& ragged,
+                     const Tensor& positions, CyclicKVCacheLayerView cache,
+                     CudaExecutionView execution);
+
+/**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.
  *
  * k/v are contiguous BF16 [D,Hkv,T,B], positions is contiguous device I32 [T,B], and counts and
@@ -52,10 +84,10 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
  * uses BF16 K and FP16 V record-local planes [128,64,8]. D256/Hkv2|4 uses
  * record-local planes and any storage format defined by kv_cache_append, with the same exact codec.
  * No byte belonging only to the rejected physical tail [counts[b],T) is written. A zero count
- * reads no positions or K/V for that batch row. Inputs are unchanged, and the Op
+ * reads no positions, table selectors or K/V for that batch row. Inputs are unchanged, and the Op
  * neither decides nor publishes a committed frontier.
  *
- * The caller guarantees T>0, B=1..8, envelope.min_count <= counts[b] <= envelope.max_count <= T,
+ * The caller guarantees T>0, B>0, envelope.min_count <= counts[b] <= envelope.max_count <= T,
  * sequential nonnegative live positions, materialized table entries for every position allowed by
  * the envelope, and pairwise non-aliasing of inputs and cache storage.
  */
@@ -73,9 +105,9 @@ void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& posi
  * Hkv=8 and capacity 2048 or 4096. Absolute position p maps to slot p mod capacity. For a nonempty
  * prefix, the caller guarantees that the row's existing live interval ends immediately before
  * positions[0,b]. Advancing it by counts[b] makes every overwritten old slot dead, and one row
- * commits at most the ring capacity. A zero count reads no positions or K/V and changes no cache
- * bytes. Physical T is independent of the committed prefix length. Consequently, no two live writes
- * race for one physical slot. The Op does not own or publish the state frontier.
+ * commits at most the ring capacity. A zero count reads no positions, record offsets or K/V and
+ * changes no cache bytes. Physical T is independent of the committed prefix length. Consequently,
+ * no two live writes race for one physical slot. The Op does not own or publish the state frontier.
  */
 void kv_cache_append_prefix(const Tensor& k, const Tensor& v, const Tensor& positions,
                             const Tensor& counts, KVCacheAppendPrefixExecutionEnvelope envelope,

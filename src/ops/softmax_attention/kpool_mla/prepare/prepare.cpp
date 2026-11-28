@@ -23,22 +23,17 @@ RawField bind_raw(const Tensor& t) {
 void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMlaBatchView& batch,
              ConstKpoolTailStateView before, KpoolMlaCacheView cache,
              KpoolRawRecordWriteView records, KpoolTailStateView after, KpoolMlaPrepareOutputs out,
-             bool update, MemoryArena& arena, CudaExecutionView execution) {
+             bool update, MemoryArena& arena, CudaExecutionView execution,
+             const RaggedSequenceView* seq = nullptr) {
     const int T = x.ne[1], B = x.ne[2];
-    const auto device = execution.device();
-    const KpoolMlaPrepareProfile profile{p.projection,
-                                         x.ne[0],
-                                         cache.latent.data.plane.tensor.shape[0],
-                                         cache.index.keys.plane.tensor.shape[0],
-                                         p.query_norm.data ? p.query_norm.ne[0] : 0,
-                                         out.head_coeff.data ? out.head_coeff.ne[0] : 0,
-                                         4};
+    const auto device   = execution.device();
+    const auto profile  = kpool_mla_prepare_profile(p);
     const auto geometry = prepare_geometry(profile, cache.latent.storage, cache.index.format, B, T,
                                            T, execution.multiprocessor_count());
     require(p.rms_epsilon > 0 && std::isfinite(p.rms_epsilon) && p.index_epsilon > 0 &&
                 std::isfinite(p.index_epsilon),
             "norm epsilons");
-    std::array<operand::Range, 20> inputs{};
+    std::array<operand::Range, 26> inputs{};
     int input_count  = 0;
     const auto input = [&](const Tensor& t, DType type, std::initializer_list<int> dims,
                            std::size_t alignment, const char* name) {
@@ -55,10 +50,15 @@ void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMla
     else
         require(!p.query_norm.data && !out.q_r.data, "History has no query operands");
     input(batch.positions, DType::I32, {T, B}, 4, "positions");
-    input(batch.valid_columns, DType::I32, {B}, 4, "valid columns");
-    input(batch.table_rows, DType::I32, {B}, 4, "table rows");
+    const int segments = seq ? seq->num_seqs() : B;
+    input(batch.valid_columns, DType::I32, {segments}, 4, "valid columns");
+    input(batch.table_rows, DType::I32, {segments}, 4, "table rows");
+    if (seq) {
+        inputs[input_count++] = operand::range(seq->cu_seqlens, kOperation);
+        inputs[input_count++] = operand::range(seq->token_to_seq, kOperation);
+    }
     for (const auto* f : {&before.raw_keys, &before.raw_gates}) {
-        tail_field(*f, 128, B, 1, device);
+        tail_field(*f, 128, segments, 1, device);
         inputs[input_count++] = operand::range(f->records.byte_offsets, kOperation);
     }
     latent_cache(cache.latent, 512, device);
@@ -73,22 +73,21 @@ void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMla
             require(cr.offset + cr.bytes <= ir.offset || ir.offset + ir.bytes <= cr.offset,
                     "cache planes overlap");
         }
-    const auto& w = p.a_projection;
-    operand::device(w.device, device, kOperation, "projection weight");
-    const auto weight_bytes = std::size_t(geometry.rows) * 4096 * 2;
-    require(w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous && w.ndim == 2 &&
-                w.n == geometry.rows && w.k == 4096 && w.shape[0] == w.n && w.shape[1] == w.k &&
-                w.shape[2] == 1 && w.shape[3] == 1 &&
-                std::equal(w.shape, w.shape + 4, w.padded_shape) && !w.qhigh && !w.scales &&
-                w.high_plane_bytes == 0 && w.group_size == 0 && w.group == 0 &&
-                w.payload_bytes >= weight_bytes && operand::aligned(w.qdata, 16),
-            "contiguous BF16 projection weight");
-    require(w.payload, "projection weight backing");
-    const auto payload      = operand::range(w.payload, w.payload_bytes, kOperation);
-    const auto weight_range = operand::range(w.qdata, weight_bytes, kOperation);
-    require(weight_range.begin >= payload.begin && weight_range.end <= payload.end,
-            "projection weight exceeds backing");
-    inputs[input_count++] = weight_range;
+    const auto input_weight = [&](const SingleProjectionWeight& weight) {
+        for (const auto plane : weight_operands(weight.weight, weight.weight.n, 4096, device))
+            if (plane.begin != plane.end) inputs[input_count++] = plane;
+    };
+    const auto& first = std::visit(
+        [](const auto& w) -> const SingleProjectionWeight& {
+            if constexpr (std::is_same_v<std::decay_t<decltype(w)>, SingleProjectionWeight>)
+                return w;
+            else
+                return w.first;
+        },
+        p.weights);
+    input_weight(first);
+    const auto* paired = std::get_if<PairedProjectionWeights>(&p.weights);
+    if (paired) input_weight(paired->second);
     std::array<operand::Range, 2> outputs{};
     int output_count  = 0;
     const auto output = [&](const Tensor& t, DType type, std::initializer_list<int> dims) {
@@ -104,8 +103,8 @@ void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMla
     else
         require(!out.head_coeff.data, "absent head coefficients");
     if (update) {
-        tail_field(after.raw_keys, 128, B, 1, device);
-        tail_field(after.raw_gates, 128, B, 1, device);
+        tail_field(after.raw_keys, 128, segments, 1, device);
+        tail_field(after.raw_gates, 128, segments, 1, device);
         inputs[input_count++] = operand::range(after.raw_keys.records.byte_offsets, kOperation);
         inputs[input_count++] = operand::range(after.raw_gates.records.byte_offsets, kOperation);
     } else {
@@ -119,7 +118,9 @@ void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMla
     for (int i = 0; i < output_count; ++i)
         for (int j = 0; j < input_count; ++j) operand::disjoint(outputs[i], inputs[j], kOperation);
     operand::device(arena.device(), device, kOperation, "workspace");
-    const auto layout        = prepare_workspace(geometry, update, T, B);
+    const bool packed        = seq && segments > 1;
+    const auto layout        = packed ? packed_prepare_workspace(geometry, T, T > segments)
+                                      : prepare_workspace(geometry, update, T, B);
     auto scope               = arena.scope();
     const auto scratch       = arena.alloc_bytes(layout.bytes, 256);
     const auto scratch_range = operand::range(scratch.data, scratch.bytes, kOperation);
@@ -127,8 +128,18 @@ void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMla
     for (int i = 0; i < input_count; ++i) operand::disjoint(scratch_range, inputs[i], kOperation);
     for (int i = 0; i < output_count; ++i) operand::disjoint(scratch_range, outputs[i], kOperation);
     PrepareArguments a{};
-    a.x              = static_cast<const __nv_bfloat16*>(x.data);
-    a.weight         = static_cast<const __nv_bfloat16*>(w.qdata);
+    a.x                    = static_cast<const __nv_bfloat16*>(x.data);
+    const auto bind_weight = [](const SingleProjectionWeight& w) {
+        return PrepareWeight{w.weight.qdata, w.weight.scales, w.weight.qtype, w.policy, w.weight.n};
+    };
+    a.weights[0] = bind_weight(first);
+    if (paired) a.weights[1] = bind_weight(paired->second);
+    a.mapping = p.rows;
+    if (layout.activation_codes.region.bytes) {
+        a.activation_codes = static_cast<std::uint8_t*>(layout.activation_codes.bind(scratch).data);
+        a.activation_scales =
+            static_cast<std::uint8_t*>(layout.activation_scales.bind(scratch).data);
+    }
     a.latent_norm    = static_cast<const __nv_bfloat16*>(p.latent_norm.data);
     a.query_norm     = static_cast<const __nv_bfloat16*>(p.query_norm.data);
     a.key_norm       = static_cast<const __nv_bfloat16*>(p.index_norm.data);
@@ -140,7 +151,7 @@ void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMla
     a.record_offsets = static_cast<const int*>(records.offsets.data);
     a.page_offsets = static_cast<const std::int64_t*>(cache.latent.data.records.page_offsets.data);
     a.table_stride = cache.latent.data.records.page_offsets.nb[1] / 8;
-    a.fp8_latent     = cache.latent.storage == KpoolMlaStorage::Fp8E4m3fnGroup128Ue8m0;
+    a.fp8_latent   = cache.latent.storage == KpoolMlaStorage::Fp8E4m3fnGroup128Ue8m0;
     if (a.fp8_latent) {
         a.latent_fp8    = static_cast<std::uint8_t*>(cache.latent.data.data());
         a.latent_scales = static_cast<std::uint8_t*>(cache.latent.scales.data());
@@ -175,7 +186,17 @@ void execute(const Tensor& x, const KpoolMlaPrepareParameters& p, const KpoolMla
     a.rms_epsilon = p.rms_epsilon;
     a.key_epsilon = p.index_epsilon;
     a.update      = update;
-    launch_prepare(a, layout.columns, execution.stream());
+    if (packed)
+        launch_packed_prepare({a,
+                               static_cast<const int*>(seq->cu_seqlens.data),
+                               static_cast<const int*>(seq->token_to_seq.data),
+                               0,
+                               0,
+                               0,
+                               {}},
+                              geometry, *seq, layout.columns, execution.stream());
+    else
+        launch_prepare(a, geometry, layout.columns, execution.stream());
 }
 } // namespace
 
@@ -210,4 +231,51 @@ std::size_t kpool_mla_prepare_update_workspace_capacity_bytes(const KpoolMlaPrep
     const auto g = detail::kpool::prepare_geometry(p, storage, index_format, batch, lo, hi, sms);
     return detail::kpool::prepare_capacity(g, true, lo, hi, batch);
 }
+
+std::size_t kpool_mla_prepare_update_ragged_workspace_capacity_bytes(
+    const KpoolMlaPrepareProfile& profile, KpoolMlaStorage storage, KvCacheVectorFormat format,
+    int min_tokens, int max_tokens, int min_segments, int max_segments, int sm_count) {
+    using namespace detail::kpool;
+    const int packed = packed_extent_start(min_tokens, max_tokens, min_segments, max_segments,
+                                           "kpool_mla_prepare_update");
+    const auto geometry =
+        prepare_geometry(profile, storage, format, 1, min_tokens, max_tokens, sm_count);
+    std::size_t peak =
+        min_segments == 1 ? prepare_capacity(geometry, true, min_tokens, max_tokens, 1) : 0;
+    if (!packed) return peak;
+    const int window = prepare_window_columns();
+    for (int n = packed; n <= std::min(max_tokens, window); ++n)
+        peak = std::max(peak, packed_prepare_workspace(geometry, n, false).bytes);
+    // Above one window the layout is fixed. The largest feasible total
+    // witnesses the maximum, including carry if any segment can be non-singleton.
+    if (max_tokens > window)
+        peak = std::max(
+            peak, packed_prepare_workspace(geometry, max_tokens, max_tokens > min_segments).bytes);
+    return peak;
+}
+
+void kpool_mla_prepare_update(const Tensor& x, const KpoolMlaPrepareParameters& parameters,
+                              const KpoolMlaRaggedBatchView& batch, ConstKpoolTailStateView before,
+                              KpoolMlaCacheView cache, KpoolTailStateView after,
+                              KpoolMlaPrepareOutputs outputs, MemoryArena& workspace,
+                              CudaExecutionView execution) {
+    using namespace detail::kpool;
+    constexpr const char* op = "kpool_mla_prepare_update";
+    const auto& seq          = batch.ragged;
+    const auto device        = execution.device();
+    operand::ragged_batch(seq, batch.positions, batch.table_rows, op, device);
+    const int n = seq.total_tokens();
+    operand::tensor(x, DType::BF16, {4096, n}, 16, op, "input", device);
+    if (outputs.q_r.data)
+        operand::tensor(outputs.q_r, DType::BF16, {1536, n}, 16, op, "query output", device);
+    if (outputs.head_coeff.data)
+        operand::tensor(outputs.head_coeff, DType::FP32, {32, n}, 16, op, "head coefficients",
+                        device);
+    const KpoolMlaBatchView flat{batch.positions.view({n, 1}), seq.seq_lengths, batch.table_rows};
+    if (outputs.q_r.data) outputs.q_r = outputs.q_r.view({1536, n, 1});
+    if (outputs.head_coeff.data) outputs.head_coeff = outputs.head_coeff.view({32, n, 1});
+    execute(x.view({4096, n, 1}), parameters, flat, before, cache, {}, after, outputs, true,
+            workspace, execution, &seq);
+}
+
 } // namespace ninfer::ops

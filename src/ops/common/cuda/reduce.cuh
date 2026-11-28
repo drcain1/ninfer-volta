@@ -16,7 +16,7 @@ template <class T>
 __device__ __forceinline__ T masked_warp_max(unsigned mask, T value) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __reduce_max_sync(mask, value);
-#else
+#elif defined(__CUDA_ARCH__)
     if (mask == kFullWarpMask) {
 #pragma unroll
         for (int delta = 16; delta; delta >>= 1) {
@@ -31,6 +31,9 @@ __device__ __forceinline__ T masked_warp_max(unsigned mask, T value) {
         value = value > other ? value : other;
     }
     return value;
+#else
+    (void)mask;
+    return value;
 #endif
 }
 
@@ -39,7 +42,7 @@ template <class T>
 __device__ __forceinline__ T masked_warp_min(unsigned mask, T value) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __reduce_min_sync(mask, value);
-#else
+#elif defined(__CUDA_ARCH__)
     if (mask == kFullWarpMask) {
 #pragma unroll
         for (int delta = 16; delta; delta >>= 1) {
@@ -54,6 +57,9 @@ __device__ __forceinline__ T masked_warp_min(unsigned mask, T value) {
         value = value < other ? value : other;
     }
     return value;
+#else
+    (void)mask;
+    return value;
 #endif
 }
 
@@ -62,7 +68,7 @@ template <class T>
 __device__ __forceinline__ T masked_warp_or(unsigned mask, T value) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     return __reduce_or_sync(mask, value);
-#else
+#elif defined(__CUDA_ARCH__)
     if (mask == kFullWarpMask) {
 #pragma unroll
         for (int delta = 16; delta; delta >>= 1) {
@@ -76,6 +82,33 @@ __device__ __forceinline__ T masked_warp_or(unsigned mask, T value) {
         const T other = __shfl_sync(mask, original, __ffs(remaining) - 1);
         value = value | other;
     }
+    return value;
+#else
+    (void)mask;
+    return value;
+#endif
+}
+
+template <class T>
+__device__ __forceinline__ T masked_warp_add(unsigned mask, T value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __reduce_add_sync(mask, value);
+#elif defined(__CUDA_ARCH__)
+    if (mask == kFullWarpMask) {
+#pragma unroll
+        for (int delta = 16; delta; delta >>= 1) {
+            value += __shfl_xor_sync(mask, value, delta);
+        }
+        return value;
+    }
+    const T original = value;
+    T sum            = T{0};
+    for (unsigned remaining = mask; remaining; remaining &= remaining - 1) {
+        sum += __shfl_sync(mask, original, __ffs(remaining) - 1);
+    }
+    return sum;
+#else
+    (void)mask;
     return value;
 #endif
 }

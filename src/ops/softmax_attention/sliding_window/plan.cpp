@@ -1,55 +1,52 @@
 #include "ops/softmax_attention/sliding_window/plan.h"
 
-#include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace ninfer::ops::detail {
 
-SlidingWindowAttentionPlan
-select_sliding_window_attention_plan(std::uint32_t window, std::int32_t tokens, std::int32_t batch,
-                                     SlidingWindowAttentionExecutionEnvelope envelope) {
-    if (window != 2048 && window != 4096) {
-        throw std::invalid_argument("sliding_window_attention plan: unsupported window");
-    }
-    if (tokens < 1 || tokens > 16 || batch < 1 || batch > 8) {
+SlidingWindowAttentionPlan select_sliding_window_attention_plan(AttentionHeadGeometry geometry,
+                                                                std::uint32_t window,
+                                                                ContextBucket bucket,
+                                                                std::int32_t batch,
+                                                                std::int32_t tokens) {
+    ContextBucketRange{bucket}.validate(ContextBucket::M1, "sliding_window_attention");
+    if (tokens < 1 || tokens > 16 || batch < 1) {
         throw std::invalid_argument(
-            "sliding_window_attention plan: T must be 1..16 and B must be 1..8");
-    }
-    if (envelope.min_context > envelope.max_context) {
-        throw std::invalid_argument("sliding_window_attention plan: invalid envelope");
+            "sliding_window_attention plan: T must be 1..16 and B must be positive");
     }
     // Keep enough independent KV-head CTAs for small batches, but limit repeated Q loads,
     // FP32 partial writes and merge traffic as the batch/query block grows.
-    const int direct_context_limit = window == 2048 && tokens > 8 && batch >= 6 ? 128 : 96;
-    const bool direct = envelope.max_context <= static_cast<std::uint32_t>(direct_context_limit);
-    constexpr int key_block          = 32;
-    const int reduce_warps           = window == 2048 ? 4 : 1;
-    const std::uint32_t context_rows = std::min(envelope.max_context, window - 1u);
-    const std::int32_t context_tiles = (context_rows + key_block - 1u) / key_block;
-    int split_limit                  = 32;
-    if (window == 2048) {
+    const bool one_reduce_warp =
+        window == 4096 || (geometry.kv_heads == 4 && batch == 1 && tokens > 4 && tokens <= 8);
+    // Every supported window and bucket can hold at least 64 tiles of 32 context rows.
+    int splits = kSlidingWindowMaxSplits;
+    if (geometry.kv_heads == 4) {
         if (tokens <= 4) {
-            split_limit = batch <= 2 ? 32 : batch <= 6 ? 16 : 8;
+            splits = batch == 1 ? 32 : batch == 2 || batch >= 6 ? 16 : 8;
         } else if (tokens <= 8) {
-            split_limit = batch == 1 ? 32 : batch == 2 ? 16 : 8;
-            if (batch >= 6) split_limit = std::min(split_limit, std::max(4, context_tiles / 4));
+            splits = batch == 1 ? 16 : 8;
         } else {
-            split_limit = batch <= 2 ? 16 : batch <= 5 ? 8 : 4;
-            if (batch >= 2) {
-                const int tiles_per_split = batch == 2 ? 2 : 4;
-                split_limit = std::min(split_limit, std::max(4, context_tiles / tiles_per_split));
-            }
+            splits = batch == 1 ? 16 : batch == 2 ? 8 : batch <= 4 ? 4 : 2;
+        }
+    } else if (window == 2048) {
+        if (tokens <= 4) {
+            splits = batch <= 2 ? 32 : batch <= 6 ? 16 : 8;
+        } else if (tokens <= 8) {
+            splits = batch == 1 ? 32 : batch == 2 ? 16 : 8;
+        } else {
+            splits = batch <= 2 ? 16 : batch <= 5 ? 8 : 4;
         }
     }
+    if (batch > 8) { splits = static_cast<int>((std::int64_t(splits) * 8 + batch - 1) / batch); }
+    const auto bucket_tokens = context_bucket_tokens(bucket);
     return {
-        .route =
-            direct ? SlidingWindowAttentionRoute::Direct : SlidingWindowAttentionRoute::SplitKv,
+        .geometry       = geometry,
         .tokens         = tokens,
-        .warps          = (tokens + 3) / 4,
-        .key_block      = key_block,
-        .reduce_warps   = reduce_warps,
-        .split_capacity = direct ? 1 : std::min(split_limit, std::max(1, context_tiles)),
-        .max_context    = static_cast<std::int32_t>(envelope.max_context),
+        .reduce_warps   = one_reduce_warp ? 1 : 4,
+        .split_capacity = splits,
+        .max_context    = bucket_tokens >= window ? std::numeric_limits<std::int32_t>::max()
+                                                  : static_cast<std::int32_t>(bucket_tokens),
         .window         = static_cast<std::int32_t>(window),
     };
 }

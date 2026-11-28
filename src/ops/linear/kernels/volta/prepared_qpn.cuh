@@ -47,9 +47,19 @@ __device__ __forceinline__ void volta_decode_packed_group(const uint4& code_word
     }
 }
 
+// Branchless finite E4M3 NVFP4 scale decode + 2^14 rebias (bit-exact for all finite E4M3 <= 448
+// including all 14 subnormals; avoids per-group NaN branch in the GM-FP16 fast path).
+__device__ __forceinline__ half2 volta_nvfp4_scale_rebias_fast(unsigned code) {
+    const unsigned packed = __byte_perm(code, 0u, 0x4040);
+    const unsigned bits   = ((packed << 8) & 0x80008000u) | ((packed << 7) & 0x3f803f80u);
+    return __hmul2(*reinterpret_cast<const half2*>(&bits), __float2half2_rn(16384.f));
+}
+
+template <bool FastScale = false>
 __device__ __forceinline__ void volta_decode_nvfp4_u2(uint2 q2, std::uint8_t scale_byte,
                                                       half2 (&b)[8]) {
-    const half2 sc          = volta_nvfp4_scale_rebias(scale_byte);
+    const half2 sc = FastScale ? volta_nvfp4_scale_rebias_fast(scale_byte)
+                               : volta_nvfp4_scale_rebias(scale_byte);
     const unsigned words[2] = {q2.x, q2.y};
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -114,53 +124,56 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
 
             if constexpr (volta_nvfp4_v<Operands>) {
                 constexpr int kBatch = 4;
-                int cb               = begin;
+                const auto* cp       = reinterpret_cast<const uint2*>(p.codes) + tile_base +
+                                 std::int64_t(begin) * 32;
+                const auto* sp = p.scales + tile_base + std::int64_t(begin) * 32;
+                int cb         = begin;
                 for (; cb + kBatch <= end; cb += kBatch) {
                     uint2 q2[kBatch];
                     std::uint8_t sb[kBatch];
 #pragma unroll
                     for (int u = 0; u < kBatch; ++u) {
-                        const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
-                        q2[u]                  = __ldg(reinterpret_cast<const uint2*>(p.codes + off * 8));
-                        sb[u]                  = __ldg(p.scales + off);
+                        q2[u] = __ldcs(cp + u * 32);
+                        sb[u] = __ldcs(sp + u * 32);
                     }
 #pragma unroll
                     for (int u = 0; u < kBatch; ++u) {
                         half2 b[8];
-                        volta_decode_nvfp4_u2(q2[u], sb[u], b);
+                        volta_decode_nvfp4_u2<false>(q2[u], sb[u], b);
                         consume_prep(cb + u, b);
                     }
+                    cp += kBatch * 32;
+                    sp += kBatch * 32;
                 }
                 for (; cb < end; ++cb) {
-                    const std::int64_t off = tile_base + std::int64_t(cb) * 32;
                     half2 b[8];
-                    volta_decode_nvfp4_u2(__ldg(reinterpret_cast<const uint2*>(p.codes + off * 8)),
-                                          __ldg(p.scales + off), b);
+                    volta_decode_nvfp4_u2<false>(__ldcs(cp), __ldcs(sp), b);
                     consume_prep(cb, b);
+                    cp += 32;
+                    sp += 32;
                 }
             } else {
                 constexpr int kBatch = 4;
-                int cb               = begin;
+                const auto* cp       = reinterpret_cast<const uint4*>(p.codes) + tile_base +
+                                 std::int64_t(begin) * 32;
+                int cb = begin;
                 for (; cb + kBatch <= end; cb += kBatch) {
                     uint4 cw[kBatch];
 #pragma unroll
-                    for (int u = 0; u < kBatch; ++u) {
-                        const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
-                        cw[u]                  = __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16));
-                    }
+                    for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
 #pragma unroll
                     for (int u = 0; u < kBatch; ++u) {
                         half2 b[8];
                         volta_decode_packed_group<Operands>(cw[u], 0u, b);
                         consume_prep(cb + u, b);
                     }
+                    cp += kBatch * 32;
                 }
                 for (; cb < end; ++cb) {
-                    const std::int64_t off = tile_base + std::int64_t(cb) * 32;
                     half2 b[8];
-                    volta_decode_packed_group<Operands>(
-                        __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16)), 0u, b);
+                    volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
                     consume_prep(cb, b);
+                    cp += 32;
                 }
             }
         } else {
@@ -306,8 +319,11 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
 // per-CTA fallback checks, and uncoalesced activation strides across r=0..7.
 template <int Tiles, int Warps, int Accumulators, bool Paired, class Operands, class Output,
           class Epilogue>
-__global__ __launch_bounds__(Warps * 32, (16 / Warps) > 0 ? (16 / Warps) : 1) void
-volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Epilogue epilogue) {
+__global__ __launch_bounds__(Warps * 32,
+                             (Tiles == 1 && (Warps == 4 || Warps == 16))
+                                 ? (32 / Warps)
+                                 : ((16 / Warps) > 0 ? (16 / Warps) : 1))
+void volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Epilogue epilogue) {
     static_assert(volta_packed_v<Operands>);
     constexpr int Threads = Warps * 32;
     __shared__ float partial[Warps][Tiles * 8 * 32];
@@ -326,13 +342,14 @@ volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Epilogu
     const int end                   = begin + base_c + (warp < rem_c ? 1 : 0);
     const std::int64_t tile_base    = volta_qpn_tile_base(safe_row, p.k);
 
-    auto consume_gm = [&](int group, const half2 (&b)[8]) {
+    const uint4* gp = gm_u4 + std::int64_t(begin) * (Tiles * 16) + r;
+
+    auto consume_gm_ptr = [&](const uint4* gptr, const half2 (&b)[8]) {
         const auto* bv = reinterpret_cast<const unsigned*>(b);
 #pragma unroll
         for (int tile = 0; tile < Tiles; ++tile) {
-            const std::int64_t gbase = (std::int64_t(group) * Tiles + tile) * 16 + r;
-            const uint4 raw[2]       = {__ldg(gm_u4 + gbase), __ldg(gm_u4 + gbase + 8)};
-            const auto* av           = reinterpret_cast<const unsigned*>(raw);
+            const uint4 raw[2] = {__ldg(gptr + tile * 16), __ldg(gptr + tile * 16 + 8)};
+            const auto* av     = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
             for (int j = 0; j < 8; j += 2)
                 volta_qpn_mma(c[tile][(j / 2) % Accumulators], av[j], av[j + 1], bv[j], bv[j + 1]);
@@ -341,53 +358,60 @@ volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Epilogu
 
     if constexpr (volta_nvfp4_v<Operands>) {
         constexpr int kBatch = 4;
-        int cb               = begin;
+        const auto* cp =
+            reinterpret_cast<const uint2*>(p.codes) + tile_base + std::int64_t(begin) * 32;
+        const auto* sp = p.scales + tile_base + std::int64_t(begin) * 32;
+        int cb         = begin;
         for (; cb + kBatch <= end; cb += kBatch) {
             uint2 q2[kBatch];
             std::uint8_t sb[kBatch];
 #pragma unroll
             for (int u = 0; u < kBatch; ++u) {
-                const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
-                q2[u]                  = __ldg(reinterpret_cast<const uint2*>(p.codes + off * 8));
-                sb[u]                  = __ldg(p.scales + off);
+                q2[u] = __ldcs(cp + u * 32);
+                sb[u] = __ldcs(sp + u * 32);
             }
 #pragma unroll
             for (int u = 0; u < kBatch; ++u) {
                 half2 b[8];
-                volta_decode_nvfp4_u2(q2[u], sb[u], b);
-                consume_gm(cb + u, b);
+                volta_decode_nvfp4_u2<true>(q2[u], sb[u], b);
+                consume_gm_ptr(gp + u * (Tiles * 16), b);
             }
+            cp += kBatch * 32;
+            sp += kBatch * 32;
+            gp += kBatch * (Tiles * 16);
         }
         for (; cb < end; ++cb) {
-            const std::int64_t off = tile_base + std::int64_t(cb) * 32;
             half2 b[8];
-            volta_decode_nvfp4_u2(__ldg(reinterpret_cast<const uint2*>(p.codes + off * 8)),
-                                  __ldg(p.scales + off), b);
-            consume_gm(cb, b);
+            volta_decode_nvfp4_u2<true>(__ldcs(cp), __ldcs(sp), b);
+            consume_gm_ptr(gp, b);
+            cp += 32;
+            sp += 32;
+            gp += Tiles * 16;
         }
     } else {
         constexpr int kBatch = 4;
-        int cb               = begin;
+        const auto* cp =
+            reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
+        int cb = begin;
         for (; cb + kBatch <= end; cb += kBatch) {
             uint4 cw[kBatch];
 #pragma unroll
-            for (int u = 0; u < kBatch; ++u) {
-                const std::int64_t off = tile_base + std::int64_t(cb + u) * 32;
-                cw[u]                  = __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16));
-            }
+            for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
 #pragma unroll
             for (int u = 0; u < kBatch; ++u) {
                 half2 b[8];
                 volta_decode_packed_group<Operands>(cw[u], 0u, b);
-                consume_gm(cb + u, b);
+                consume_gm_ptr(gp + u * (Tiles * 16), b);
             }
+            cp += kBatch * 32;
+            gp += kBatch * (Tiles * 16);
         }
         for (; cb < end; ++cb) {
-            const std::int64_t off = tile_base + std::int64_t(cb) * 32;
             half2 b[8];
-            volta_decode_packed_group<Operands>(
-                __ldg(reinterpret_cast<const uint4*>(p.codes + off * 16)), 0u, b);
-            consume_gm(cb, b);
+            volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
+            consume_gm_ptr(gp, b);
+            cp += 32;
+            gp += Tiles * 16;
         }
     }
 

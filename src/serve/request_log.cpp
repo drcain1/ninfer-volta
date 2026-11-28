@@ -157,15 +157,9 @@ const char* scheduling_transition_name(ninfer::GenerationSchedulingTransition tr
 }
 
 Json recovery_route_json(ninfer::GenerationRecoveryRoute route) {
-    switch (route) {
-    case ninfer::GenerationRecoveryRoute::None:
-        return nullptr;
-    case ninfer::GenerationRecoveryRoute::Snapshot:
-        return "snapshot";
-    case ninfer::GenerationRecoveryRoute::Replay:
-        return "replay";
-    }
-    throw std::logic_error("invalid recovery route");
+    return route == ninfer::GenerationRecoveryRoute::None
+               ? Json(nullptr)
+               : Json(ninfer::recovery_route_name(route));
 }
 
 Json sampler_json(const ninfer::ResolvedSamplingParameters& sampling) {
@@ -285,9 +279,11 @@ Json speculative_json(const RequestStats& metrics) {
     return Json{{"backend", product::speculative_backend_name(metrics.speculative.backend)},
                 {"draft_window", metrics.speculative.draft_window},
                 {"rounds", metrics.speculative.rounds},
+                {"proposed_tokens", metrics.speculative.proposed_tokens},
                 {"drafted_tokens", metrics.speculative.drafted_tokens},
                 {"accepted_tokens", metrics.speculative.accepted_tokens},
                 {"committed_draft_tokens", metrics.speculative.committed_draft_tokens},
+                {"bypass_steps", metrics.speculative.bypass_steps},
                 {"fallback_steps", metrics.speculative.fallback_steps},
                 {"attempted_per_position", metrics.speculative.attempted_per_position},
                 {"accepted_per_position", metrics.speculative.accepted_per_position}};
@@ -296,6 +292,7 @@ Json speculative_json(const RequestStats& metrics) {
 Json scheduling_json(const ninfer::GenerationSchedulingStats& stats) {
     return Json{{"preemptions", stats.preemptions},
                 {"snapshot_restores", stats.snapshot_restores},
+                {"direct_restores", stats.direct_restores},
                 {"replay_restores", stats.replay_restores},
                 {"replayed_tokens", stats.replayed_tokens},
                 {"paused_ns", stats.paused_ns},
@@ -544,11 +541,15 @@ std::string format_server_start_json(const std::string& server_instance_id, std:
                                       {"prefill_chunk", engine_options.prefill_chunk},
                                       {"log_stats_interval_ms", options.launch.logging.stats_interval_ms},
                                       {"kv_cache", kv_cache_name(engine_options.kv_cache)},
+                                      {"linear_state_dtype",
+                                       ninfer::linear_state_dtype_name(engine_options.linear_state_dtype)},
                                       {"vision", engine_options.enable_vision},
                                       {"cuda_graph", engine_options.use_cuda_graph},
                                       {"prefix_reuse", options.launch.engine.context_cache.enabled},
                                       {"speculative_backend",
                                        product::speculative_backend_name(engine_options.speculative.backend)},
+                                      {"speculative_length_policy",
+                                       product::speculative_length_policy_name(engine_options.speculative.length_policy)},
                                       {"speculative_draft_window", engine_options.speculative.draft_tokens},
                                       {"proposal_head", proposal_head_name(engine_options.speculative.proposal_head)},
                                       {"context_cost", Json{{"transfer_source", ninfer::context_cost_preset_source_name(
@@ -590,6 +591,7 @@ format_request_scheduling_json(const std::string& server_instance_id,
     record["engine_request_id"] = observation.engine_request_id;
     record["transition"]        = scheduling_transition_name(observation.transition);
     record["route"]             = recovery_route_json(observation.route);
+    record["phase"]             = ninfer::request_phase_name(observation.phase);
     record["steady_ns"]         = observation.steady_ns;
     record["elapsed_ns"]        = observation.elapsed_ns;
     record["preemption_index"]  = observation.preemption_index;
@@ -647,7 +649,10 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
          {"tool_call_parse", tool_call_parse_json(outcome.tool_call_parse)}};
     record["timings_seconds"] =
         Json{{"prepare", outcome.service_prepare_seconds + outcome.stats.timings.prepare_seconds},
-             {"ttft", outcome.stats.timings.first_token_seconds + outcome.service_prepare_seconds},
+             {"ttft", outcome.stats.timings.first_token_seconds
+                          ? Json(*outcome.stats.timings.first_token_seconds +
+                                 outcome.service_prepare_seconds)
+                          : Json(nullptr)},
              {"vision_stream", outcome.stats.timings.vision_seconds},
              {"prefill", outcome.stats.timings.prefill_seconds},
              {"decode", outcome.stats.timings.decode_seconds},
@@ -717,33 +722,39 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
     const auto accepted =
         current.speculative_accepted_tokens - previous.speculative_accepted_tokens;
     record["speculative"] = {
+        {"proposed_tokens",
+         current.speculative_proposed_tokens - previous.speculative_proposed_tokens},
         {"drafted_tokens", drafts},
         {"accepted_tokens", accepted},
         {"rounds", current.speculative_rounds - previous.speculative_rounds},
+        {"bypass_steps", current.speculative_bypass_steps - previous.speculative_bypass_steps},
         {"fallback_steps",
          current.speculative_fallback_steps - previous.speculative_fallback_steps},
         {"acceptance", drafts ? Json(double(accepted) / drafts) : Json(nullptr)}};
     record["interval_seconds"] = report.interval_seconds;
     record["final_interval"]   = report.final_interval;
     record["tokens"]           = Json{{"computed_prefill", report.computed_prefill_tokens},
-                                      {"committed_decode", report.committed_decode_tokens}};
-    record["throughput_tokens_per_second"] =
-        Json{{"prefill", prefill_rate}, {"decode", decode_rate}};
-    record["scheduler"]  = Json{{"running", current.running_requests},
-                                {"prefilling", current.prefilling_requests},
-                                {"decode_ready", current.decode_ready_requests},
-                                {"waiting", current.waiting_requests},
-                                {"paused", current.paused_requests},
-                                {"replaying", current.replaying_requests},
-                                {"materializing", current.materializing_requests},
-                                {"capture_pending", current.capture_pending_requests},
-                                {"terminal_pending", current.terminal_pending_requests}};
-    record["scheduling"] = Json{
-        {"preemptions", monotonic_delta(previous.preemptions, current.preemptions)},
-        {"snapshot_restores",
-         monotonic_delta(previous.snapshot_restores, current.snapshot_restores)},
-        {"replay_restores", monotonic_delta(previous.replay_restores, current.replay_restores)},
-        {"replayed_tokens", monotonic_delta(previous.replayed_tokens, current.replayed_tokens)}};
+                                      {"committed_decode", report.committed_decode_tokens},
+                                      {"replayed", report.replayed_tokens()}};
+    record["throughput_tokens_per_second"] = Json{{"prefill", prefill_rate},
+                                                  {"decode", decode_rate},
+                                                  {"replay", report.replay_tokens_per_second()}};
+    record["scheduler"]                    = Json{{"running", current.running_requests},
+                                                  {"prefilling", current.prefilling_requests},
+                                                  {"decode_ready", current.decode_ready_requests},
+                                                  {"waiting", current.waiting_requests},
+                                                  {"paused", current.paused_requests},
+                                                  {"replaying", current.replaying_requests},
+                                                  {"materializing", current.materializing_requests},
+                                                  {"capture_pending", current.capture_pending_requests},
+                                                  {"terminal_pending", current.terminal_pending_requests}};
+    record["scheduling"]                   = Json{
+                          {"preemptions", monotonic_delta(previous.preemptions, current.preemptions)},
+                          {"snapshot_restores",
+                           monotonic_delta(previous.snapshot_restores, current.snapshot_restores)},
+                          {"direct_restores", monotonic_delta(previous.direct_restores, current.direct_restores)},
+                          {"replay_restores", monotonic_delta(previous.replay_restores, current.replay_restores)},
+                          {"replayed_tokens", monotonic_delta(previous.replayed_tokens, current.replayed_tokens)}};
     record["decode_batch"] = Json{{"rounds", report.decode_rounds},
                                   {"row_rounds", report.decode_row_rounds},
                                   {"average_size", std::move(average_batch)}};

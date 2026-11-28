@@ -43,7 +43,7 @@ set_tests_properties(ninfer_device_sync_invalid_test PROPERTIES
 set_tests_properties(ninfer_device_sync_empty_test PROPERTIES
   ENVIRONMENT "NINFER_CUDA_SYNC=")
 
-ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph.cpp"
+ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph.cu"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_tensor_test       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tensor.cpp"
@@ -73,8 +73,8 @@ ninfer_add_test(ninfer_state_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_state_store.cpp"
   LIBRARIES ninfer_core)
 
-ninfer_add_test(ninfer_gdn_replay_records_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_gdn_replay_records.cpp"
+ninfer_add_test(ninfer_replay_records_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_replay_records.cpp"
   LIBRARIES ninfer_core)
 
 set_tests_properties(
@@ -83,12 +83,6 @@ set_tests_properties(
   ninfer_arena_test
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
-
-if(NINFER_BUILD_ENGINE)
-  ninfer_add_test(ninfer_host_timing_test
-    SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_host_timing.cpp"
-    LIBRARIES ninfer_runtime_support)
-endif()
 
 ninfer_add_test(ninfer_weight_bank_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_weight_bank.cpp"
   LIBRARIES ninfer_core)

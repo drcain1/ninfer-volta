@@ -5,5 +5,18 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n34816_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k6144.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n5120_k17408.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/shapes/n248320_k5120.cu"
 )
+# Volta shares the A16 vocabulary projection with DGX Spark.
+set(vocabulary_target "${NINFER_TARGET}")
+if(NINFER_TARGET STREQUAL "v100")
+  set(vocabulary_target "dgx_spark")
+endif()
+target_sources(ninfer_ops PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/${vocabulary_target}/shapes/n248320_k5120.cu"
+)
+if(NINFER_TARGET STREQUAL "rtx5090")
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/rtx5090/shapes/n14976_k5120.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/rtx5090/shapes/n5120_k5120.cu"
+  )
+endif()

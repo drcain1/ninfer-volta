@@ -2,33 +2,38 @@
 
 #include "core/device.h"
 #include "ninfer/ops/attention_geometry.h"
+#include "ninfer/ops/context_bucket.h"
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/tensor.h"
-
 
 #include <cstddef>
 #include <cstdint>
 
 namespace ninfer::ops {
 
-struct SlidingWindowAttentionExecutionEnvelope {
-    std::uint32_t min_context = 0;
-    std::uint32_t max_context = 0;
-};
+// Equal profiles permit capture reuse at fixed operands and workspace. Device positions,
+// valid columns and record offsets remain replay inputs.
+[[nodiscard]] OpGraphProfile sliding_window_attention_graph_profile(AttentionHeadGeometry geometry,
+                                                                    std::uint32_t window,
+                                                                    ContextBucket bucket,
+                                                                    std::int32_t batch_size,
+                                                                    std::int32_t tokens);
 
 /**
  * Symmetric non-causal sliding-window grouped-query attention.
  *
- * The registered profiles are D=128, Hq=32, Hkv=8 (group 4), window/cyclic capacity 2048 or
- * 4096, scale=1/sqrt(128), T=1..16, and B=1..8. q/out are contiguous BF16 [128,32,T,B],
- * query_k/query_v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and
- * Context K/V select dense [128,padded_capacity,8] fields with contiguous Device I64 [B]
+ * Registered profiles are D=128, (Hq,Hkv)=(32,8) with window/cyclic capacity 2048 or 4096,
+ * and (16,4) with capacity 2048; both use group 4, scale=1/sqrt(128), T=1..16, B>0.
+ * q/out are contiguous BF16 [128,Hq,T,B], query_k/query_v are contiguous BF16 [128,Hkv,T,B],
+ * positions is contiguous Device I32 [T,B], and Context K/V select dense
+ * [128,padded_capacity,Hkv] fields with contiguous Device I64 [B]
  * byte offsets. Every selected field is 16-byte aligned. valid_columns is Device I32 [B].
  * Row b has V=valid_columns[b] live query columns and positions[i,b]=L+i for i<V.
  * Context K/V offsets select its cyclic-cache records; inactive rows need no valid record. Columns
- * i>=V are an inert physical tail and produce exact BF16 zero.
+ * i>=V are an inert physical tail and produce exact BF16 zero. A row with V=0 does not read
+ * positions, query K/V, or record-offset values.
  *
  * The read-only cyclic BFloat16 context stores BF16 K and FP16 V for committed absolute positions
  * [max(0,L-window),L), with absolute position p stored at slot p mod window. Temporary query K/V is
@@ -45,25 +50,24 @@ struct SlidingWindowAttentionExecutionEnvelope {
  * overlap no writable storage. Inputs and context remain unchanged; out is the only observable
  * mutation and is completely overwritten.
  *
- * The caller guarantees envelope.min_context <= L <= envelope.max_context, sequential nonnegative
- * live positions, and that the selected record contains the declared committed interval. The
- * envelope is a host launch/workspace resource promise; it never changes the admitted key set or
- * numerical result.
+ * Buckets K2 through M1 are supported. For every live row (V>0), the caller guarantees
+ * 0 <= L <= context_bucket_tokens(bucket), L + V <= context_bucket_tokens(bucket), sequential live
+ * positions, and that the selected record contains the declared committed interval. The bucket
+ * determines launch and workspace capacity. The visible keys and numerical semantics follow the
+ * device inputs. Fixed geometry and T/B preserve capture topology across bucket updates.
  */
 void sliding_window_attention(const Tensor& q, const Tensor& query_k, const Tensor& query_v,
                               const Tensor& positions, const Tensor& valid_columns,
                               AttentionHeadGeometry geometry, std::uint32_t window, float scale,
-                              const ConstCyclicKVCacheLayerView& context,
-                              SlidingWindowAttentionExecutionEnvelope envelope,
+                              const ConstCyclicKVCacheLayerView& context, ContextBucket bucket,
                               MemoryArena& workspace, Tensor& out, CudaExecutionView execution);
 
 /**
- * Return transient capacity for every T in the inclusive optimized interval at the exact batch
- * size. Geometry, window, and execution envelope are fixed profile inputs; invalid inputs throw.
+ * Return transient capacity for every bucket and T in the inclusive ranges at the exact batch
+ * size. Invalid profiles or ranges throw.
  */
 [[nodiscard]] std::size_t sliding_window_attention_workspace_capacity_bytes(
-    AttentionHeadGeometry geometry, std::uint32_t window,
-    SlidingWindowAttentionExecutionEnvelope envelope, std::int32_t min_tokens,
-    std::int32_t max_tokens, std::int32_t batch_size);
+    AttentionHeadGeometry geometry, std::uint32_t window, ContextBucketRange buckets,
+    std::int32_t batch_size, std::int32_t min_tokens, std::int32_t max_tokens);
 
 } // namespace ninfer::ops

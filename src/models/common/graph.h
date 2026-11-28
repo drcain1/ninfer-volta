@@ -7,12 +7,29 @@
 namespace ninfer::models {
 
 struct GraphSegment {
-    CommunicationWork communication;
+    CommunicationGraphWork communication;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
 
     void prepare(CudaExecutionView, const std::function<void()>&, ParallelExecution* = nullptr);
-    void launch(CudaExecutionView, ParallelExecution* = nullptr);
+    void launch(CudaExecutionView, ParallelExecution* = nullptr,
+                const CommunicationGraphWork* replay_work = nullptr);
+};
+
+// One active prefix of serial MTP steps in a fused round.
+class MtpGraphSteps {
+public:
+    void capture_step(cudaStream_t, ParallelExecution*, const std::function<void()>&);
+    void finish(const CommunicationGraphWork& full);
+
+    [[nodiscard]] bool empty() const noexcept { return work_.empty(); }
+
+    [[nodiscard]] const CommunicationGraphWork& set_depth(const DecodeGraphExecutable&, unsigned);
+
+private:
+    std::vector<DecodeGraphSection> steps_;
+    std::vector<CommunicationGraphWork> work_;
+    unsigned installed_depth_ = 0;
 };
 
 } // namespace ninfer::models

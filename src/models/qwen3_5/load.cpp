@@ -108,6 +108,17 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
             }
         };
         const auto& draft = *definition->weights().draft;
+        {
+            const auto& fpv = bound.at(draft.feature_projection.index).view;
+            if (is_complete_weight(fpv)) prepack_parent(fpv.parts.front().parent, false);
+        }
+        auto aligned_q8_slice = [](const WeightView& v, const WeightParent* parent) {
+            if (v.parts.size() != 1 || v.parts[0].parent != parent) return false;
+            const auto& g = parent->geometry;
+            if (g.shape.size() != 2 || g.shape[1] == 0) return false;
+            const auto tile_elems = std::uint64_t{32} * g.shape[1];
+            return (v.parts[0].begin % tile_elems) == 0 && (v.parts[0].end % tile_elems) == 0;
+        };
         for (const auto& layer : draft.layers) {
             const auto& a   = layer.attention;
             const auto& qv  = bound.at(a.query.index).view;
@@ -115,18 +126,24 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
             const auto& vv  = bound.at(a.value.index).view;
             const auto& ckv = bound.at(a.context_key.index).view;
             const auto& cvv = bound.at(a.context_value.index).view;
-            const bool qkv_shared_with_context =
-                !qv.parts.empty() &&
-                ((!ckv.parts.empty() && ckv.parts[0].parent == qv.parts[0].parent) ||
-                 (!cvv.parts.empty() && cvv.parts[0].parent == qv.parts[0].parent));
-            if (!qkv_shared_with_context && qv.parts.size() == 1 && kv.parts.size() == 1 &&
-                vv.parts.size() == 1 && qv.parts[0].parent &&
-                qv.parts[0].parent == kv.parts[0].parent &&
-                qv.parts[0].parent == vv.parts[0].parent && qv.parts[0].begin == 0 &&
+            const auto* qkv_parent = qv.parts.empty() ? nullptr : qv.parts[0].parent;
+            const bool ckv_shared  = qkv_parent && !ckv.parts.empty() && ckv.parts[0].parent == qkv_parent;
+            const bool cvv_shared  = qkv_parent && !cvv.parts.empty() && cvv.parts[0].parent == qkv_parent;
+            const bool context_ok =
+                (!ckv_shared || aligned_q8_slice(ckv, qkv_parent)) &&
+                (!cvv_shared || aligned_q8_slice(cvv, qkv_parent));
+            if (context_ok && qv.parts.size() == 1 && kv.parts.size() == 1 &&
+                vv.parts.size() == 1 && qkv_parent &&
+                qkv_parent == kv.parts[0].parent &&
+                qkv_parent == vv.parts[0].parent && qv.parts[0].begin == 0 &&
                 qv.parts[0].end == kv.parts[0].begin && kv.parts[0].end == vv.parts[0].begin &&
-                vv.parts[0].end == qv.parts[0].parent->geometry.elements) {
-                prepack_parent(qv.parts[0].parent, false);
+                vv.parts[0].end == qkv_parent->geometry.elements) {
+                prepack_parent(qkv_parent, false);
             }
+            if (!ckv_shared && is_complete_weight(ckv))
+                prepack_parent(ckv.parts.front().parent, false);
+            if (!cvv_shared && is_complete_weight(cvv))
+                prepack_parent(cvv.parts.front().parent, false);
             const auto& ov = bound.at(a.output.index).view;
             if (is_complete_weight(ov)) prepack_parent(ov.parts.front().parent, false);
             const auto& gv = bound.at(layer.mlp.gate.index).view;

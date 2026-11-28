@@ -54,6 +54,7 @@ struct ResourceLayout {
     std::size_t bytes              = 0;
 
     [[nodiscard]] std::size_t pinned_bytes() const;
+    [[nodiscard]] std::size_t pinned_context_counts_bytes() const;
     [[nodiscard]] std::vector<RecordSpec> context_records() const;
 };
 
@@ -96,6 +97,17 @@ public:
     [[nodiscard]] PagedKVCache* backend_kv() noexcept;
     [[nodiscard]] const PagedKVCache* backend_kv() const noexcept;
 
+    struct Replay {
+        GdnReplayRecords records;
+        ops::GdnReplayFoldPlan fold;
+    };
+
+    [[nodiscard]] bool has_replay() const noexcept { return !replay_widths.empty(); }
+
+    [[nodiscard]] const Replay& replay(std::uint32_t width) const {
+        return replay_widths.at(width - 2);
+    }
+
     const std::vector<RecordSpec> context_records;
     DeviceBuffer context;
     DeviceBuffer persistent;
@@ -104,13 +116,13 @@ public:
     MemoryArena work;
     DecoderState decoder;
     StateImageViews state_images;
-    std::optional<GdnReplayRecords> replay_records;
-    std::optional<ops::GdnReplayFoldPlan> replay_fold;
     std::optional<DFlashPersistentState> dflash;
     Tensor token_counts;
     std::optional<vision::Storage> vision;
     ExecutionFrame frame;
     std::unique_ptr<moe::Schedule> moe;
+private:
+    std::vector<Replay> replay_widths;
 };
 
 } // namespace ninfer::models::qwen3_5

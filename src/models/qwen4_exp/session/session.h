@@ -1,5 +1,10 @@
 #pragma once
 
+#include "models/common/speculative/calibration.h"
+#include "models/common/speculative/controller.h"
+
+#include "models/common/context/recovery_value.h"
+
 #include "models/common/context/checkpoint_store.h"
 #include "models/common/context/directory.h"
 #include "models/common/context/recovery.h"
@@ -39,17 +44,13 @@ struct ResourceReservation {
 
 using CheckpointHandle = context::CheckpointHandle;
 
-struct PrefixShortlistKey {
-    std::array<std::uint64_t, 2> digests{};
-    std::uint32_t frontier = 0, identity_tag = 0;
-    friend auto operator<=>(PrefixShortlistKey, PrefixShortlistKey) noexcept = default;
-};
+using PrefixKey = runtime::PrefixKey;
 
 class RequestBasePlan {
 public:
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
     [[nodiscard]] const models::frontend::PreparedContextCache& context_cache() const noexcept;
-    [[nodiscard]] std::optional<PrefixShortlistKey> prefix_shortlist_key(std::uint32_t) const;
+    [[nodiscard]] std::optional<PrefixKey> prefix_key(std::uint32_t) const;
 private:
     std::shared_ptr<const detail::RequestPlan> plan_;
 
@@ -70,7 +71,7 @@ struct CheckpointMetadata {
 };
 
 struct CheckpointSummary : CheckpointMetadata {
-    PrefixShortlistKey key;
+    PrefixKey key;
 };
 
 struct SourceCandidate {
@@ -160,6 +161,10 @@ public:
 
     [[nodiscard]] std::uint32_t row_stride() const noexcept { return stride_; }
 
+    [[nodiscard]] bool row_sampled(std::size_t row) const {
+        return sampled_.empty() ? counts_.at(row) > 0 : sampled_.at(row);
+    }
+
     [[nodiscard]] bool constraint_failed(std::size_t row) const { return failed_.at(row); }
 
     [[nodiscard]] const ExecutionSample& execution_sample() const noexcept { return execution_; }
@@ -171,30 +176,32 @@ private:
     std::vector<std::int32_t> counts_;
     std::uint32_t stride_ = 1;
     bool decode_          = false;
-    std::array<bool, kMaximumConcurrency> failed_{};
+    std::vector<std::uint8_t> failed_, sampled_;
     ExecutionSample execution_;
     friend class detail::SessionImpl;
     friend class Session;
 };
 
-struct PrefillProgress {
+struct PrefillRowProgress {
     runtime::BeginSummary summary;
     std::uint32_t processed_prompt_tokens = 0;
     bool complete                         = false;
+    bool capture_ready                    = false;
+};
 
+struct PrefillProgress {
+    std::vector<PrefillRowProgress> rows;
     std::optional<PendingBatch> pending;
-    bool capture_ready = false;
 };
 
 struct CommitRowResult {
     runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
     SpeculativeStats speculative;
+    bool capture_ready = false;
 };
 
 struct CommitResult {
-    std::array<CommitRowResult, kMaximumConcurrency> rows{};
-    std::array<bool, kMaximumConcurrency> capture_ready{};
-    std::size_t row_count = 0;
+    std::vector<CommitRowResult> rows;
 };
 
 struct DiscardResult {
@@ -217,6 +224,7 @@ struct ReplayProgress {
     bool capture_ready             = false;
     std::uint32_t processed_tokens = 0;
     bool complete                  = false;
+    std::uint32_t frontier         = 0;
 };
 
 struct CapturePreparation {
@@ -236,7 +244,7 @@ struct ContextProgress {
     std::optional<SequenceHandle> sequence;
     std::optional<runtime::ResidencyId> residency;
     std::optional<ResumeState> paused;
-    bool replaying = false;
+    RecoveryProgress recovery;
     std::vector<CheckpointHandle> private_points, retired_checkpoints, captured_checkpoints;
     std::vector<runtime::ContextTransferObservation> transfers;
     runtime::ContextOperationCounts operations;
@@ -279,6 +287,27 @@ private:
 
 class Session {
 public:
+    using RecoveryPoint    = runtime::RecoveryPoint<CheckpointHandle>;
+    using RecoveryAccount  = context::MetadataAccount;
+    using RecoveryTopology = context::RecoveryIndex<runtime::RecoveryHandle>;
+    [[nodiscard]] context::MetadataBudget& recovery_budget() const;
+    [[nodiscard]] runtime::CaptureCostQuote
+        capture_cost(SequenceHandle, std::uint32_t,
+                     runtime::CaptureStorage = runtime::CaptureStorage::Automatic) const;
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    maintenance_work(const ContextAssessment&) const;
+    [[nodiscard]] std::vector<RecoveryPoint>
+    recovery_points(const ContextReleaseSet& removed_device    = {},
+                    std::span<const CheckpointHandle> selected = {}) const;
+    // Target quotes are scoped to their request/base plan. Unlike checkpoint identities,
+    // they never extend that backing beyond its existing request lifetime.
+    [[nodiscard]] std::shared_ptr<const runtime::RecoveryDescription>
+    recovery_target(const RequestBasePlan&, std::uint32_t, runtime::PlacementId,
+                    runtime::CaptureStorage = runtime::CaptureStorage::Device) const;
+    [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
+    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {}) const;
+    [[nodiscard]] runtime::PrefillBudgetPolicy prefill_budget_policy() const noexcept;
+    [[nodiscard]] runtime::PrefillCandidateInfo prefill_candidate(SequenceHandle) const;
     [[nodiscard]] std::optional<SequenceHandle> prefill_continuation() const;
     void yield_prefill(SequenceHandle);
 
@@ -297,6 +326,7 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> release_limits(const ContextAssessment&) const;
     [[nodiscard]] runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&,
                                                                  const ContextAssessment&) const;
+    // Deferred/Stale schedule no work; the caller owns retry and its cost receipt.
     [[nodiscard]] runtime::ContextStart start_maintenance(const ContextAssessment&);
 
     Session(PreparedSession&&, runtime::Executor<ExecutionTypes>&);
@@ -316,7 +346,13 @@ public:
                    std::span<const CheckpointHandle> carried = {},
                    std::span<const CheckpointHandle> retired = {}, runtime::PlacementId target = {},
                    const ResumeState* resume = nullptr) const;
-    [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t) const;
+    [[nodiscard]] runtime::PrefixId checkpoint_prefix(CheckpointHandle) const;
+    [[nodiscard]] std::vector<runtime::PrefixId> matching_prefixes(const RequestBasePlan&) const;
+    [[nodiscard]] std::vector<runtime::PrefixRelation>
+        recovery_relations(std::span<const runtime::PrefixId>) const;
+    [[nodiscard]] bool recovery_precedes(runtime::PrefixId, std::uint32_t, runtime::PrefixId,
+                                         std::uint32_t) const;
+    [[nodiscard]] PrefixKey checkpoint_key(CheckpointHandle) const;
     [[nodiscard]] CheckpointSummary checkpoint_summary(CheckpointHandle) const;
     [[nodiscard]] CheckpointMetadata checkpoint_metadata(CheckpointHandle) const;
     [[nodiscard]] bool checkpoint_matches(CheckpointHandle, const RequestBasePlan&) const;
@@ -325,6 +361,7 @@ public:
     [[nodiscard]] context::RecoveryEvaluation<>
         evaluate_recovery(std::span<const CheckpointHandle>) const;
     [[nodiscard]] std::size_t checkpoint_extent() const noexcept;
+    [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
         checkpoint_restore_requirements(CheckpointHandle) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle) const noexcept;
@@ -332,11 +369,14 @@ public:
     [[nodiscard]] bool revoke_snapshot(ResumeState&) noexcept;
     [[nodiscard]] std::size_t host_bytes_released(std::span<const CheckpointHandle>) const;
     using HostRequirement = context::HostWriteRequirements;
+    [[nodiscard]] runtime::PauseCostQuote
+    pause_cost(SequenceHandle, const PauseOption&, std::span<const CheckpointHandle> sources,
+               std::span<const CheckpointHandle> victims = {}) const;
     [[nodiscard]] std::vector<PauseOption> pause_options(SequenceHandle) const;
     [[nodiscard]] bool pause_contributes(SequenceHandle, const PauseOption&,
                                          const ContextAssessment&) const;
     [[nodiscard]] bool prepare_pause(SequenceHandle, runtime::PauseAction,
-                                     std::span<const CheckpointHandle> host_victims = {});
+                                     std::span<const CheckpointHandle> victims = {});
     [[nodiscard]] HostRequirement demotion_host_requirements(const ContextDemotion&) const;
     // Combine disjoint quotes from one synchronous reclaim plan; start_demote revalidates them.
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
@@ -357,12 +397,16 @@ public:
                                                    const SourceCandidate&, ResumeState* = nullptr,
                                                    ExecutionUnitKind    = ExecutionUnitKind::Decode,
                                                    std::uint32_t tokens = 1);
-    [[nodiscard]] bool start_capture(SequenceHandle);
+    [[nodiscard]] runtime::ContextStart start_capture(SequenceHandle);
+    [[nodiscard]] bool retry_capture(SequenceHandle);
+    [[nodiscard]] std::vector<CheckpointHandle> share_capture(SequenceHandle, CheckpointHandle);
     [[nodiscard]] bool capture_is_input(SequenceHandle) const;
     [[nodiscard]] bool capture_is_shared(SequenceHandle) const;
-    [[nodiscard]] std::vector<std::uint32_t> capture_frontiers(SequenceHandle) const;
+    [[nodiscard]] std::vector<std::uint32_t> capture_frontiers(SequenceHandle, std::uint32_t begin,
+                                                               std::uint32_t end) const;
     [[nodiscard]] std::optional<CapturePreparation>
-    prepare_capture(SequenceHandle, std::span<const CheckpointHandle> host_victims = {});
+    prepare_capture(SequenceHandle, std::span<const CheckpointHandle> victims = {},
+                    runtime::CaptureStorage storage = runtime::CaptureStorage::Automatic);
     void skip_capture(SequenceHandle,
                       runtime::CaptureSkip reason = runtime::CaptureSkip::Unavailable);
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
@@ -372,7 +416,7 @@ public:
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
                   const ContextDemand&) const;
     [[nodiscard]] runtime::ContextStart
-    start_demote(const ContextDemotion&, std::span<const CheckpointHandle> host_victims = {});
+    start_demote(const ContextDemotion&, std::span<const CheckpointHandle> victims = {});
     [[nodiscard]] bool start_pause(SequenceHandle, runtime::PauseAction);
     [[nodiscard]] bool has_context_operation() const noexcept;
     [[nodiscard]] bool context_blocks(SequenceHandle) const noexcept;
@@ -380,15 +424,34 @@ public:
     [[nodiscard]] bool execution_pending(SequenceHandle) const noexcept;
     void cancel_context();
 
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_prefill(std::span<const SequenceHandle> members,
+                  std::span<const runtime::PrefillGrant> grants);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_prefill(SequenceHandle,
                                                                         bool constrained = false);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_replay(SequenceHandle);
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
     start_decode(std::span<const SequenceHandle>, std::span<const runtime::RoundBudget>,
-                 std::span<const bool> constrained = {});
+                 std::span<const std::uint8_t> constrained = {});
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
-    start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride,
-                  std::span<const std::optional<std::uint32_t>> splits);
+    start_decode_probe(std::span<const SequenceHandle>, const speculative::RoundRoute&,
+                       std::span<const std::uint32_t> verify_drafts,
+                       std::span<const std::uint8_t> constrained = {},
+                       bool record_online_cost                   = false);
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_decode_extents(std::span<const SequenceHandle>,
+                         std::span<const std::uint32_t> verify_drafts,
+                         std::span<const std::uint8_t> constrained = {});
+    [[nodiscard]] speculative::CostModelSummary speculative_cost_summary() const noexcept;
+    [[nodiscard]] std::vector<std::uint32_t> decode_target_widths() const;
+    [[nodiscard]] speculative::CalibrationConstraints calibration_constraints() const;
+    [[nodiscard]] std::optional<speculative::CostQuery>
+        decode_cost_query(runtime::ExecutionTicket) const noexcept;
+    void fit_speculative_cost_model(std::span<const speculative::TimedCostAnchor>,
+                                    double elapsed_ms);
+    [[nodiscard]] std::uint32_t decode_frontier(SequenceHandle) const;
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(qwen::PreparedPrompt&&,
                                                                       std::uint32_t first_target);
     [[nodiscard]] std::optional<SessionEvent> poll();
@@ -401,6 +464,9 @@ public:
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
 
 private:
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_decode_round(std::span<const SequenceHandle>, speculative::DecodeRoundRequest,
+                       std::span<const std::uint8_t> constrained);
     std::unique_ptr<detail::SessionImpl> impl_;
 };
 

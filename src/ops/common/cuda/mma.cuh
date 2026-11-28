@@ -5,6 +5,37 @@
 
 namespace ninfer::ops::common {
 
+struct MmaRowQuad {
+    float4 values;
+    int row, column;
+};
+
+// Transpose an m16n8 FP32 fragment into four adjacent rows per lane. All lanes
+// participate; row and column address the original 16x8 accumulator atom.
+__device__ __forceinline__ MmaRowQuad mma_row_quad(float4 fragment) {
+    const int lane = threadIdx.x & 31;
+    float values[]{fragment.x, fragment.y, fragment.z, fragment.w};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const float lo = values[half * 2], hi = values[half * 2 + 1];
+        const float other_lo = __shfl_xor_sync(0xffffffff, lo, 4);
+        const float other_hi = __shfl_xor_sync(0xffffffff, hi, 4);
+        values[half * 2]     = lane & 4 ? other_hi : lo;
+        values[half * 2 + 1] = lane & 4 ? hi : other_lo;
+    }
+#pragma unroll
+    for (int parity = 0; parity < 2; ++parity) {
+        const float lo = values[parity], hi = values[parity + 2];
+        const float other_lo = __shfl_xor_sync(0xffffffff, lo, 8);
+        const float other_hi = __shfl_xor_sync(0xffffffff, hi, 8);
+        values[parity]       = lane & 8 ? other_hi : lo;
+        values[parity + 2]   = lane & 8 ? hi : other_lo;
+    }
+    return {make_float4(values[0], values[1], values[2], values[3]),
+            ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 8,
+            (lane & 1) * 2 + ((lane >> 1) & 1) * 4 + ((lane >> 2) & 1)};
+}
+
 __device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     r0 = volta::load_matrix<0, false>(addr); r1 = volta::load_matrix<1, false>(addr);
@@ -108,16 +139,19 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
 #endif
 }
 
-// scale_vec::1X uses the low byte. For B, lane%4==0 supplies column lane/4.
+// scale_vec::1X selects one byte from each packed scale word. For B,
+// lane%4==0 supplies column lane/4.
 // A uses lanes 0 and 1 in each quad for rows lane/4 and lane/4+8.
 __device__ __forceinline__ void mma_fp8_e4m3_scaled(float& c0, float& c1, float& c2, float& c3,
                                                     unsigned a0, unsigned a1, unsigned a2,
                                                     unsigned a3, unsigned b0, unsigned b1,
-                                                    unsigned scale_a, unsigned scale_b) {
+                                                    unsigned scale_a, unsigned scale_b,
+                                                    unsigned short scale_byte = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    volta::mma<volta::Format::E4m3, 8, true>(c0,c1,c2,c3,a0,a1,a2,a3,b0,b1,scale_a,scale_b);
+    volta::mma<volta::Format::E4m3, 8, true>(c0, c1, c2, c3, a0, a1, a2, a3, b0, b1,
+                                             scale_a >> (8 * scale_byte),
+                                             scale_b >> (8 * scale_byte));
 #else
-    constexpr unsigned short kScaleBlockId  = 0;
     constexpr unsigned short kScaleThreadId = 0;
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X."
                  "m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
@@ -125,7 +159,7 @@ __device__ __forceinline__ void mma_fp8_e4m3_scaled(float& c0, float& c1, float&
                  "{%10}, {%11,%12}, {%13}, {%14,%15};\n"
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(scale_a),
-                   "h"(kScaleBlockId), "h"(kScaleThreadId), "r"(scale_b), "h"(kScaleBlockId),
+                   "h"(scale_byte), "h"(kScaleThreadId), "r"(scale_b), "h"(scale_byte),
                    "h"(kScaleThreadId));
 #endif
 }

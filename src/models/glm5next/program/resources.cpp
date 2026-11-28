@@ -22,8 +22,7 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunic
       context_(device.device(), plan.capacity.device_bytes),
       fixed_(device.device(), plan.fixed_bytes), workspace_(device.device(), plan.workspace.bytes),
       ingress_(plan.frame.host_ingress.bytes), sampling_(plan.frame.sampling_ingress.bytes),
-      egress_(plan.pinned_output_bytes),
-      context_counts_(plan.frame.token_counts ? plan.frame.token_counts->region.bytes : 0),
+      egress_(plan.pinned_output_bytes), context_counts_(plan.pinned_context_counts_bytes()),
       workspace(workspace_.span().subspan(0, plan.workspace.general_bytes)),
       states(context_.span(), plan.state), main(context_.span(), fixed_.span(), plan.main) {
     if (plan.workspace.vision) vision.emplace(device, *plan.workspace.vision);
@@ -43,8 +42,18 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunic
     context_actions = std::make_unique<context::ContextMigration>(
         device, *context, device.transfer_view(), plan.mapping_elements, 0, binding(1));
     if (plan.frame.kda_records) {
-        kda_records.emplace(fixed_.span(), *plan.frame.kda_records);
-        kda_fold.emplace(*kda_records, states.kda().all_layers_view());
+        const auto& layout = *plan.frame.kda_records;
+        replay_.reserve(layout.spec.width - 1);
+        for (int w = 2; w <= layout.spec.width; ++w) {
+            KdaReplayRecords records(fixed_.span(), layout.with_width(w));
+            replay_.push_back(
+                {records, ops::KdaReplayFoldPlan(records, states.kda().all_layers_view())});
+        }
+    }
+    if (plan.frame.dflash) {
+        const auto count = plan.profile->draft->context.capacity;
+        copy_bytes(plan.frame.dflash->window_count.region.bind(fixed_.span()),
+                   {&count, sizeof(count), Device::cpu()}, device.execution_view());
     }
     std::memset(ingress_.data(), 0, ingress_.size());
     copy_bytes_async(plan.frame.host_ingress.bind(fixed_.span()), ingress_.span(),
@@ -68,19 +77,12 @@ Resources::Resources(ExecutionPlan input, DeviceContext& device, ContextCommunic
                    device.execution_view());
     }
     if (const auto& m = plan.frame.mtp) {
-        std::array<ops::SamplingConfig, kMaximumConcurrency> proposal;
-        std::array<std::int32_t, kMaximumConcurrency> columns;
+        std::vector<ops::SamplingConfig> proposal(plan.shape.max_concurrency);
         for (std::uint32_t i = 0; i < plan.shape.max_concurrency; ++i) {
             proposal[i] = {.temperature = 0, .top_k = 1, .top_p = 1};
-            columns[i]  = 1;
         }
-        // Every physical proposal row produces a vocabulary ID, including inert rows whose
-        // dense stem still reads that ID in the next recursive step.
         copy_bytes(m->proposal_sampling.region.bind(fixed_.span()),
                    {proposal.data(), m->proposal_sampling.region.bytes, Device::cpu()},
-                   device.execution_view());
-        copy_bytes(m->proposal_columns.region.bind(fixed_.span()),
-                   {columns.data(), m->proposal_columns.region.bytes, Device::cpu()},
                    device.execution_view());
     }
     const auto clear = [&](const TensorRegion& r, int value) {
@@ -122,6 +124,10 @@ Tensor Resources::packed(const TensorRegion& region, std::initializer_list<std::
     for (const auto n : shape) elements *= dimension(n);
     auto value = tensor(region);
     return value.view({dimension(value.numel())}).slice(0, 0, dimension(elements)).view(shape);
+}
+
+Tensor Resources::raw_record(const TensorRegion& plane, int width, int local_rows) {
+    return packed(plane, {plane.shape[0], width, local_rows, plane.shape[3]});
 }
 
 ops::KpoolTailStateView Resources::mtp_tail(std::uint32_t slot, int rows) {

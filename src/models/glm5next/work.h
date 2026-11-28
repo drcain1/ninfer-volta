@@ -1,6 +1,8 @@
 #pragma once
 
 #include "models/common/token_input.h"
+#include "models/common/batch.h"
+#include "models/common/speculative/round_plan.h"
 
 #include "models/common/context/contract.h"
 #include "models/common/context/directory/history.h"
@@ -26,20 +28,25 @@ struct WorkRow {
     std::uint32_t main_frontier = 0, mtp_frontier = 0;
     std::vector<TokenId> ids;
     std::optional<TokenId> control_last_token;
-    std::vector<std::uint32_t> window_ends;
     ResolvedSamplingParameters sampling;
     std::uint32_t sampling_position = 0;
     bool constrained                = false;
+    bool sample                     = false;
 };
 
 // Physical rows are owner-contiguous; all public results and decisions retain logical order.
 struct BatchPlan {
+    PhysicalBatchShape shape;
     std::vector<std::uint32_t> members;
     std::vector<IndexRange> owners;
     bool operator==(const BatchPlan&) const = default;
 };
 
-[[nodiscard]] BatchPlan plan_batch(std::span<const WorkRow>, std::uint32_t ranks);
+[[nodiscard]] BatchPlan plan_batch(std::span<const WorkRow>, const BatchExecutionPlan&,
+                                   bool decode);
+
+[[nodiscard]] std::shared_ptr<const speculative::DecodeGraphRoutes>
+make_decode_routes(const ExecutionShape&, const BatchExecutionPlan&);
 
 enum class ForwardKind : std::uint8_t { Prefill, Replay, Ordinary, Control };
 enum class SampleKind : std::uint8_t { None, FirstToken, NextToken };
@@ -49,11 +56,15 @@ struct ForwardWork {
     SampleKind sample = SampleKind::None;
     std::vector<WorkRow> rows;
     std::optional<vision::Work> visual;
+    BatchPlan batch;
+    std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
 };
 
-struct MtpWork {
+struct SpeculativeWork {
     std::vector<WorkRow> rows;
     std::vector<std::uint32_t> draft_extents;
+    BatchPlan batch;
+    std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
 };
 
 struct ResidencyBinding {
@@ -70,18 +81,20 @@ struct ScoreWork {
     WorkRow row;
     std::vector<TokenId> targets;
     std::uint32_t first_target_column = 0;
+    BatchPlan batch;
 };
 
 struct Work {
     ContextActions actions;
-    std::variant<ForwardWork, MtpWork, ContextWork, ScoreWork> operation;
-    BatchPlan batch;
+    std::variant<ForwardWork, SpeculativeWork, ContextWork, ScoreWork> operation;
 };
 
 struct RowResult {
     std::uint32_t processed = 0;
     std::vector<TokenId> tokens;
     std::uint32_t dead_positions = 0, drafts = 0, accepted_drafts = 0;
+    std::vector<float> draft_confidences;
+    std::optional<float> target_top1_probability;
 };
 
 struct ComputeResult {
@@ -120,9 +133,11 @@ struct ExecutionTypes {
 
 struct WorkContract {
     ExecutionShape shape;
+    std::shared_ptr<const BatchExecutionPlan> batches;
     std::uint32_t vocabulary, public_tokens, ranks;
     std::uint32_t vision_max_features = 0;
     std::uint32_t control_token_limit = 0;
+    std::shared_ptr<const speculative::DecodeGraphRoutes> decode_routes;
     [[nodiscard]] runtime::WorkPayloadCapacity payload_capacity(std::uint32_t rank_count) const;
     void validate(const Work&, runtime::FrameKind) const;
     void validate(const Work&, const Result&, const Commit&) const;
@@ -132,6 +147,8 @@ struct WorkContract {
 };
 
 [[nodiscard]] std::span<const WorkRow> work_rows(const Work&);
+[[nodiscard]] const BatchPlan& work_batch(const Work&);
+void prepare_batch(Work&, const BatchExecutionPlan&);
 [[nodiscard]] const context::ContextActions& local_actions(const ContextActions&,
                                                            std::uint32_t rank);
 

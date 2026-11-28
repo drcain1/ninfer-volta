@@ -87,9 +87,9 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_mapped_volta_qpn_t
 #pragma unroll
             for (int e = 0; e < kBlk; ++e) {
                 const int g   = gb + e;
-                cw[2 * e]     = __ldg(codes_pre + static_cast<std::int64_t>(g) * 64);
-                cw[2 * e + 1] = __ldg(codes_pre + static_cast<std::int64_t>(g) * 64 + 32);
-                scv[e] = good ? __ldg(scales_pre + static_cast<std::int64_t>(g) * 32)
+                cw[2 * e]     = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64);
+                cw[2 * e + 1] = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64 + 32);
+                scv[e] = good ? __ldcs(scales_pre + static_cast<std::int64_t>(g) * 32)
                               : static_cast<std::uint16_t>(0);
             }
         } else {

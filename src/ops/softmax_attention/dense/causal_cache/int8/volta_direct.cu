@@ -221,7 +221,7 @@ __device__ __forceinline__ void direct_write_partials(const float (&o)[8][8], fl
     }
 }
 
-template <typename Geometry>
+template <typename Geometry, bool MultiBatch, bool Masked>
 __global__ void __launch_bounds__(32) causal_attention_direct_i8_kernel(
     const half* __restrict__ q_prepared, const std::int32_t* __restrict__ pos,
     const std::int8_t* __restrict__ k_pages, const std::int8_t* __restrict__ v_pages,
@@ -239,14 +239,23 @@ __global__ void __launch_bounds__(32) causal_attention_direct_i8_kernel(
     half* q_s = reinterpret_cast<half*>(direct_smem);
     half* p_w = q_s + 8 * kDirectQStride;
 
+    CausalProducerSplit assignment{MultiBatch ? static_cast<int>(blockIdx.z) : 0,
+                                   static_cast<int>(blockIdx.y),
+                                   {0, -1, 0}};
+    if constexpr (MultiBatch) {
+        assignment = causal_producer_split<MultiBatch, Masked, false>(
+            partition, pos, valid_columns, tokens, logical_capacity);
+        if (assignment.batch < 0) return;
+    }
+
     const int kvh   = static_cast<int>(blockIdx.x);
-    const int split = static_cast<int>(blockIdx.y);
-    const int batch = static_cast<int>(blockIdx.z);
+    const int batch = MultiBatch ? assignment.batch : 0;
+    const int split = MultiBatch ? assignment.split : static_cast<int>(blockIdx.y);
     const int lane  = static_cast<int>(threadIdx.x);
     const int rows  = tokens * G;
 
     int valid_tokens = tokens;
-    if (valid_columns != nullptr) {
+    if constexpr (Masked) {
         const int vc = valid_columns[batch];
         valid_tokens = vc <= 0 ? 0 : (vc < tokens ? vc : tokens);
     }
@@ -254,20 +263,23 @@ __global__ void __launch_bounds__(32) causal_attention_direct_i8_kernel(
 
     pos += static_cast<std::int64_t>(batch) * tokens;
     q_prepared += static_cast<std::int64_t>(batch) * tokens * Geometry::QHeads * D;
-    {
+    if constexpr (MultiBatch) {
         const std::int64_t stat_row =
-            static_cast<std::int64_t>(batch) * Geometry::QHeads * tokens * gridDim.y;
+            static_cast<std::int64_t>(assignment.slots.offset) * Geometry::QHeads * tokens;
         partial_acc += stat_row * D;
         partial_m += stat_row;
         partial_l += stat_row;
     }
 
-    const int first_pos = pos[0];
-    const int last_pos  = pos[valid_tokens - 1];
-    if (first_pos < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
-
-    const int window = last_pos + 1;
-    const int active = partition.active(window);
+    int window = assignment.slots.window;
+    int active = assignment.slots.count;
+    if (active < 0) {
+        const int first_pos = pos[0];
+        const int last_pos  = pos[valid_tokens - 1];
+        if (first_pos < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
+        window = last_pos + 1;
+        active = partition.active(window);
+    }
     if (split >= active) return;
 
     const int logical_tiles = common::div_up(window, kDirectKeys);
@@ -396,7 +408,7 @@ __global__ void __launch_bounds__(32) causal_attention_direct_i8_kernel(
                                     partial_acc, partial_m, partial_l);
 }
 
-template <typename Geometry, int Tiles>
+template <typename Geometry, int Tiles, bool MultiBatch, bool Masked>
 __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
     causal_attention_staged_i8_kernel(
         const half* __restrict__ q_prepared, const std::int32_t* __restrict__ pos,
@@ -418,9 +430,18 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
     half* kv_s = q_s + Tiles * 8 * kDirectQStride;
     half* p_s  = kv_s + kDirectKeys * kStagedKeyStride;
 
+    CausalProducerSplit assignment{MultiBatch ? static_cast<int>(blockIdx.z) : 0,
+                                   static_cast<int>(blockIdx.y),
+                                   {0, -1, 0}};
+    if constexpr (MultiBatch) {
+        assignment = causal_producer_split<MultiBatch, Masked, false>(
+            partition, pos, valid_columns, tokens, logical_capacity);
+        if (assignment.batch < 0) return;
+    }
+
     const int kvh   = static_cast<int>(blockIdx.x);
-    const int split = static_cast<int>(blockIdx.y);
-    const int batch = static_cast<int>(blockIdx.z);
+    const int batch = MultiBatch ? assignment.batch : 0;
+    const int split = MultiBatch ? assignment.split : static_cast<int>(blockIdx.y);
     const int tid   = static_cast<int>(threadIdx.x);
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
@@ -428,7 +449,7 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
     const int row0  = warp * 8;
 
     int valid_tokens = tokens;
-    if (valid_columns != nullptr) {
+    if constexpr (Masked) {
         const int vc = valid_columns[batch];
         valid_tokens = vc <= 0 ? 0 : (vc < tokens ? vc : tokens);
     }
@@ -436,20 +457,23 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
 
     pos += static_cast<std::int64_t>(batch) * tokens;
     q_prepared += static_cast<std::int64_t>(batch) * tokens * Geometry::QHeads * D;
-    {
+    if constexpr (MultiBatch) {
         const std::int64_t stat_row =
-            static_cast<std::int64_t>(batch) * Geometry::QHeads * tokens * gridDim.y;
+            static_cast<std::int64_t>(assignment.slots.offset) * Geometry::QHeads * tokens;
         partial_acc += stat_row * D;
         partial_m += stat_row;
         partial_l += stat_row;
     }
 
-    const int first_pos = pos[0];
-    const int last_pos  = pos[valid_tokens - 1];
-    if (first_pos < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
-
-    const int window = last_pos + 1;
-    const int active = partition.active(window);
+    int window = assignment.slots.window;
+    int active = assignment.slots.count;
+    if (active < 0) {
+        const int first_pos = pos[0];
+        const int last_pos  = pos[valid_tokens - 1];
+        if (first_pos < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
+        window = last_pos + 1;
+        active = partition.active(window);
+    }
     if (split >= active) return;
 
     const int logical_tiles = common::div_up(window, kDirectKeys);
@@ -605,19 +629,21 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
                                     partial_acc, partial_m, partial_l);
 }
 
-template <typename Geometry>
-void configure_geometry() {
+template <typename Geometry, bool MultiBatch, bool Masked>
+void configure_variant() {
     static std::once_flag once;
     std::call_once(once, [] {
-        CUDA_CHECK(cudaFuncSetAttribute(causal_attention_direct_i8_kernel<Geometry>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(direct_i8_smem_bytes(1))));
+        CUDA_CHECK(cudaFuncSetAttribute(
+            causal_attention_direct_i8_kernel<Geometry, MultiBatch, Masked>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(direct_i8_smem_bytes(1))));
 #define NINFER_CFG_STAGED(TILES)                                                                   \
-    CUDA_CHECK(cudaFuncSetAttribute(causal_attention_staged_i8_kernel<Geometry, TILES>,            \
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize,                   \
-                                    static_cast<int>(staged_i8_smem_bytes(TILES))));               \
-    CUDA_CHECK(cudaFuncSetAttribute(causal_attention_staged_i8_kernel<Geometry, TILES>,            \
-                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    CUDA_CHECK(cudaFuncSetAttribute(                                                               \
+        causal_attention_staged_i8_kernel<Geometry, TILES, MultiBatch, Masked>,                    \
+        cudaFuncAttributeMaxDynamicSharedMemorySize,                                               \
+        static_cast<int>(staged_i8_smem_bytes(TILES))));                                           \
+    CUDA_CHECK(cudaFuncSetAttribute(                                                               \
+        causal_attention_staged_i8_kernel<Geometry, TILES, MultiBatch, Masked>,                    \
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
         NINFER_CFG_STAGED(2)
         NINFER_CFG_STAGED(3)
         NINFER_CFG_STAGED(4)
@@ -634,7 +660,6 @@ void launch_geometry(const CausalAttentionOperands& p, Int8KvReadView cache,
                      CausalKvPartition partition, CausalPartialView partial, half* prepared_q,
                      cudaStream_t stream) {
     validate_quantized_causal_operands<Geometry>(p, cache);
-    configure_geometry<Geometry>();
 
     const float scale_log2 = p.scale * 1.4426950408889634f;
     causal_attention_direct_prepare_q_kernel<Geometry>
@@ -643,42 +668,42 @@ void launch_geometry(const CausalAttentionOperands& p, Int8KvReadView cache,
     CUDA_CHECK(cudaGetLastError());
 
     const dim3 grid(Geometry::KVHeads, partition.capacity, p.batch);
-    const int tiles = (p.width * Geometry::GroupSize + 7) / 8;
-    if (tiles == 1) {
-        causal_attention_direct_i8_kernel<Geometry>
-            <<<grid, 32, direct_i8_smem_bytes(1), stream>>>(
-                prepared_q, p.positions, cache.keys, cache.values, cache.key_scales,
-                cache.value_scales, cache.tables, cache.valid_columns, cache.table_rows,
-                cache.table_stride, p.width, p.visible_capacity, partition, partial.acc,
-                partial.maximum, partial.sum);
-    } else {
-        switch (tiles) {
+    const int tiles   = (p.width * Geometry::GroupSize + 7) / 8;
+    using Merge       = Int8KvMergeSchedule<Geometry::QHeads == 24 ? 256 : 64>;
+    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
+        configure_variant<Geometry, MultiBatch, Masked>();
+        if (tiles == 1) {
+            causal_attention_direct_i8_kernel<Geometry, MultiBatch, Masked>
+                <<<grid, 32, direct_i8_smem_bytes(1), stream>>>(
+                    prepared_q, p.positions, cache.keys, cache.values, cache.key_scales,
+                    cache.value_scales, cache.tables, cache.valid_columns, cache.table_rows,
+                    cache.table_stride, p.width, p.visible_capacity, partition, partial.acc,
+                    partial.maximum, partial.sum);
+        } else {
+            switch (tiles) {
 #define NINFER_LAUNCH_STAGED(TILES)                                                                \
     case TILES:                                                                                    \
-        causal_attention_staged_i8_kernel<Geometry, TILES>                                         \
+        causal_attention_staged_i8_kernel<Geometry, TILES, MultiBatch, Masked>                     \
             <<<grid, TILES * 32, staged_i8_smem_bytes(TILES), stream>>>(                           \
                 prepared_q, p.positions, cache.keys, cache.values, cache.key_scales,               \
                 cache.value_scales, cache.tables, cache.valid_columns, cache.table_rows,           \
                 cache.table_stride, p.width, p.visible_capacity, partition, partial.acc,           \
                 partial.maximum, partial.sum);                                                     \
         break
-            NINFER_LAUNCH_STAGED(2);
-            NINFER_LAUNCH_STAGED(3);
-            NINFER_LAUNCH_STAGED(4);
-            NINFER_LAUNCH_STAGED(5);
-            NINFER_LAUNCH_STAGED(6);
-            NINFER_LAUNCH_STAGED(7);
-            NINFER_LAUNCH_STAGED(8);
+                NINFER_LAUNCH_STAGED(2);
+                NINFER_LAUNCH_STAGED(3);
+                NINFER_LAUNCH_STAGED(4);
+                NINFER_LAUNCH_STAGED(5);
+                NINFER_LAUNCH_STAGED(6);
+                NINFER_LAUNCH_STAGED(7);
+                NINFER_LAUNCH_STAGED(8);
 #undef NINFER_LAUNCH_STAGED
-        default:
-            throw std::invalid_argument("Volta direct INT8 attention: unsupported tile count");
+            default:
+                throw std::invalid_argument("Volta direct INT8 attention: unsupported tile count");
+            }
         }
-    }
-    CUDA_CHECK(cudaGetLastError());
-
-    using Merge       = Int8KvMergeSchedule<Geometry::QHeads == 24 ? 256 : 64>;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
-        launch_causal_natural_merge<Geometry, Merge, MultiBatch, Masked, false>(
+        CUDA_CHECK(cudaGetLastError());
+        launch_causal_natural_merge<Geometry, Merge, MultiBatch, Masked, false, true>(
             p, cache.valid_columns, partition, partial, stream);
     };
     if (p.batch == 1) {

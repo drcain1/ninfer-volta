@@ -88,13 +88,15 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
     counter("constraint_mask_upload_bytes_total", requests.constraint_upload_bytes,
             "Submitted mask payload bytes.");
     counter("executor_flush_seconds_total", stats.host_work.executor_flush_ns * 1e-9,
-            "Draft-ready wait, counted once per batch.");
+            "Executor flush wall time, counted once per worker flush.");
     gauge("engine_ready", ready ? 1 : 0, "Whether Engine can accept work.");
     gauge("server_start_time_seconds", start_seconds_,
           "Unix time at service attachment after warmup.");
-    header("model_info", "gauge", "Resident model and speculative backend.");
+    header("model_info", "gauge", "Resident model, speculative backend and length policy.");
     out << "ninfer_model_info{model_name=\"" << escape_label(model_) << "\",speculative_backend=\""
-        << product::speculative_backend_name(options_.speculative.backend) << "\"} 1\n";
+        << product::speculative_backend_name(options_.speculative.backend)
+        << "\",speculative_length_policy=\""
+        << product::speculative_length_policy_name(options_.speculative.length_policy) << "\"} 1\n";
     gauge("max_concurrency", options_.max_concurrency, "Maximum resident execution lanes.");
     gauge("max_context_tokens", options_.max_context, "Per-request logical context limit.");
     gauge("spec_decode_draft_window", options_.speculative.draft_tokens,
@@ -127,18 +129,24 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
     COUNTER(preemptions, "preemptions_total", "Resource-pressure pauses.");
     COUNTER(snapshot_restores, "snapshot_restores_total",
             "Restores from complete paused snapshots.");
+    COUNTER(direct_restores, "direct_restores_total",
+            "Restorations needing neither a snapshot nor replay.");
     COUNTER(replay_restores, "replay_restores_total", "Recovery operations that rebuild history.");
     COUNTER(root_selections, "root_selections_total", "Initial bindings without checkpoint reuse.");
     COUNTER(checkpoint_selections, "checkpoint_selections_total",
             "Initial bindings with checkpoint reuse.");
     COUNTER(speculative_rounds, "spec_decode_rounds_total",
             "Native speculative verification rounds.");
+    COUNTER(speculative_proposed_tokens, "spec_decode_proposed_tokens_total",
+            "Draft candidates generated before target verification narrowing.");
     COUNTER(speculative_draft_tokens, "spec_decode_draft_tokens_total",
             "Draft tokens evaluated by native verification.");
     COUNTER(speculative_accepted_tokens, "spec_decode_accepted_tokens_total",
             "Draft tokens accepted by native verification.");
+    COUNTER(speculative_bypass_steps, "spec_decode_bypass_steps_total",
+            "Speculative decode row-steps with a draft grant and no verified drafts.");
     COUNTER(speculative_fallback_steps, "spec_decode_fallback_steps_total",
-            "Speculative fallback steps without drafts.");
+            "Speculative decode row-steps without a draft grant.");
     GAUGE(state_objects, "context_state_objects", "Live logical State objects.");
     GAUGE(history_objects, "context_history_objects", "Live logical histories.");
     header("context_pool_bytes", "gauge",
@@ -353,17 +361,20 @@ std::string Metrics::render(const EngineSnapshot& snapshot, const ServiceSnapsho
             out << "ninfer_rank_compute_units_total{" << labels << ",path=\"" << paths[i] << "\"} "
                 << rank.compute_paths[i] << '\n';
         for (const auto& group : rank.communication) {
-            for (auto path : {false, true}) {
-                const auto& value = path ? group.graph : group.eager;
-                for (std::size_t i = 0; i < value.calls.size(); ++i) {
-                    const auto tags = labels + ",group=\"" + std::to_string(group.group) +
-                                      "\",size=\"" + std::to_string(group.size) + "\",path=\"" +
-                                      (path ? "graph" : "eager") + "\",operation=\"" +
-                                      operations[i] + "\"";
-                    out << "ninfer_communication_calls_total{" << tags << "} " << value.calls[i]
-                        << '\n';
-                    out << "ninfer_communication_payload_bytes_total{" << tags << "} "
-                        << value.payload_bytes[i] << '\n';
+            for (const auto& backend : group.backends) {
+                for (auto path : {false, true}) {
+                    const auto& value = path ? backend.graph : backend.eager;
+                    for (std::size_t i = 0; i < value.calls.size(); ++i) {
+                        const auto tags =
+                            labels + ",group=\"" + std::to_string(group.group) + "\",size=\"" +
+                            std::to_string(group.size) + "\",backend=\"" +
+                            product::communication_backend_name(backend.backend) + "\",path=\"" +
+                            (path ? "graph" : "eager") + "\",operation=\"" + operations[i] + "\"";
+                        out << "ninfer_communication_calls_total{" << tags << "} " << value.calls[i]
+                            << '\n';
+                        out << "ninfer_communication_payload_bytes_total{" << tags << "} "
+                            << value.payload_bytes[i] << '\n';
+                    }
                 }
             }
         }

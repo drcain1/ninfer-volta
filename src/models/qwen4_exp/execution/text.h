@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/qwen4_exp/execution/qsa.h"
+
 #include "models/qwen4_exp/execution/batch.h"
 #include "models/qwen4_exp/execution/workspace.h"
 #include "models/qwen4_exp/execution/parameters.h"
@@ -31,9 +33,8 @@ public:
     // GPU bodies share the same activation frame in eager execution and graph capture.
     void stem(std::optional<models::vision::EmbeddingView> = {});
     [[nodiscard]] bool advance_layer(std::uint32_t layer);
-    void mixer(std::uint32_t layer);
-    void local_mixer(std::uint32_t layer);
-    void finish_mixer(std::uint32_t layer);
+    void mixer(std::uint32_t layer, const QsaSubmit& = {});
+    [[nodiscard]] QsaRun local_qsa(std::uint32_t layer);
     void resident_moe(std::uint32_t layer);
     void gpu_moe(const moe::GpuCall&);
     void combine(std::uint32_t layer);
@@ -41,18 +42,21 @@ public:
 
     [[nodiscard]] Tensor& block_output() { return roots_.output; }
 
-    void set_visible_tokens(std::uint32_t maximum) { batch_.max_visible_tokens = maximum; }
 
 private:
+    void mix(const HcParameters&);
+    [[nodiscard]] Tensor reduce_output();
     const Parameters& parameters_;
     TextExecution execution_;
     BatchView batch_;
     StateUpdate update_;
     CudaExecutionView cuda_;
+    TokenPartition partition_;
     MemoryArena::Scope scope_;
     workspace::Roots roots_;
     std::optional<moe::Schedule::Activity> expert_activity_;
     bool waiting_moe_ = false;
+    bool partitioned_ = false;
 };
 
 void project_head(const Tensor& sample, const LinearParameters&, Tensor& logits, MemoryArena&,

@@ -1,9 +1,19 @@
 #pragma once
 
+#include "ninfer/ops/volta_fused.h"
 #include "ops/common/cuda/volta_quadpair.cuh"
 #include "ops/dynamic_grouped_conv/operands.h"
 
 namespace ninfer::ops::detail::dynamic_grouped_conv::prepare {
+
+__device__ __forceinline__ bool u4_has_nonfinite_half(const uint4& v) {
+    const unsigned m =
+        ((v.x & 0x7c00u) == 0x7c00u) | (((v.x >> 16) & 0x7c00u) == 0x7c00u) |
+        ((v.y & 0x7c00u) == 0x7c00u) | (((v.y >> 16) & 0x7c00u) == 0x7c00u) |
+        ((v.z & 0x7c00u) == 0x7c00u) | (((v.z >> 16) & 0x7c00u) == 0x7c00u) |
+        ((v.w & 0x7c00u) == 0x7c00u) | (((v.w >> 16) & 0x7c00u) == 0x7c00u);
+    return m != 0u;
+}
 
 // The fast contraction uses FP16 HMMA. Fall back to FP32 only if a BF16 input
 // overflows FP16 range or is non-finite (normal finite BF16 values convert cleanly).
@@ -15,20 +25,21 @@ __device__ __forceinline__ uint4 pack_half(uint4 raw, bool& needs_float) {
     for (int i = 0; i < 4; ++i) {
         const float2 f = __bfloat1622float2(pairs[i]);
         out[i]         = __floats2half2_rn(f.x, f.y);
-        needs_float |= !isfinite(f.x) || !isfinite(f.y) || fabsf(f.x) > 65504.0f ||
-                       fabsf(f.y) > 65504.0f;
     }
+    if (u4_has_nonfinite_half(result)) needs_float = true;
     return result;
 }
 
 // Adapted from ninfer-v100-fast de8baafa. Eight warps split K for eight
 // coefficient rows, prefetching one coalesced weight tile ahead.
-__global__ __launch_bounds__(256,
-                             2) void volta_control_projection(const __nv_bfloat16* __restrict__ w,
-                                                              const __nv_bfloat16* __restrict__ x,
-                                                              float* __restrict__ out, int cols) {
-    constexpr int k       = kHidden;
-    constexpr int kWarps  = 8;
+// When UseGm=true, consumes pre-staged GroupMajor FP16 activations directly (halving latency).
+template <int Hidden, int Tiles, bool UseGm>
+__global__ __launch_bounds__(256, 2) void volta_control_projection_impl(
+    const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ x,
+    const uint4* __restrict__ gm_x, float* __restrict__ out, int cols) {
+    constexpr int k          = Hidden;
+    constexpr int kCoeffRows = (Hidden / kGroupWidth) * kTaps * kSides;
+    constexpr int kWarps     = 8;
     constexpr int kTileK  = 64;
     constexpr int kLdsW   = kTileK + 8; // padded half stride to eliminate smem bank conflicts
     constexpr int kMaxCol = 32;
@@ -64,8 +75,8 @@ __global__ __launch_bounds__(256,
     uint4 cur_hi{};
     if (tile_begin < tile_end) {
         const std::int64_t off0 = static_cast<std::int64_t>(tile_begin) * kTileK;
-        cur_lo                  = __ldg(reinterpret_cast<const uint4*>(w_lo_row + off0));
-        cur_hi                  = __ldg(reinterpret_cast<const uint4*>(w_hi_row + off0));
+        cur_lo                  = __ldcs(reinterpret_cast<const uint4*>(w_lo_row + off0));
+        cur_hi                  = __ldcs(reinterpret_cast<const uint4*>(w_hi_row + off0));
     }
 
     for (int tile = tile_begin; tile < tile_end; ++tile) {
@@ -80,19 +91,30 @@ __global__ __launch_bounds__(256,
         // Prefetch next K-tile's coalesced weight lines before executing 8 HMMA slices.
         if (tile + 1 < tile_end) {
             const std::int64_t next_off = static_cast<std::int64_t>(tile + 1) * kTileK;
-            cur_lo = __ldg(reinterpret_cast<const uint4*>(w_lo_row + next_off));
-            cur_hi = __ldg(reinterpret_cast<const uint4*>(w_hi_row + next_off));
+            cur_lo = __ldcs(reinterpret_cast<const uint4*>(w_lo_row + next_off));
+            cur_hi = __ldcs(reinterpret_cast<const uint4*>(w_hi_row + next_off));
         }
 
         const int k_tile_base = tile * kTileK;
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
             const uint4 a_h = *reinterpret_cast<const uint4*>(&sh.w_tile[warp][r][ks * 8]);
-            const int kk    = k_tile_base + ks * 8;
             uint4 activation{};
             if (b_sel < cols) {
-                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + b_sel * k + kk));
-                activation      = pack_half(raw, needs_float);
+                if constexpr (UseGm) {
+                    const int group16 = (k_tile_base >> 4) + (ks >> 1);
+                    const int khalf   = ks & 1;
+                    const int gtile   = (Tiles == 1) ? 0 : (b_sel >> 3);
+                    const int gr      = b_sel & 7;
+                    const std::int64_t gidx =
+                        ((static_cast<std::int64_t>(group16) * Tiles + gtile) * 2 + khalf) * 8 + gr;
+                    activation = __ldg(gm_x + gidx);
+                    if (u4_has_nonfinite_half(activation)) needs_float = true;
+                } else {
+                    const int kk    = k_tile_base + ks * 8;
+                    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(x + b_sel * k + kk));
+                    activation      = pack_half(raw, needs_float);
+                }
             }
             volta_qpn_mma(d, a_h.x, a_h.y, activation.x, activation.y);
             volta_qpn_mma(d, a_h.z, a_h.w, activation.z, activation.w);
@@ -125,7 +147,7 @@ __global__ __launch_bounds__(256,
                     total = fmaf(__bfloat162float(w[(row0 + rr) * k + j]),
                                  __bfloat162float(x[col * k + j]), total);
             }
-            out[row0 + rr + col * kCoefficientRows] = total;
+            out[row0 + rr + col * kCoeffRows] = total;
         }
     }
 }

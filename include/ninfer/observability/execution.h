@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -16,11 +17,21 @@ enum class ExecutionPath : std::uint8_t { Eager, Graph, Mixed };
 
 enum class ExecutionStage : std::uint8_t { Submitted, Decision, ResultReady, Retiring, Discarding };
 
+struct SpeculativeExecutionGeometry {
+    std::uint32_t physical_rows = 0, owner_rows = 0, verify_width = 0;
+    std::uint32_t mtp_steps = 0, head_columns = 0;
+    std::uint64_t valid_target_tokens = 0;
+    ExecutionPath path                = ExecutionPath::Eager;
+    std::optional<std::uint32_t> graph_entry;
+    std::vector<std::uint64_t> owner_target_tokens;
+};
+
 struct ExecutionWork {
-    ExecutionKind kind                = ExecutionKind::Context;
-    std::uint32_t rows                = 0;
-    std::uint64_t input_tokens        = 0;
-    std::uint64_t scheduled_positions = 0;
+    ExecutionKind kind                                              = ExecutionKind::Context;
+    std::uint32_t rows                                              = 0;
+    std::uint64_t input_tokens                                      = 0;
+    std::uint64_t scheduled_positions                               = 0;
+    std::shared_ptr<const SpeculativeExecutionGeometry> speculative = {};
 };
 
 struct ExecutionProgress {
@@ -151,16 +162,38 @@ struct CommunicationWork {
     }
 };
 
-// NCCL's tracked GPU allocations; Host buffers and driver storage are not included.
-struct CommunicationMemory {
+enum class CommunicationBackend : std::uint8_t { Nccl, Native };
+
+// Library-reported Device allocations; driver and unreported Host storage are excluded.
+struct LibraryCommunicationMemory {
     std::uint64_t tracked_device_bytes = 0, persistent_device_bytes = 0;
     std::uint64_t suspendable_device_bytes = 0;
 };
 
+struct CommunicationMemory {
+    std::uint64_t owned_host_bytes = 0, owned_device_bytes = 0;
+    // Registration covers existing backing; it is not an additional allocation.
+    std::uint64_t registered_host_bytes = 0;
+    // Library-tracked allocations exclude the explicitly owned backing above.
+    std::optional<LibraryCommunicationMemory> library;
+};
+
+struct BackendCommunicationWork {
+    CommunicationBackend backend = CommunicationBackend::Nccl;
+    CommunicationWork work;
+};
+
+using CommunicationGraphWork = std::vector<BackendCommunicationWork>;
+
+struct CommunicationBackendStatistics {
+    CommunicationBackend backend = CommunicationBackend::Nccl;
+    CommunicationWork eager, graph;
+    CommunicationMemory memory; // Sampled after startup preparation.
+};
+
 struct CommunicationStatistics {
     std::uint32_t group = 0, size = 1;
-    CommunicationWork eager, graph;
-    std::optional<CommunicationMemory> startup_memory;
+    std::vector<CommunicationBackendStatistics> backends;
 };
 
 // Target attention only: draft work and replicated FFN/KDA work are not included.
@@ -204,11 +237,12 @@ enum class SpeculativeBackend : std::uint8_t {
 // Vision is an overlapping stream interval, with coverage in max_rank_gpu. GenerationEngineTiming
 // below is the direct, mutually-exclusive Host observation contract.
 struct GenerationTimings {
-    double prepare_seconds     = 0.0;
-    double first_token_seconds = 0.0;
-    double vision_seconds      = 0.0;
-    double prefill_seconds     = 0.0;
-    double decode_seconds      = 0.0;
+    double prepare_seconds = 0.0;
+    // Absent until the first committed token, independently of visible output.
+    std::optional<double> first_token_seconds;
+    double vision_seconds  = 0.0;
+    double prefill_seconds = 0.0;
+    double decode_seconds  = 0.0;
     double replay_seconds = 0.0, control_seconds = 0.0;
     // Prompt wall time begins at the successful initial binding attempt and ends at the first
     // accepted output token. Generation spans the first through last accepted output token and
@@ -247,6 +281,7 @@ struct GenerationEngineTiming {
 struct GenerationSchedulingStats {
     std::uint64_t preemptions          = 0;
     std::uint64_t snapshot_restores    = 0;
+    std::uint64_t direct_restores      = 0;
     std::uint64_t replay_restores      = 0;
     std::uint64_t replayed_tokens      = 0;
     std::uint64_t paused_ns            = 0;
@@ -301,14 +336,20 @@ struct GenerationFirstOutputTiming {
 };
 
 struct SpeculativeStats {
-    SpeculativeBackend backend           = SpeculativeBackend::None;
-    bool enabled                         = false;
-    std::uint32_t draft_window           = 0;
-    std::uint64_t rounds                 = 0;
+    SpeculativeBackend backend = SpeculativeBackend::None;
+    bool enabled               = false;
+    std::uint32_t draft_window = 0;
+    // Each decode row-step counts as a round, bypass, or fallback.
+    std::uint64_t rounds = 0;
+    // Candidates generated before target verification narrowing.
+    std::uint64_t proposed_tokens        = 0;
     std::uint64_t drafted_tokens         = 0;
     std::uint64_t accepted_tokens        = 0;
     std::uint64_t committed_draft_tokens = 0;
-    std::uint64_t fallback_steps         = 0;
+    // Zero verified drafts despite a positive draft grant.
+    std::uint64_t bypass_steps = 0;
+    // Zero verified drafts because no drafts were granted.
+    std::uint64_t fallback_steps = 0;
     std::vector<std::uint64_t> attempted_per_position;
     std::vector<std::uint64_t> accepted_per_position;
 };

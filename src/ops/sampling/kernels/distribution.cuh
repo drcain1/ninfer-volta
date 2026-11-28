@@ -4,6 +4,7 @@
 #include "ops/common/numeric/math.h"
 #include "ops/sampling/kernels/workspace.h"
 #include "ops/common/cuda/reduce.cuh"
+#include "ops/reduction/online_softmax.cuh"
 #include "ninfer/ops/sampling.h"
 
 #include <cub/block/block_merge_sort.cuh>
@@ -35,13 +36,20 @@ struct TokenRows {
     const std::int32_t* data   = nullptr;
     std::int64_t column_stride = 1, row_stride = 0;
 
+    int columns = 0;
+
+    __device__ int extent(int requested, int verify_drafts) const {
+        return min(max(requested, 0), min(columns, verify_drafts));
+    }
+
     __device__ TokenRow operator[](int row) const {
         return {data ? data + row * row_stride : nullptr, column_stride};
     }
 };
 
 inline TokenRows token_rows(const Tensor& tensor) {
-    return {static_cast<const std::int32_t*>(tensor.data), tensor.nb[0] / 4, tensor.nb[1] / 4};
+    return {static_cast<const std::int32_t*>(tensor.data), tensor.nb[0] / 4, tensor.nb[1] / 4,
+            tensor.ne[0]};
 }
 
 template <class S>
@@ -110,6 +118,34 @@ __device__ __forceinline__ int sampling_partial_offset(const Workspace& workspac
     return ((col * workspace.partial_stride + partial) * kSamplerCandidateCap) + j;
 }
 
+// Warp-local lists are already sorted. Merge their upper halves in parallel;
+// only the global top cap entries are needed by the next stage.
+template <class S, class Key>
+__device__ inline Key sampling_merge_tile_lists(Key* candidates, int cap) {
+    const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+    Key key = 0;
+#pragma unroll
+    for (int span = 1; span < S::kSamplingTileWarps; span *= 2) {
+        if (warp < S::kSamplingTileWarps / (2 * span)) {
+            const int first   = warp * 2 * span * kSamplerCandidateCap;
+            key               = lane < cap ? candidates[first + lane] : Key{0};
+            const int reverse = 31 - lane;
+            const Key other =
+                reverse < cap ? candidates[first + span * kSamplerCandidateCap + reverse] : Key{0};
+            key = key > other ? key : other;
+#pragma unroll
+            for (int distance = 16; distance > 0; distance /= 2) {
+                const Key opposite = __shfl_xor_sync(0xffffffffU, key, distance);
+                key                = (lane & distance) == 0 ? (key > opposite ? key : opposite)
+                                                            : (key < opposite ? key : opposite);
+            }
+            if (lane < cap) candidates[first + lane] = key;
+        }
+        __syncthreads();
+    }
+    return key;
+}
+
 template <class S>
 __device__ inline void
 sampling_store_tile_topk(unsigned long long (&keys)[S::kSamplerItemsPerThread], int cap,
@@ -127,28 +163,9 @@ sampling_store_tile_topk(unsigned long long (&keys)[S::kSamplerItemsPerThread], 
     }
     __syncthreads();
 
-    if (warp != 0) { return; }
-    if (lane < S::kSamplingTileWarps) {
-        constexpr unsigned int kMergeMask = (1u << S::kSamplingTileWarps) - 1u;
-        int position                      = 0;
-        for (int rank = 0; rank < cap; ++rank) {
-            const unsigned long long key =
-                storage.candidates[lane * kSamplerCandidateCap + position];
-            const unsigned int high     = static_cast<unsigned int>(key >> 32);
-            const unsigned int max_high = ::ninfer::ops::common::masked_warp_max(kMergeMask, high);
-            const unsigned int low      = high == max_high ? static_cast<unsigned int>(key) : 0u;
-            const unsigned int max_low  = ::ninfer::ops::common::masked_warp_max(kMergeMask, low);
-            const unsigned int winners =
-                __ballot_sync(kMergeMask, high == max_high && low == max_low);
-            const int source = __ffs(static_cast<int>(winners)) - 1;
-            if (lane == 0) {
-                const int off = sampling_partial_offset(workspace, col, partial, rank);
-                workspace.partial_keys[off] =
-                    (static_cast<unsigned long long>(max_high) << 32) | max_low;
-            }
-            if (lane == source) { ++position; }
-        }
-    }
+    const auto key = sampling_merge_tile_lists<S>(storage.candidates, cap);
+    if (warp == 0 && lane < cap)
+        workspace.partial_keys[sampling_partial_offset(workspace, col, partial, lane)] = key;
 }
 
 template <class S>
@@ -168,27 +185,21 @@ sampling_store_bf16_tile_topk(unsigned int (&keys)[S::kSamplerItemsPerThread], i
     }
     __syncthreads();
 
-    if (warp != 0) { return; }
-    if (lane < S::kSamplingTileWarps) {
-        constexpr unsigned int kMergeMask = (1u << S::kSamplingTileWarps) - 1u;
-        int position                      = 0;
-        for (int rank = 0; rank < cap; ++rank) {
-            const unsigned int key     = storage.candidates[lane * kSamplerCandidateCap + position];
-            const unsigned int best    = ::ninfer::ops::common::masked_warp_max(kMergeMask, key);
-            const unsigned int winners = __ballot_sync(kMergeMask, key == best);
-            const int source           = __ffs(static_cast<int>(winners)) - 1;
-            if (lane == 0) {
-                const int off = sampling_partial_offset(workspace, col, partial, rank);
-                workspace.partial_keys[off] =
-                    sampling_expand_bf16_tile_sort_key<S>(best, tile_start);
-            }
-            if (lane == source) { ++position; }
-        }
-    }
+    const auto key = sampling_merge_tile_lists<S>(storage.candidates, cap);
+    if (warp == 0 && lane < cap)
+        workspace.partial_keys[sampling_partial_offset(workspace, col, partial, lane)] =
+            sampling_expand_bf16_tile_sort_key<S>(key, tile_start);
 }
 
 __device__ __forceinline__ int sampling_dist_offset(int col, int j) {
     return col * kSamplerCandidateCap + j;
+}
+
+__device__ __forceinline__ float sampling_penalized_logit(float raw, const SamplingConfig& cfg,
+                                                          int count) {
+    if (count > 0) raw -= cfg.presence_penalty;
+    if (cfg.frequency_penalty != 0.F) raw -= cfg.frequency_penalty * static_cast<float>(count);
+    return raw;
 }
 
 // Applies presence/frequency penalties to a raw logit. `overlay`/`overlay_len`
@@ -211,9 +222,7 @@ __device__ __forceinline__ float sampling_adjusted_logit(float raw, int v, const
     for (int j = 0; j < overlay_len; ++j) {
         if (overlay[j] == v) { ++cnt; }
     }
-    if (cnt > 0) { x -= c.presence_penalty; }
-    if (c.frequency_penalty != 0.0f) { x -= c.frequency_penalty * static_cast<float>(cnt); }
-    return x;
+    return sampling_penalized_logit(x, c, cnt);
 }
 
 __device__ __forceinline__ void sampling_insert_candidate(float* vals, int* idxs, int cap, float v,
@@ -256,69 +265,77 @@ __device__ inline void sampling_sort_tile_desc(float* vals, int* idxs) {
     }
 }
 
+__device__ inline void sampling_normalize_support_values(const SamplingConfig& cfg,
+                                                         const float* cand_val, float* prob,
+                                                         int* n_support, int n) {
+    while (n > 0 && !isfinite(cand_val[n - 1])) { --n; }
+    if (n == 0 || !isfinite(cand_val[0])) {
+        // The caller provides nonempty masks. Missing finite support is a model execution
+        // failure, not a distribution from which a placeholder token can be published.
+        asm volatile("trap;");
+    } else {
+        const float inv_temp = 1.0f / cfg.temperature;
+        const float m        = cand_val[0] * inv_temp;
+        float sum            = 0.0f;
+        for (int j = 0; j < n; ++j) {
+            const float e = __expf(cand_val[j] * inv_temp - m);
+            prob[j]       = e;
+            sum += e;
+        }
+        const float e0           = prob[0];
+        const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
+        const bool top_p_active  = (cfg.top_p < 1.0f);
+        const float top_p_target = cfg.top_p * sum;
+        float cum                = 0.0f;
+        int support              = 0;
+        for (int j = 0; j < n; ++j) {
+            if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) { break; }
+            cum += prob[j];
+            support = j + 1;
+            if (top_p_active && cum >= top_p_target) { break; }
+        }
+        if (support < 1) { support = 1; }
+        float ssum = 0.0f;
+        for (int j = 0; j < support; ++j) { ssum += prob[j]; }
+        const float inv = 1.0f / ssum;
+        for (int j = 0; j < support; ++j) { prob[j] *= inv; }
+        *n_support = support;
+    }
+}
+
 __device__ inline void sampling_normalize_support(const SamplingConfig& cfg, float* cand_val,
                                                   int* cand_idx, float* prob, int* n_support,
                                                   int n) {
-    const int tid = threadIdx.x;
-    if (tid == 0) {
-        while (n > 0 && !isfinite(cand_val[n - 1])) { --n; }
-        if (n == 0 || !isfinite(cand_val[0])) {
-            // The caller provides nonempty masks. Missing finite support is a model execution
-            // failure, not a distribution from which a placeholder token can be published.
-            asm volatile("trap;");
-        } else {
-            const float inv_temp = 1.0f / cfg.temperature;
-            const float m        = cand_val[0] * inv_temp;
-            float sum            = 0.0f;
-            for (int j = 0; j < n; ++j) {
-                const float e = __expf(cand_val[j] * inv_temp - m);
-                prob[j]       = e;
-                sum += e;
-            }
-            const float e0           = prob[0];
-            const float min_p_thresh = (cfg.min_p > 0.0f) ? cfg.min_p * e0 : -1.0f;
-            const bool top_p_active  = (cfg.top_p < 1.0f);
-            const float top_p_target = cfg.top_p * sum;
-            float cum                = 0.0f;
-            int support              = 0;
-            for (int j = 0; j < n; ++j) {
-                if (min_p_thresh >= 0.0f && prob[j] < min_p_thresh) { break; }
-                cum += prob[j];
-                support = j + 1;
-                if (top_p_active && cum >= top_p_target) { break; }
-            }
-            if (support < 1) { support = 1; }
-            float ssum = 0.0f;
-            for (int j = 0; j < support; ++j) { ssum += prob[j]; }
-            const float inv = 1.0f / ssum;
-            for (int j = 0; j < support; ++j) { prob[j] *= inv; }
-            *n_support = support;
-        }
-    }
+    if (threadIdx.x == 0) sampling_normalize_support_values(cfg, cand_val, prob, n_support, n);
     __syncthreads();
 }
 
 // All threads of the block must call. Small-column exact truncated support
 // builder used by unit tests and any <=256-token column. It sorts one shared
 // tile and then applies the same top-p/min-p renormalization as the large path.
-template <class S>
-__device__ inline void
-sampling_build_truncated_small(const __nv_bfloat16* logits, std::int64_t base, std::int32_t vocab,
-                               const SamplingConfig& cfg, float* tile_val, int* tile_idx,
-                               float* cand_val, int* cand_idx, float* prob, int* n_support,
-                               TokenRow overlay = {}, int overlay_len = 0) {
+template <class S, bool Probability = false>
+__device__ inline void sampling_build_truncated_small(
+    const __nv_bfloat16* logits, std::int64_t base, std::int32_t vocab, const SamplingConfig& cfg,
+    float* tile_val, int* tile_idx, float* cand_val, int* cand_idx, float* prob, int* n_support,
+    TokenRow overlay = {}, int overlay_len = 0, float* probability = nullptr) {
     const int tid = threadIdx.x;
     const int cap = sampling_candidate_cap(cfg, vocab);
+    SoftmaxMass mass;
     if (tid < S::kSamplerTileItems) {
         if (tid < vocab) {
             const float x = sampling_adjusted_logit(__bfloat162float(logits[base + tid]), tid, cfg,
                                                     overlay, overlay_len);
             tile_val[tid] = x;
             tile_idx[tid] = tid;
+            if constexpr (Probability) mass.add(x, cfg.temperature);
         } else {
             tile_val[tid] = -CUDART_INF_F;
             tile_idx[tid] = INT_MAX;
         }
+    }
+    if constexpr (Probability) {
+        mass = block_softmax_mass<S::kSamplerBlock>(mass, cfg.temperature);
+        if (tid == 0) *probability = 1.0f / mass.sum;
     }
     __syncthreads();
     sampling_sort_tile_desc<S>(tile_val, tile_idx);
@@ -333,11 +350,11 @@ sampling_build_truncated_small(const __nv_bfloat16* logits, std::int64_t base, s
 // Single-block fallback for large columns when the finite multi-block workspace
 // route cannot represent the launch. It still reads each vocab entry once and
 // keeps a bounded per-thread top-20, so it avoids a top_k*vocab global reread.
-__device__ inline void
-sampling_build_truncated_block_fast(const __nv_bfloat16* logits, std::int64_t base,
-                                    std::int32_t vocab, const SamplingConfig& cfg, float* merge_val,
-                                    int* merge_idx, float* cand_val, int* cand_idx, float* prob,
-                                    int* n_support, TokenRow overlay = {}, int overlay_len = 0) {
+template <int ProbabilityThreads = 0>
+__device__ inline void sampling_build_truncated_block_fast(
+    const __nv_bfloat16* logits, std::int64_t base, std::int32_t vocab, const SamplingConfig& cfg,
+    float* merge_val, int* merge_idx, float* cand_val, int* cand_idx, float* prob, int* n_support,
+    TokenRow overlay = {}, int overlay_len = 0, float* probability = nullptr) {
     const int tid = threadIdx.x;
     const int cap = sampling_candidate_cap(cfg, vocab); // always <= kSamplerFastCandidates
 
@@ -350,10 +367,16 @@ sampling_build_truncated_block_fast(const __nv_bfloat16* logits, std::int64_t ba
     }
 
     const int fast_cap = cap;
+    SoftmaxMass mass;
     for (int v = tid; v < vocab; v += blockDim.x) {
         const float x = sampling_adjusted_logit(__bfloat162float(logits[base + v]), v, cfg, overlay,
                                                 overlay_len);
         sampling_insert_candidate(local_val, local_idx, fast_cap, x, v);
+        if constexpr (ProbabilityThreads != 0) mass.add(x, cfg.temperature);
+    }
+    if constexpr (ProbabilityThreads != 0) {
+        mass = block_softmax_mass<ProbabilityThreads>(mass, cfg.temperature);
+        if (tid == 0) *probability = 1.0f / mass.sum;
     }
 
     for (int j = 0; j < kSamplerFastCandidates; ++j) {

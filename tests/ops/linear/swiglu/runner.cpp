@@ -7,6 +7,7 @@
 #include "core/device.h"
 #include "core/decode_graph.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/weight_input.h"
 #include "ops/linear_common.h"
 #include "ops/linear/weights.h"
 #include "ops/op_tester.h"
@@ -15,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -70,8 +72,11 @@ std::vector<std::uint16_t> make_activation(const Profile& profile, std::int32_t 
     // production staging or reduction behavior.
     const bool native_float_weight =
         profile.qtype == QType::NVFP4 || profile.qtype == QType::FP8_E4M3FN_ROW_BF16;
+    const bool local_float_weight = profile.qtype == QType::MXFP8 ||
+                                    profile.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
+                                    profile.qtype == QType::NVFP4_MUL;
     const float dense_scale =
-        profile.qtype == QType::BF16
+        profile.qtype == QType::BF16 || local_float_weight
             ? 2.0e-2F
             : (profile.qtype == QType::Q4_G64_FP16 ? 1.25e-4F
                                                    : (native_float_weight ? 1.0e-3F : 1.0e-5F));
@@ -86,7 +91,7 @@ std::vector<std::uint16_t> make_activation(const Profile& profile, std::int32_t 
 
     constexpr std::int32_t kNonzerosPerSparseToken = 4;
     const float sparse_scale =
-        profile.qtype == QType::BF16
+        profile.qtype == QType::BF16 || local_float_weight
             ? 5.0e-1F
             : (profile.qtype == QType::Q4_G64_FP16 ? 1.5e-2F
                                                    : (native_float_weight ? 2.0e-2F : 1.5e-3F));
@@ -241,8 +246,12 @@ static int run_profile(std::string_view label, const Profile& profile,
     }
     quantized_weight::PatternedWeightOptions weight_options;
     if (profile.qtype == QType::NVFP4) {
-        weight_options.weight_scale_divisor = 0.125F;
-        weight_options.input_scale_divisor  = 3.5F;
+        weight_options.weight_scale = 0.125F;
+        weight_options.input_scale  = 3.5F;
+    }
+    if (profile.qtype == QType::NVFP4_MUL) {
+        weight_options.weight_scale = 0.031713F;
+        weight_options.input_scale  = 0.01931F;
     }
     quantized_weight::PackedWeight host_weight =
         profile.qtype == QType::BF16
@@ -268,7 +277,17 @@ static int run_profile(std::string_view label, const Profile& profile,
     if (profile.volta_packed) pack_volta_weight(host_weight);
     test::GuardedDeviceBuffer device_weight(host_weight.payload.size());
     device_weight.copy_from_host(host_weight.payload.data(), host_weight.payload.size());
-    const Weight weight = host_weight.device_weight(device_weight.span());
+    Weight weight = host_weight.device_weight(device_weight.span());
+    if (profile.qtype == QType::NVFP4 && profile.policy == ops::LinearPolicy::A16Only) {
+        const std::array<std::uint64_t, 2> shape{std::uint64_t(profile.gate_up_rows),
+                                                 std::uint64_t(profile.input_rows)};
+        const WeightParent parent{weight_geometry(weight.qtype, weight.layout, shape),
+                                  weight.device,
+                                  static_cast<const std::byte*>(device_weight.data()),
+                                  std::span(&host_weight.weight.weight_scale, 1)};
+        const WeightView view{parent.geometry.shape, {{&parent, 0, parent.geometry.elements}}};
+        weight = ops::prepare_linear_weight({view, profile.policy, {}}).weight;
+    }
 
     test::GuardedDeviceBuffer device_activation(host_activation.size() * sizeof(std::uint16_t));
     device_activation.copy_from_host(host_activation.data(),
@@ -285,6 +304,7 @@ static int run_profile(std::string_view label, const Profile& profile,
                                              profile.qtype, profile.gate_up_rows,
                                              profile.input_rows, policy, 1, admitted_maximum);
     int failures                 = 0;
+    bool checked_workspace_alias = false;
     const auto run_case          = [&](const Invocation& call) {
         const auto tokens   = call.tokens;
         const auto replay   = call.graph;
@@ -299,8 +319,24 @@ static int run_profile(std::string_view label, const Profile& profile,
                                         policy, tokens, tokens);
         if (capacity > interval_capacity)
             throw std::runtime_error("SwiGLU interval capacity is insufficient");
-        GuardedDeviceBuffer scratch(capacity);
+        constexpr std::size_t prefix = 256;
+        GuardedDeviceBuffer scratch(prefix + capacity);
+        scratch.fill(0x5a);
         MemoryArena workspace(scratch.span());
+        if (tokens == 1 && !replay &&
+            (profile.qtype == QType::NVFP4 || profile.qtype == QType::FP8_E4M3FN_ROW_BF16)) {
+            for (const void* alias :
+                 std::array<const void*, 3>{x.data, weight.qdata, weight.scales}) {
+                auto invalid = destination;
+                invalid.data = const_cast<void*>(alias);
+                try {
+                    ops::linear_swiglu(x, weight, invalid, policy, workspace,
+                                                cuda_environment().default_execution);
+                    std::cerr << call.id << ": accepted aliased output\n";
+                    ++failures;
+                } catch (const std::invalid_argument&) {}
+            }
+        }
         if (call.form == CallForm::RejectA16Extent) {
             for (bool convenience : {false, true}) {
                 try {
@@ -331,10 +367,24 @@ static int run_profile(std::string_view label, const Profile& profile,
                                                   preserved.size());
         }
         workspace.reset();
+        (void)workspace.alloc_bytes(prefix, 1);
         workspace.reset_peak();
         const auto cuda =
             replay ? graph_context->execution_view() : cuda_environment().default_execution;
         const auto stream = cuda.stream();
+        if (profile.qtype == QType::MXFP8 && capacity && !checked_workspace_alias && !replay) {
+            checked_workspace_alias = true;
+            MemoryArena overlapping(device_activation.span());
+            try {
+                if (profile.clamp_limit > 0)
+                    ops::linear_swiglu(x, weight, destination, profile.clamp_limit, policy,
+                                                overlapping, cuda);
+                else
+                    ops::linear_swiglu(x, weight, destination, policy, overlapping, cuda);
+                ++failures;
+            } catch (const std::invalid_argument&) {}
+            if (overlapping.used() != 0) ++failures;
+        }
         const auto launch = [&] {
             if (profile.clamp_limit > 0)
                 ops::linear_swiglu(x, weight, destination, profile.clamp_limit, policy, workspace,
@@ -369,7 +419,7 @@ static int run_profile(std::string_view label, const Profile& profile,
                 const auto exact = ops::linear_swiglu_workspace_capacity_bytes(
                     profile.qtype, profile.gate_up_rows, profile.input_rows, policy, tokens,
                     tokens);
-                if (workspace.used() != 0 || workspace.peak_used() != exact) {
+                if (workspace.used() != prefix || workspace.peak_used() != prefix + exact) {
                     std::cerr << label_case << ": exact workspace query/execution mismatch\n";
                     ++failures;
                 }
@@ -378,6 +428,20 @@ static int run_profile(std::string_view label, const Profile& profile,
                 const auto actual = read_bf16_output(output, elements);
                 failures += compare_output(label_case, actual, expected.data(), profile.policy,
                                                     profile.clamp_limit > 0);
+                const std::vector<std::byte> prefix_bytes(prefix, std::byte{0x5a});
+                failures += linear_common::verify_preserved(scratch.data(), prefix_bytes,
+                                                            label_case + " arena prefix");
+                if (!replay && profile.qtype == QType::NVFP4 &&
+                    profile.policy == ops::LinearPolicy::A16Only && profile.clamp_limit == 0) {
+                    auto calibrated        = weight;
+                    calibrated.input_scale = 19.0F;
+                    ops::linear_swiglu(x, calibrated, destination, policy, workspace, cuda);
+                    test::cuda_check(cudaStreamSynchronize(stream), "A16 input scale invariance");
+                    if (read_bf16_output(output, elements) != actual) {
+                        std::cerr << label_case << ": A16 depends on activation calibration\n";
+                        ++failures;
+                    }
+                }
                 if (replay)
                     failures += verify_unchanged(label_case + " input", device_activation,
                                                           input_bits.data(),
@@ -478,9 +542,9 @@ void add_profile(Suite& suite, const Profile& profile, std::span<const std::int3
     for (int t : graphs) calls.push_back({t, true});
     if (profile.policy == ops::LinearPolicy::A16Only) {
         if (profile.clamp_limit == 0)
-            calls.push_back({profile.qtype == QType::NVFP4 ? 16 : tokens.front(), false,
-                             CallForm::Convenience});
-        if (profile.qtype == QType::NVFP4) calls.push_back({17, false, CallForm::RejectA16Extent});
+            calls.push_back({tokens.back(), false, CallForm::Convenience});
+        if (profile.qtype == QType::NVFP4 && profile.gate_up_rows == 12288)
+            calls.push_back({17, false, CallForm::RejectA16Extent});
     }
     std::vector<linear_suite::Case> cases;
     for (auto& call : calls) {

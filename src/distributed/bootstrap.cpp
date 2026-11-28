@@ -25,13 +25,6 @@ Deadline deadline(std::uint32_t ms) {
     return std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
 }
 
-wire::Bytes group_payload(GroupId group, std::span<const std::byte> id = {}) {
-    wire::Encoder out;
-    out.u32(group);
-    out.bytes(id);
-    return std::move(out).take();
-}
-
 template <class Sender>
 void send(Sender& transport, std::uint64_t epoch, std::span<const RankId> ranks, wire::Kind kind,
           wire::Bytes payload = {}) {
@@ -115,8 +108,10 @@ struct ExecutionGroup::Impl {
                 throw std::runtime_error(context(incoming.peer) + ": stale execution epoch");
             if (message.kind == wire::Kind::Failed) {
                 const auto report = decode_failure(message.payload);
-                if (primary_error.empty())
+                if (primary_error.empty()) {
                     primary_error = context(incoming.peer, report.startup) + ": " + report.reason;
+                    device_allocation_failure = report.device_allocation;
+                }
             } else if (message.kind == wire::Kind::StartupProgress) {
                 publish(incoming.peer, message.payload);
             } else {
@@ -133,7 +128,7 @@ struct ExecutionGroup::Impl {
     }
 
     void progress() {
-        if (!primary_error.empty()) throw std::runtime_error(primary_error);
+        if (!primary_error.empty()) raise_failure();
         drain();
         for (auto& process : processes) {
             try {
@@ -169,7 +164,12 @@ struct ExecutionGroup::Impl {
             }
             if (primary_error.empty()) primary_error = transport.failure();
         }
-        if (!primary_error.empty()) throw std::runtime_error(primary_error);
+        if (!primary_error.empty()) raise_failure();
+    }
+
+    [[noreturn]] void raise_failure() const {
+        if (device_allocation_failure) throw RankDeviceAllocationError(primary_error);
+        throw std::runtime_error(primary_error);
     }
 
     std::optional<IncomingMessage> poll() {
@@ -209,7 +209,9 @@ struct ExecutionGroup::Impl {
                 std::this_thread::yield();
                 continue;
             }
-            if (closing && event->message.kind == wire::Kind::Progress) continue;
+            if (closing && (event->message.kind == wire::Kind::Progress ||
+                            event->message.kind == wire::Kind::Observation))
+                continue;
             if (event->message.kind != kind || !pending.erase(event->peer))
                 throw std::runtime_error(
                     "rank " + std::to_string(event->peer) + " returned message " +
@@ -283,30 +285,6 @@ struct ExecutionGroup::Impl {
         wire::encode(encoded, topology);
         send(*this, epoch, ranks, wire::Kind::Topology, std::move(encoded).take());
         await(ranks, wire::Kind::Prepared, deadline(options.connect_timeout_ms));
-        for (const auto& group : topology.groups) {
-            wire::Bytes id;
-            if (group.members.size() > 1) {
-                const std::array root{group.members.front()};
-                send(*this, epoch, root, wire::Kind::GroupId, group_payload(group.id));
-                auto messages =
-                    await(root, wire::Kind::GroupId, deadline(options.connect_timeout_ms));
-                wire::Decoder input(messages.front().message.payload);
-                if (input.u32() != group.id)
-                    throw std::runtime_error("NCCL ID belongs to another group");
-                const auto bytes = input.bytes();
-                id.assign(bytes.begin(), bytes.end());
-                input.finish();
-            }
-            send(*this, epoch, group.members, wire::Kind::Enter, group_payload(group.id, id));
-            auto messages =
-                await(group.members, wire::Kind::Connected, deadline(options.connect_timeout_ms));
-            for (const auto& message : messages) {
-                wire::Decoder input(message.message.payload);
-                if (input.u32() != group.id)
-                    throw std::runtime_error("worker connected the wrong group");
-                input.finish();
-            }
-        }
         send(*this, epoch, ranks, wire::Kind::Connected);
     }
 
@@ -353,6 +331,7 @@ struct ExecutionGroup::Impl {
     std::map<RankId, PeerState> peers;
     std::deque<IncomingMessage> inbox;
     std::string primary_error;
+    bool device_allocation_failure = false;
     bool io_started = false, closing = false, closed = false;
 };
 
@@ -366,7 +345,15 @@ ExecutionGroup::ExecutionGroup(DeploymentOptions options, ExecutionTopology topo
 
 ExecutionGroup::~ExecutionGroup() = default;
 
-const TransportLimits& ExecutionGroup::limits() const noexcept { return impl_->transport.limits(); }
+void ExecutionGroup::reserve_control_capacity(const TransportLimits& limits) {
+    impl_->transport.reserve_capacity(limits);
+}
+
+TransportLimits ExecutionGroup::limits() const { return impl_->transport.limits(); }
+
+void WorkerConnection::reserve_control_capacity(const TransportLimits& limits) {
+    transport_->reserve_capacity(limits);
+}
 
 bool ExecutionGroup::try_send(std::span<const OutgoingMessage> messages, Traffic traffic) {
     return impl_->try_send(messages, traffic);
@@ -462,33 +449,11 @@ WorkerConnection::WorkerConnection(WorkerBootstrap bootstrap)
             memory_origin_ = device_memory_snapshot(device_->device());
             phase.complete();
         }
-        communication_ =
-            std::make_unique<CommunicationContext>(*device_, transport_->failure_signal());
+        communication_ = std::make_unique<CommunicationContext>(*device_, topology_, rank.rank,
+                                                                transport_->failure_signal());
         send(wire::Kind::Prepared);
-        for (;;) {
-            auto message = wait();
-            if (message.kind == wire::Kind::Connected) break;
-            if (message.kind != wire::Kind::GroupId && message.kind != wire::Kind::Enter)
-                throw std::runtime_error("unexpected communicator preparation command");
-            wire::Decoder data(message.payload);
-            const auto id     = data.u32();
-            const auto unique = data.bytes();
-            data.finish();
-            const auto& group = topology_.group(id);
-            if (message.kind == wire::Kind::GroupId) {
-                if (group.members.front() != rank.rank || !unique.empty())
-                    throw std::runtime_error("invalid NCCL unique ID request");
-                send(wire::Kind::GroupId, group_payload(id, CommunicationContext::unique_id()));
-            } else {
-                StartupPhaseScope phase(observer, StartupPhase::CommunicationInitialize);
-                communication_->connect(group, rank.rank, unique,
-                                        deadline(bootstrap_.connect_timeout_ms));
-                phase.complete();
-                wire::Encoder response;
-                response.u32(id);
-                send(wire::Kind::Connected, std::move(response).take());
-            }
-        }
+        if (wait().kind != wire::Kind::Connected)
+            throw std::runtime_error("expected execution group connection completion");
     } catch (const std::exception& e) {
         fail(e.what());
         throw;
@@ -556,12 +521,12 @@ void WorkerConnection::shutdown() {
     closed_ = true;
 }
 
-void WorkerConnection::fail(std::string_view message) noexcept {
+void WorkerConnection::fail(std::string_view message, bool device_allocation) noexcept {
     if (closed_) return;
     if (communication_) communication_->request_stop();
     try {
         send(wire::Kind::Failed,
-             encode_failure({std::string(message), startup_.failure_context()}));
+             encode_failure({std::string(message), startup_.failure_context(), device_allocation}));
         const auto until = deadline(1000);
         while (transport_->sending() && transport_->failure().empty() &&
                std::chrono::steady_clock::now() < until)

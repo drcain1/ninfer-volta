@@ -1,7 +1,10 @@
 #pragma once
 
 #include "core/kda_replay_records.h"
+#include "models/common/parallel.h"
+#include "ninfer/ops/ragged.h"
 
+#include <array>
 #include <optional>
 #include <variant>
 
@@ -15,7 +18,7 @@ struct AttentionBatchView {
 
 struct BatchView {
     std::int32_t tokens, rows;
-    Tensor ids, positions, valid_columns, source_offsets, destination_offsets;
+    Tensor ids, positions, valid_columns, source_offsets, destination_offsets, live_rows;
     AttentionBatchView attention;
     // Sequence execution has one owner and broadcasts its attention result. Decode uses
     // the fixed local capacity and an equal-size gather, independent of live owner counts.
@@ -26,12 +29,18 @@ struct SequenceUpdate {
     std::int64_t source, destination;
 };
 
+struct PackedPrefillUpdate {
+    ops::RaggedSequenceView ragged;
+    std::array<IndexRange, 2> owner_tokens;
+    ops::RaggedSequenceView local_mla_ragged;
+};
+
 struct StepUpdate {};
 
 struct RecordWindow {
     const KdaReplayRecords& kda;
 };
 
-using StateUpdate = std::variant<SequenceUpdate, StepUpdate, RecordWindow>;
+using StateUpdate = std::variant<SequenceUpdate, StepUpdate, RecordWindow, PackedPrefillUpdate>;
 
 } // namespace ninfer::models::glm5next::execution

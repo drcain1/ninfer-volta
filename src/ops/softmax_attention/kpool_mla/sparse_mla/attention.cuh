@@ -41,10 +41,19 @@ struct MlaAttentionStorage {
 // gathered pool serves QK and PV, and is reused across all head groups in the CTA.
 // Independent head groups double-buffer P as well as KV; completion barriers let
 // one group begin its next QK while another finishes PV on the preceding tile.
+#ifdef NINFER_KPOOL_PACKED
+#    define NINFER_MLA_KERNEL(name)      packed_##name
+#    define NINFER_MLA_ARGUMENTS         PackedSparseMlaArguments
+#    define NINFER_MLA_SEGMENT(a, local) ((a).segment(local))
+#else
+#    define NINFER_MLA_KERNEL(name)      name
+#    define NINFER_MLA_ARGUMENTS         SparseMlaArguments
+#    define NINFER_MLA_SEGMENT(a, local) (((a).begin + (local)) / (a).tokens)
+#endif
 template <int Tokens, int HeadGroups, bool IndependentHeads>
-__global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_kernel(
-    const __grid_constant__ SparseMlaArguments a, const __grid_constant__ CUtensorMap map) {
-    if (a.direct) return;
+__global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void NINFER_MLA_KERNEL(
+    mla_attention_kernel)(const __grid_constant__ NINFER_MLA_ARGUMENTS a,
+                          const __grid_constant__ CUtensorMap map) {
     constexpr int Parts = 2, Stages = 2;
     constexpr int Threads = 32 * Parts * HeadGroups;
     const int local = blockIdx.x / (4 / HeadGroups), split = blockIdx.y;
@@ -53,27 +62,40 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
     const int first_head = head_base + group * 16;
     const auto work      = a.work(local);
     if (!work.size) return;
-    const int tiles  = (work.size + Tokens - 1) / Tokens;
-    const int splits = min(a.splits, tiles);
+    const int tiles         = (work.size + Tokens - 1) / Tokens;
+    const int layout_splits = a.execution_splits();
+    const int splits        = min(layout_splits, tiles);
     if (split >= splits) return;
     const int start = split * tiles / splits * Tokens;
     const int stop  = min(work.size, (split + 1) * tiles / splits * Tokens);
     const int tid = threadIdx.x, lane = tid % 32, part = tid / 32 % Parts;
     const int row = lane / 4, col = lane % 4;
     const auto* table =
-        a.tables + std::int64_t(a.table_rows[(a.begin + local) / a.tokens]) * a.table_stride;
+        a.tables + std::int64_t(a.table_rows[NINFER_MLA_SEGMENT(a, local)]) * a.table_stride;
     if (work.size == 1) {
         // No complete pool was selected. The only member of J is the first token
         // of the incomplete tail, so u=c independently of query and U_K.
+#ifdef NINFER_KPOOL_PACKED
+        // The latent is shared by every head. Publish it once for the value map.
+        if (head_base != 0) return;
+#endif
         const int token   = work.end - 1;
         const auto* value = reinterpret_cast<const __nv_bfloat16*>(
                                 reinterpret_cast<const char*>(a.latent) + table[token / 64]) +
                             (token % 64) * 512;
+#ifdef NINFER_KPOOL_PACKED
+        for (int i = tid; i < 256; i += Threads) {
+            const int head = 0, d = i * 2;
+            const auto pair = *reinterpret_cast<const __nv_bfloat162*>(value + d);
+            *reinterpret_cast<__nv_bfloat162*>(a.mapped + (local * 64 + head) * 512 + d) = pair;
+        }
+#else
         for (int i = tid; i < 16 * HeadGroups * 256; i += Threads) {
             const int head = head_base + i / 256, d = (i % 256) * 2;
             const auto pair = *reinterpret_cast<const __nv_bfloat162*>(value + d);
             *reinterpret_cast<__nv_bfloat162*>(a.mapped + (local * 64 + head) * 512 + d) = pair;
         }
+#endif
         return;
     }
     extern __shared__ __align__(1024) unsigned char partitioned_shared[];
@@ -304,8 +326,8 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
                 if (splits == 1)
                     s.alpha[0][group * 16 + row + j * 8] = __frcp_rn(state[j].sum);
                 else {
-                    const auto i     = a.partial(local, split, first_head + row + j * 8);
-                    a.maximum[i]     = state[j].maximum * scale;
+                    const auto i = a.partial(local, split, first_head + row + j * 8, layout_splits);
+                    a.maximum[i] = state[j].maximum * scale;
                     a.denominator[i] = state[j].sum;
                 }
             }
@@ -322,27 +344,30 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
                 *reinterpret_cast<unsigned*>(a.mapped + (local * 64 + h) * 512 + d) =
                     common::pack_bf16x2(acc[n][2 * j] * inv, acc[n][2 * j + 1] * inv);
             else
-                *reinterpret_cast<float2*>(a.numerator + a.partial(local, split, h) * 512 + d) =
+                *reinterpret_cast<float2*>(a.numerator +
+                                           a.partial(local, split, h, layout_splits) * 512 + d) =
                     make_float2(acc[n][2 * j], acc[n][2 * j + 1]);
         }
     }
 }
 
-__global__
-__launch_bounds__(256) void mla_merge_kernel(const __grid_constant__ SparseMlaArguments a) {
+__global__ __launch_bounds__(256) void NINFER_MLA_KERNEL(mla_merge_kernel)(
+    const __grid_constant__ NINFER_MLA_ARGUMENTS a) {
     if (a.splits == 1) return;
     const int local = blockIdx.x / 64, head = blockIdx.x % 64, tid = threadIdx.x;
     const auto work = a.work(local);
     if (!work.size) return;
-    const int splits = min(a.splits, (work.size + a.tile - 1) / a.tile);
+    const int layout_splits = a.execution_splits();
+    const int splits        = min(layout_splits, (work.size + a.tile - 1) / a.tile);
     if (splits == 1) return;
     __shared__ float weights[32], denominator;
     if (tid < 32) {
-        float maximum = tid < splits ? a.maximum[a.partial(local, tid, head)] : -CUDART_INF_F;
-        maximum       = common::warp_max(maximum);
-        float sum     = 0;
+        float maximum =
+            tid < splits ? a.maximum[a.partial(local, tid, head, layout_splits)] : -CUDART_INF_F;
+        maximum   = common::warp_max(maximum);
+        float sum = 0;
         if (tid < splits) {
-            const auto i = a.partial(local, tid, head);
+            const auto i = a.partial(local, tid, head, layout_splits);
             weights[tid] = common::exp2_approx_ftz(a.maximum[i] - maximum);
             sum          = weights[tid] * a.denominator[i];
         }
@@ -353,7 +378,7 @@ __launch_bounds__(256) void mla_merge_kernel(const __grid_constant__ SparseMlaAr
     float x = 0, y = 0;
     for (int s = 0; s < splits; ++s) {
         const auto value = *reinterpret_cast<const float2*>(
-            a.numerator + a.partial(local, s, head) * 512 + tid * 2);
+            a.numerator + a.partial(local, s, head, layout_splits) * 512 + tid * 2);
         x += weights[s] * value.x;
         y += weights[s] * value.y;
     }
@@ -361,4 +386,8 @@ __launch_bounds__(256) void mla_merge_kernel(const __grid_constant__ SparseMlaAr
     *reinterpret_cast<unsigned*>(a.mapped + (local * 64 + head) * 512 + tid * 2) =
         common::pack_bf16x2(x * inv, y * inv);
 }
+
+#undef NINFER_MLA_SEGMENT
+#undef NINFER_MLA_ARGUMENTS
+#undef NINFER_MLA_KERNEL
 } // namespace ninfer::ops::detail::kpool

@@ -295,8 +295,8 @@ private:
                   std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 16),
                   std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 2)};
         for (std::int32_t group = 0; group < groups_; ++group) {
-            const std::uint16_t scale =
-                f32_to_f16(0.0013f + 0.00037f * static_cast<float>((id + group * 3) % 11));
+            const float magnitude = 0.0013f + 0.00037f * static_cast<float>((id + group * 3) % 11);
+            const std::uint16_t scale = f32_to_f16((group & 1) ? -magnitude : magnitude);
             store_u16_le(row.scales, static_cast<std::size_t>(group) * 2, scale);
             for (std::int32_t lane = 0; lane < kQ6Group; ++lane) {
                 int code = ((id % 61 + group * 17 + lane * 11) & 63) - 32;
@@ -413,15 +413,16 @@ private:
         Q8Row row{id, std::vector<std::uint8_t>(d_),
                   std::vector<std::uint8_t>(static_cast<std::size_t>(groups_) * 2)};
         for (std::int32_t group = 0; group < groups_; ++group) {
-            const std::uint16_t scale =
-                id == kDFlash2MaskToken && group == 0 ? std::uint16_t{0x3c04}
-                : id == kDFlash2MaskToken && group == 1
-                    ? std::uint16_t{1}
-                    : f32_to_f16(0.00091f + 0.00023f * static_cast<float>((id + group * 5) % 13));
+            const float magnitude = 0.00091f + 0.00023f * static_cast<float>((id + group * 5) % 13);
+            const std::uint16_t scale = id == kDFlash2MaskToken && group == 0
+                                            ? std::uint16_t{0x3c04}
+                                        : id == kDFlash2MaskToken && group == 1
+                                            ? std::uint16_t{0x8001}
+                                            : f32_to_f16((group & 1) ? -magnitude : magnitude);
             store_u16_le(row.scales, static_cast<std::size_t>(group) * 2, scale);
             for (std::int32_t lane = 0; lane < kQ8Group; ++lane) {
-                int code = ((id % 251 + group * 29 + lane * 17) % 255) - 127;
-                if (lane == 0) code = -127;
+                int code = ((id % 251 + group * 29 + lane * 17) & 255) - 128;
+                if (lane == 0) code = -128;
                 if (lane == 1) code = 127;
                 if (lane == 2) code = 0;
                 if (lane == 3) code = -1;
@@ -627,6 +628,47 @@ int validate_fp8(Fp8Table& table) {
     return failures;
 }
 
+int test_dense_glm_mask() {
+    constexpr int rows = 154880, hidden = 4096;
+    const std::vector<int> ids{0, 77439, 77440, 154855, 154856, 154879, 154856, 12345};
+    GuardedDeviceBuffer table(std::size_t(rows) * hidden * 2), output(ids.size() * hidden * 2);
+    table.fill(0xff);
+    output.fill(0x7d);
+    std::vector<std::uint16_t> expected(ids.size() * hidden), row(hidden);
+    for (std::size_t t = 0; t < ids.size(); ++t) {
+        for (int d = 0; d < hidden; ++d)
+            row[d] =
+                std::uint16_t(std::uint32_t(ids[t]) * 1664525U + std::uint32_t(d) * 1013904223U);
+        table.copy_from_host(row.data(), hidden * 2, std::size_t(ids[t]) * hidden * 2);
+        std::copy(row.begin(), row.end(), expected.begin() + t * hidden);
+    }
+    auto db = to_device(ids);
+    Tensor input(db.span(), DType::I32, {int(ids.size())}),
+        out(output.span(), DType::BF16, {hidden, int(ids.size())});
+    Weight w{};
+    w.qtype         = QType::BF16;
+    w.layout        = QuantLayout::Contiguous;
+    w.device        = table.device();
+    w.payload       = table.data();
+    w.qdata         = table.data();
+    w.payload_bytes = table.bytes();
+    w.ndim          = 2;
+    w.shape[0] = w.padded_shape[0] = w.n = rows;
+    w.shape[1] = w.padded_shape[1] = w.k = hidden;
+    auto e                               = cuda_environment().context.execution_view();
+    cuda_synchronize();
+    DecodeGraphDefinition definition;
+    definition.capture(e.stream(), [&] { ops::embedding(input, w, out, e); });
+    DecodeGraphExecutable graph;
+    graph.instantiate(definition);
+    graph.launch(e.stream());
+    cuda_synchronize(e.stream());
+    return verify_exact("GLM physical embedding and mask rows",
+                        from_device<std::uint16_t>(output.data(), expected.size()), expected) +
+           table.verify_guards("GLM embedding table") +
+           output.verify_guards("GLM embedding output");
+}
+
 int test_dense(int dimension = kDenseD, int tokens = 7, int offset = 0, bool graph = false) {
     std::vector<std::uint16_t> table(static_cast<std::size_t>(kDenseRows) * dimension);
     for (std::int32_t row = 0; row < kDenseRows; ++row) {
@@ -732,6 +774,9 @@ void add_quantized_cases(OpSuite& suite, std::string format, int width, bool rep
 } // namespace
 
 void add_embedding_cases(ninfer::test::OpSuite& suite) {
+    suite.add("embedding/bf16/glm_mask_domain", test_dense_glm_mask,
+              {{"format", "bf16"}, {"execution", "graph"}});
+
     suite.add("embedding/bf16/rows", [] { return test_dense(); },
               {{"format", "bf16"}, {"execution", "eager"}});
     for (int tokens : {1, 48, 257})
@@ -739,6 +784,12 @@ void add_embedding_cases(ninfer::test::OpSuite& suite) {
                   [=] { return test_dense(2560, tokens, 0, tokens == 48); },
                   {{"format", "bf16"}, {"execution", tokens == 48 ? "graph" : "eager"}});
     suite.add("embedding/bf16/d2560/unaligned", [] { return test_dense(2560, 9, 1); },
+              {{"format", "bf16"}, {"execution", "eager"}});
+    for (int tokens : {1, 8, 17, 128, 257, 4097})
+        suite.add("embedding/bf16/d4096/t" + std::to_string(tokens),
+                  [=] { return test_dense(4096, tokens, 0, tokens == 17); },
+                  {{"format", "bf16"}, {"execution", tokens == 17 ? "graph" : "eager"}});
+    suite.add("embedding/bf16/d4096/unaligned", [] { return test_dense(4096, 9, 1); },
               {{"format", "bf16"}, {"execution", "eager"}});
     add_quantized_cases<Q6Table>(suite, "q6", kQ6D, true, {{1}, {7}, {128}},
                                  [] { return Q6Table{}; });

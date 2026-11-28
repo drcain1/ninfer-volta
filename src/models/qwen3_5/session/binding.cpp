@@ -1,5 +1,5 @@
-#include "models/common/qwen/vision/control.h"
 #include "models/qwen3_5/session/internal.h"
+#include "models/common/qwen/vision/control.h"
 #include "models/common/context/work.h"
 
 #include <algorithm>
@@ -25,7 +25,6 @@ void SessionImpl::initialize_captures(RequestControl& request, std::uint32_t fro
 void SessionImpl::initialize_prefill(RequestControl& request, std::uint32_t base) {
     const auto& plan = *request.base;
     auto& staged     = request.prefill.emplace();
-    staged.prompt    = *plan.prompt;
     staged.base = staged.cursor = base;
     staged.prompt_tokens        = plan.summary.prompt_tokens;
     staged.reuse                = base ? PrefixReusePath::Checkpoint : PrefixReusePath::Root;
@@ -56,10 +55,12 @@ BindingPlan SessionImpl::plan_binding(const RequestBasePlan& base, runtime::Lane
     transaction.backend_frontier = source ? checkpoint(*source).backend_frontier() : 0;
     transaction.source_tail_hidden =
         source && checkpoint(*source).continuation().metadata.tail_hidden_valid;
-    transaction.resume_snapshot = resume && source && actual->reused_tokens == resume->frontier();
-    transaction.take_private    = candidate.take_private;
-    transaction.carried_points  = actual->private_points;
-    transaction.state_action    = actual->state_action;
+    // Root at frontier zero already covers a request paused before its first chunk.
+    // Only missing committed history requires replay; a snapshot is not required.
+    transaction.resume_without_replay = resume && actual->reused_tokens == resume->frontier();
+    transaction.take_private          = candidate.take_private;
+    transaction.carried_points        = actual->private_points;
+    transaction.state_action          = actual->state_action;
     if (source) {
         if (actual->state_action == StateBindingAction::Move)
             std::erase(transaction.carried_points, *source);
@@ -71,7 +72,7 @@ BindingPlan SessionImpl::plan_binding(const RequestBasePlan& base, runtime::Lane
     UnitDemand first;
     if (!resume)
         first = prefill_unit(base.summary().prompt_tokens, transaction.reuse_frontier);
-    else if (!transaction.resume_snapshot) {
+    else if (!transaction.resume_without_replay) {
         first                  = {.kind = ExecutionUnitKind::Replay,
                                   .main_frontier =
                                       std::min(transaction.reuse_frontier + prefill_chunk, resume->frontier())};
@@ -185,24 +186,21 @@ BindingReservation SessionImpl::start_binding(const RequestBasePlan& base, runti
     SequenceState prepared_state;
     if (!resume) {
         initialize_prefill(prepared, transaction.reuse_frontier);
-        prepared_state.ledger = base.impl_->prompt->token_ids;
-        prepared_state.prefix_identity.assign(*base.impl_->prompt);
-        prepared_state.prefix_digests = base.impl_->prefix_digests;
-        const auto tokens =
-            std::size_t(base.summary().prompt_tokens) + base.summary().effective_output_tokens;
-        prepared_state.ledger.reserve(tokens);
-        prepared_state.prefix_identity.reserve(tokens);
-        prepared_state.prefix_digests.reserve(tokens);
+        prepared_state.ledger = context::RequestLedger(base.impl_->prompt->token_ids);
+        prepared_state.ledger.reserve_output(base.summary().effective_output_tokens);
         prepared.publish_continuation = base.summary().publish_continuation;
         prepared.sampling_host        = base.impl_->sampling;
-        prepared.speculative_stats    = {
-               .backend                = speculative_backend,
-               .enabled                = speculative_backend != SpeculativeBackend::None,
-               .draft_window           = draft_window,
-               .attempted_per_position = std::vector<std::uint64_t>(draft_window, 0),
-               .accepted_per_position  = std::vector<std::uint64_t>(draft_window, 0),
+        prepared.speculative_stats = {
+            .backend                = speculative_backend,
+            .enabled                = speculative_backend != SpeculativeBackend::None,
+            .draft_window           = draft_window,
+            .attempted_per_position = std::vector<std::uint64_t>(draft_window, 0),
+            .accepted_per_position  = std::vector<std::uint64_t>(draft_window, 0),
         };
     }
+    prepared_state.prefix = context::PrefixBuilder(
+        prefixes, base.impl_->prefix_identity_tag,
+        source ? checkpoint(*source).snapshot.input_prefix() : context::PrefixRef{});
     prepared.lifecycle = Lifecycle::Binding;
     for (auto point : candidate.retired_points) {
         if (!release_checkpoint(point))
@@ -223,6 +221,7 @@ BindingReservation SessionImpl::start_binding(const RequestBasePlan& base, runti
                                   : SequenceHandle{next_sequence++, executor().epoch().value};
     if (++lane_epochs[lane] == 0) ++lane_epochs[lane];
     sequences[lane].residency = {{lane}, lane_epochs[lane]};
+    resident_sequences.emplace(sequences[lane].id.value, lane);
     context_operation_->reservation.emplace(std::move(*execution_reservation));
     auto& tx        = std::get<BindOperation>(context_operation_->action);
     auto& migration = context_operation_->transaction;
@@ -294,9 +293,7 @@ BindingReservation SessionImpl::start_binding(const RequestBasePlan& base, runti
             const auto& ledger = resume->impl_->sequence.ledger;
             if (ledger.size() < base.summary().prompt_tokens)
                 throw std::logic_error("sampling restore has no complete generated ledger");
-            binding.counts = count_builder.build(
-                std::span<const TokenId>(ledger).subspan(base.summary().prompt_tokens),
-                plan.profile->public_tokens);
+            binding.counts = count_builder.build(ledger.generated(), plan.profile->public_tokens);
         }
         work.bindings.push_back(std::move(binding));
         (void)submit_context(*context_operation_, std::move(work));
@@ -314,14 +311,18 @@ void SessionImpl::install_binding(BindOperation& tx) {
         auto& saved           = *tx.resume->impl_;
         request               = std::move(saved.control);
         const auto residency  = state.residency;
+        auto prefix           = std::move(state.prefix);
         state                 = std::move(saved.sequence);
+        state.prefix          = std::move(prefix);
         state.lane            = tx.lane;
         state.residency       = residency;
         const auto rope_delta = state.continuation.metadata.rope_delta;
         state.continuation.metadata =
             tx.source ? checkpoint(*tx.source).continuation().metadata : ContinuationMetadata{};
         state.continuation.metadata.rope_delta = rope_delta;
-        if (!tx.resume_snapshot) {
+        if (!tx.resume_without_replay) {
+            if (tx.reuse_frontier >= saved.frontier)
+                throw std::logic_error("replay binding has no missing committed history");
             request.resume_lifecycle                            = request.lifecycle;
             request.lifecycle                                   = Lifecycle::Replaying;
             request.replay_target                               = saved.frontier;
@@ -349,6 +350,16 @@ void SessionImpl::install_binding(BindOperation& tx) {
 
 void SessionImpl::complete_binding(BindOperation& tx, context::ContextTransaction& migration,
                                    ContextProgress& out) {
+    if (tx.resume) {
+        out.recovery = {
+            .route           = !tx.resume_without_replay ? GenerationRecoveryRoute::Replay
+                               : tx.source               ? GenerationRecoveryRoute::Snapshot
+                                                         : GenerationRecoveryRoute::Direct,
+            .begin_frontier  = tx.reuse_frontier,
+            .frontier        = tx.reuse_frontier,
+            .target_frontier = tx.resume->frontier(),
+        };
+    }
     install_binding(tx);
     auto& state = sequences[tx.lane];
     const auto source_image =
@@ -396,7 +407,6 @@ void SessionImpl::complete_binding(BindOperation& tx, context::ContextTransactio
     out.retired_checkpoints = std::move(tx.retired_points);
     out.sequence            = sequence_handle(tx.lane);
     out.residency           = state.residency;
-    out.replaying           = requests[tx.lane].lifecycle == Lifecycle::Replaying;
 }
 
 } // namespace ninfer::models::qwen3_5::detail

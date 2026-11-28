@@ -2,12 +2,13 @@
 
 #include "core/buffer.h"
 #include "core/layout.h"
+#include "ninfer/ops/ragged.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/types.h"
 
-#include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace ninfer::models::qwen3_5 {
 
@@ -24,42 +25,95 @@ struct FrameSpec {
     std::uint32_t control_token_limit = 0;
 };
 
-// Arrays are compact-row indexed. Tensor views bind only the current exact-B prefix.
-struct FrameIngress {
-    std::array<TokenId, kMaximumConcurrency> anchors{};
-    std::array<std::int32_t, kMaximumConcurrency> frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> backend_frontiers{};
-    std::array<std::int32_t, kMaximumConcurrency> extents{};
-    std::array<std::int32_t, kMaximumConcurrency> valid_columns{};
-    std::array<std::int32_t, kMaximumConcurrency> proposal_valid_columns{};
-    std::array<std::int32_t, kMaximumConcurrency> budgets{};
-    std::array<std::int32_t, kMaximumConcurrency> main_table_rows{};
-    std::array<std::int32_t, kMaximumConcurrency> backend_table_rows{};
-    std::array<std::int64_t, kMaximumConcurrency> state_source_offsets{};
-    std::array<std::int64_t, kMaximumConcurrency> state_destination_offsets{};
-    std::array<std::int32_t, kMaximumConcurrency> residency_slots{};
-    std::array<std::int32_t, kMaximumConcurrency> rope_deltas{};
-    std::array<ops::SamplingConfig, kMaximumConcurrency> sampling{};
-    std::array<std::int32_t, kMaximumConcurrency> sampling_positions{}, history_skip{};
-    std::array<std::int32_t, 3 * kMaximumConcurrency> previous_rope{};
-    std::array<std::int32_t, 16 * kMaximumConcurrency> decode_positions{};
-    std::array<std::int32_t, 48 * kMaximumConcurrency> decode_rope{};
-    std::array<std::int32_t, 5 * kMaximumConcurrency> step_positions{}, step_valid{};
-    std::array<std::int32_t, 15 * kMaximumConcurrency> step_rope{};
+struct FrameIngressLayout {
+    TensorRegion live_rows;
+    TensorRegion anchors;
+    TensorRegion frontiers;
+    TensorRegion backend_frontiers;
+    TensorRegion extents;
+    TensorRegion valid_columns;
+    TensorRegion proposal_valid_columns, proposal_live_rows;
+    TensorRegion main_table_rows;
+    TensorRegion backend_table_rows;
+    TensorRegion residency_slots;
+    TensorRegion rope_deltas;
+    TensorRegion sampling_positions;
+    TensorRegion history_skip;
+    TensorRegion previous_rope;
+    TensorRegion decode_positions;
+    TensorRegion decode_rope;
+    TensorRegion step_positions;
+    TensorRegion step_valid;
+    TensorRegion step_rope;
+    TensorRegion state_source_offsets;
+    TensorRegion state_destination_offsets;
+    LayoutRegion sampling;
+    std::size_t bytes = 0;
 };
 
-struct FrameCommit {
-    std::array<std::int64_t, kMaximumConcurrency> state_destination_offsets{};
-    std::array<std::int32_t, kMaximumConcurrency> last_columns{}, accepted_columns{};
-    std::array<std::int32_t, kMaximumConcurrency> count_columns{};
-    std::array<std::int32_t, kMaximumConcurrency> draft_append_starts{};
-    std::array<std::int32_t, kMaximumConcurrency> draft_append_ends{};
+struct FrameCommitLayout {
+    TensorRegion state_destination_offsets;
+    TensorRegion last_columns;
+    TensorRegion accepted_columns;
+    TensorRegion count_columns;
+    TensorRegion draft_append_starts;
+    TensorRegion draft_append_ends;
+    std::size_t bytes = 0;
 };
 
-struct FrameEgress {
-    std::array<TokenId, kMaximumConcurrency * 16> tokens{};
-    std::array<std::int32_t, kMaximumConcurrency> counts{};
+struct FrameEgressLayout {
+    TensorRegion tokens, counts;
+    std::optional<TensorRegion> top1_probabilities, draft_confidences;
+    std::size_t bytes = 0;
 };
+
+struct FrameControlLayout {
+    FrameIngressLayout ingress;
+    FrameCommitLayout commit;
+    FrameEgressLayout egress;
+};
+
+struct FrameIngressView {
+    std::span<std::int32_t> live_rows;
+    std::span<std::int32_t> anchors;
+    std::span<std::int32_t> frontiers;
+    std::span<std::int32_t> backend_frontiers;
+    std::span<std::int32_t> extents;
+    std::span<std::int32_t> valid_columns;
+    std::span<std::int32_t> proposal_valid_columns, proposal_live_rows;
+    std::span<std::int32_t> main_table_rows;
+    std::span<std::int32_t> backend_table_rows;
+    std::span<std::int32_t> residency_slots;
+    std::span<std::int32_t> rope_deltas;
+    std::span<std::int32_t> sampling_positions;
+    std::span<std::int32_t> history_skip;
+    std::span<std::int32_t> previous_rope;
+    std::span<std::int32_t> decode_positions;
+    std::span<std::int32_t> decode_rope;
+    std::span<std::int32_t> step_positions;
+    std::span<std::int32_t> step_valid;
+    std::span<std::int32_t> step_rope;
+    std::span<std::int64_t> state_source_offsets;
+    std::span<std::int64_t> state_destination_offsets;
+    std::span<ops::SamplingConfig> sampling;
+};
+
+struct FrameCommitView {
+    std::span<std::int64_t> state_destination_offsets;
+    std::span<std::int32_t> last_columns;
+    std::span<std::int32_t> accepted_columns;
+    std::span<std::int32_t> count_columns;
+    std::span<std::int32_t> draft_append_starts;
+    std::span<std::int32_t> draft_append_ends;
+};
+
+struct FrameEgressView {
+    std::span<TokenId> tokens;
+    std::span<std::int32_t> counts;
+    std::span<float> top1_probabilities, draft_confidences;
+};
+
+[[nodiscard]] FrameControlLayout plan_frame_controls(const FrameSpec&, std::uint32_t rows);
 
 struct MtpFrameLayout {
     TensorRegion base_conditioning;
@@ -83,6 +137,39 @@ struct DFlashFrameLayout {
     std::optional<TensorRegion> proposal_q;
 };
 
+template <class T>
+struct RaggedPrefillMetadata {
+    T cu_seqlens, seq_lengths, token_to_seq;
+};
+
+template <class T>
+struct PackedMtpMetadata {
+    RaggedPrefillMetadata<T> ragged;
+    T input_segments, previous_rows, skip_first, previous_rope;
+    T source_offsets, backend_tables;
+};
+
+template <class T>
+struct PackedDFlashMetadata {
+    RaggedPrefillMetadata<T> ragged;
+    T source_indices;
+};
+
+template <class T>
+struct PackedPrefillMetadata {
+    RaggedPrefillMetadata<T> ragged;
+    T main_tables, backend_tables, source_offsets, destination_offsets, sampled_offsets;
+    T sampling_positions, live_rows, residency_slots;
+    std::optional<PackedMtpMetadata<T>> mtp;
+    std::optional<PackedDFlashMetadata<T>> dflash;
+};
+
+struct PackedPrefillLayout {
+    PackedPrefillMetadata<TensorRegion> metadata;
+    LayoutRegion device, host, sampling;
+    TensorRegion sampled_hidden, sampled_rows, sample_slots;
+};
+
 struct FrameHostLayout {
     LayoutRegion ingress;
     LayoutRegion commit;
@@ -100,6 +187,7 @@ struct FrameHostLayout {
 
 struct FrameLayout {
     FrameSpec spec;
+    FrameControlLayout controls;
     std::int32_t input_capacity = 0;
     LayoutRegion ingress;
     LayoutRegion commit;
@@ -118,6 +206,7 @@ struct FrameLayout {
     std::optional<TensorRegion> control_ids;
     std::optional<MtpFrameLayout> mtp;
     std::optional<DFlashFrameLayout> dflash;
+    std::optional<PackedPrefillLayout> packed_prefill;
     FrameHostLayout host;
 };
 
@@ -138,15 +227,31 @@ struct MtpFrame {
     [[nodiscard]] Tensor proposals(std::int32_t batch) const;
 };
 
+namespace execution {
+struct DraftOutputs;
+}
+
 struct DFlashFrame {
     Tensor proposal_ids, proposal_positions, append_positions, append_counts, drafts;
     Tensor candidate_ids, proposal_q;
 
     DFlashFrame(MemorySpan backing, const DFlashFrameLayout& layout);
+    [[nodiscard]] execution::DraftOutputs proposal(std::int32_t batch, std::int32_t columns) const;
 };
 
 struct FrameInputView {
     Tensor ids, cache_positions, rope_positions, hidden;
+};
+
+struct PackedPrefillFrame {
+    MemorySpan device_storage, host_storage;
+    PackedPrefillMetadata<Tensor> device, host;
+    const ops::SamplingConfig* sampling;
+    std::span<ops::SamplingConfig> host_sampling;
+    Tensor sampled_hidden;
+    std::span<std::int32_t> sampled_rows, sample_slots;
+
+    PackedPrefillFrame(MemorySpan device, MemorySpan host, const PackedPrefillLayout&);
 };
 
 // One stable device frame and its pinned transfer storage. The execution ticket retains both
@@ -162,12 +267,20 @@ public:
     [[nodiscard]] FrameInputView decode_view(std::int32_t width, std::int32_t batch) const;
     [[nodiscard]] FrameInputView host_decode_view(std::int32_t width, std::int32_t batch) const;
 
+    void bind_rows(std::uint32_t rows);
+    void clear_ingress();
+    void clear_commit();
+    void clear_egress();
+
+    [[nodiscard]] std::uint32_t rows() const noexcept { return rows_; }
+
     const FrameSpec spec;
     const std::int32_t input_capacity;
     PinnedHostBuffer host_storage;
-    FrameIngress* host_ingress = nullptr;
-    FrameCommit* host_commit   = nullptr;
-    FrameEgress* host_egress   = nullptr;
+    FrameIngressView host_ingress;
+    FrameCommitView host_commit;
+    FrameEgressView host_egress;
+    MemorySpan host_ingress_bytes, host_commit_bytes, host_egress_bytes;
     Tensor host_input_ids, host_cache_positions, host_rope_positions;
     Tensor host_visual_indices;
     Tensor host_control_tokens;
@@ -175,23 +288,27 @@ public:
     Tensor host_masks, host_drafts, host_score_logprobs;
     Tensor host_step_positions, host_step_rope_positions, host_step_valid_columns;
     MemorySpan ingress, commit, egress;
-    Tensor anchors, frontiers, backend_frontiers, extents, valid_columns;
-    Tensor proposal_valid_columns, budgets, main_table_rows, backend_table_rows;
+    Tensor live_rows, anchors, frontiers, backend_frontiers, extents, valid_columns;
+    Tensor proposal_valid_columns, proposal_live_rows, main_table_rows, backend_table_rows;
     Tensor state_source_offsets, state_destination_offsets, residency_slots, rope_deltas;
     const ops::SamplingConfig* sampling = nullptr;
     Tensor sampling_positions, history_skip, previous_rope;
     Tensor decode_positions, decode_rope;
     Tensor commit_destination_offsets, last_columns, count_columns, accepted_columns;
     Tensor draft_append_starts, draft_append_ends;
-    Tensor output_tokens, output_counts;
+    Tensor output_tokens, output_counts, top1_probabilities, draft_confidences;
     Tensor input_ids, cache_positions, rope_positions, hidden;
     Tensor input_embeddings;
     Tensor visual_indices;
     Tensor logits, target_argmax, masks, score_targets, score_logprobs;
     std::optional<MtpFrame> mtp;
     std::optional<DFlashFrame> dflash;
+    std::optional<PackedPrefillFrame> packed_prefill;
 
 private:
+    MemorySpan ingress_storage_, commit_storage_, egress_storage_;
+    MemorySpan host_ingress_storage_, host_commit_storage_, host_egress_storage_;
+    std::uint32_t rows_ = 0;
     void validate_input_shape(std::int32_t width, std::int32_t batch) const;
 };
 

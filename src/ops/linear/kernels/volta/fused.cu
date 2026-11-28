@@ -251,7 +251,9 @@ __launch_bounds__(128) __global__
     write_pair(lane * 2 + 64, __float22half2_rn(__bfloat1622float2(b1)));
 }
 
-// High-occupancy pre-unpacked GDN norm + a/b control projection emitting GroupMajor FP16.
+// Single-wave pre-unpacked GDN norm + a/b control projection emitting GroupMajor FP16.
+// Threads * 8 == D (640 * 8 == 5120) so aw/bw/nw are loaded ONCE per CTA across all Tile tokens,
+// reducing scalar-per-token partials immediately to keep registers low (zero spills).
 template <int Tiles, int Tile, int Threads>
 __global__ __launch_bounds__(Threads) void gdn_norm_control_to_gm_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ nw,
@@ -259,66 +261,59 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_to_gm_kernel(
     const float* __restrict__ alog, const float* __restrict__ bias, uint4* __restrict__ out_gm,
     float* __restrict__ g, float* __restrict__ beta, int tokens, float eps) {
     constexpr int D = 5120, H = 48, Warps = Threads / 32;
+    static_assert(Threads * 8 == D);
     const int tid   = static_cast<int>(threadIdx.x);
     const int lane  = tid & 31;
     const int warp  = tid >> 5;
     const int head  = static_cast<int>(blockIdx.x);
     const int first = static_cast<int>(blockIdx.y) * Tile;
 
-    float aa[Tile]{}, bb[Tile]{}, ss[Tile]{};
+    __shared__ float partial[3][Tile][Warps], inverse[Tile];
     const int active_tile = max(0, min(Tile, tokens - first));
     if (active_tile > 0) {
-        for (int base = tid * 8; base < D; base += Threads * 8) {
-            const int4 av  = common::load_vec<int4>(aw + std::int64_t(head) * D + base);
-            const int4 bv  = common::load_vec<int4>(bw + std::int64_t(head) * D + base);
-            const int4 nv  = common::load_vec<int4>(nw + base);
-            const auto* ap = reinterpret_cast<const unsigned*>(&av);
-            const auto* bp = reinterpret_cast<const unsigned*>(&bv);
-            const auto* np = reinterpret_cast<const unsigned*>(&nv);
-            // Pre-unpack a, b, and (1 + n) once across all Tile tokens.
-            float2 a_f[4], b_f[4], n_f[4];
+        const int base = tid * 8;
+        const int4 av  = __ldcs(reinterpret_cast<const int4*>(aw + std::int64_t(head) * D + base));
+        const int4 bv  = __ldcs(reinterpret_cast<const int4*>(bw + std::int64_t(head) * D + base));
+        const int4 nv  = __ldg(reinterpret_cast<const int4*>(nw + base));
+        const auto* ap = reinterpret_cast<const unsigned*>(&av);
+        const auto* bp = reinterpret_cast<const unsigned*>(&bv);
+        const auto* np = reinterpret_cast<const unsigned*>(&nv);
+        float2 a_f[4], b_f[4], n_f[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            a_f[p]         = common::bf16x2_bits_to_float2(ap[p]);
+            b_f[p]         = common::bf16x2_bits_to_float2(bp[p]);
+            const float2 n = common::bf16x2_bits_to_float2(np[p]);
+            n_f[p]         = make_float2(1.0f + n.x, 1.0f + n.y);
+        }
+        for (int t = 0; t < active_tile; ++t) {
+            const int4 xv  = common::load_vec<int4>(x + std::int64_t(first + t) * D + base);
+            const auto* xp = reinterpret_cast<const unsigned*>(&xv);
+            float aa = 0.0f, bb = 0.0f, ss = 0.0f;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
-                a_f[p]     = common::bf16x2_bits_to_float2(ap[p]);
-                b_f[p]     = common::bf16x2_bits_to_float2(bp[p]);
-                const float2 n = common::bf16x2_bits_to_float2(np[p]);
-                n_f[p]     = make_float2(1.0f + n.x, 1.0f + n.y);
+                const float2 v = common::bf16x2_bits_to_float2(xp[p]);
+                const float z0 = v.x * n_f[p].x;
+                const float z1 = v.y * n_f[p].y;
+                aa             = fmaf(a_f[p].x, z0, aa);
+                aa             = fmaf(a_f[p].y, z1, aa);
+                bb             = fmaf(b_f[p].x, z0, bb);
+                bb             = fmaf(b_f[p].y, z1, bb);
+                ss             = fmaf(v.x, v.x, ss);
+                ss             = fmaf(v.y, v.y, ss);
             }
-#pragma unroll
-            for (int t = 0; t < Tile; ++t) {
-                if (t >= active_tile) continue;
-                const int4 xv  = common::load_vec<int4>(x + std::int64_t(first + t) * D + base);
-                const auto* xp = reinterpret_cast<const unsigned*>(&xv);
-#pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    const float2 v = common::bf16x2_bits_to_float2(xp[p]);
-                    const float z0 = v.x * n_f[p].x;
-                    const float z1 = v.y * n_f[p].y;
-                    aa[t]          = fmaf(a_f[p].x, z0, aa[t]);
-                    aa[t]          = fmaf(a_f[p].y, z1, aa[t]);
-                    bb[t]          = fmaf(b_f[p].x, z0, bb[t]);
-                    bb[t]          = fmaf(b_f[p].y, z1, bb[t]);
-                    ss[t]          = fmaf(v.x, v.x, ss[t]);
-                    ss[t]          = fmaf(v.y, v.y, ss[t]);
-                }
+            aa = common::warp_reduce_sum(aa);
+            bb = common::warp_reduce_sum(bb);
+            ss = common::warp_reduce_sum(ss);
+            if (lane == 0) {
+                partial[0][t][warp] = aa;
+                partial[1][t][warp] = bb;
+                partial[2][t][warp] = ss;
             }
-        }
-    }
-
-    __shared__ float partial[3][Tile][Warps], inverse[Tile];
-#pragma unroll
-    for (int t = 0; t < Tile; ++t) {
-        aa[t] = common::warp_reduce_sum(aa[t]);
-        bb[t] = common::warp_reduce_sum(bb[t]);
-        ss[t] = common::warp_reduce_sum(ss[t]);
-        if (lane == 0) {
-            partial[0][t][warp] = aa[t];
-            partial[1][t][warp] = bb[t];
-            partial[2][t][warp] = ss[t];
         }
     }
     __syncthreads();
-    if (tid < Tile) {
+    if (tid < active_tile) {
         float a = 0.0f, b = 0.0f, s = 0.0f;
 #pragma unroll
         for (int w = 0; w < Warps; ++w) {
@@ -328,56 +323,47 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_to_gm_kernel(
         }
         const float inv = rsqrtf(s * (1.0f / 5120.0f) + eps);
         inverse[tid]    = inv;
-        if (first + tid < tokens) {
-            const auto i = std::int64_t(first + tid) * H + head;
-            g[i]         = -expf(alog[head]) * common::softplus(a * inv + bias[head]);
-            beta[i]      = common::sigmoid(b * inv);
-        }
+        const auto i    = std::int64_t(first + tid) * H + head;
+        g[i]            = -expf(alog[head]) * common::softplus(a * inv + bias[head]);
+        beta[i]         = common::sigmoid(b * inv);
     }
     __syncthreads();
 
-    // Disjoint 8-element uint4 slices across the 48 heads (640 vectors total -> 14 vectors/head).
-    constexpr int kVecsTotal   = D / 8; // 640
+    // Disjoint 8-element uint4 slices across the 48 heads (640 vectors -> 14 vectors/head),
+    // parallelized across both vectors and Tile tokens (14 * Tile <= 112 threads).
+    constexpr int kVecsTotal   = D / 8;                    // 640
     constexpr int kVecsPerHead = (kVecsTotal + H - 1) / H; // 14
-    if (tid < kVecsPerHead) {
-        const int v = head * kVecsPerHead + tid;
-        if (v < kVecsTotal) {
+    if (tid < kVecsPerHead * Tile) {
+        const int v_local = tid % kVecsPerHead;
+        const int t       = tid / kVecsPerHead;
+        const int v       = head * kVecsPerHead + v_local;
+        const int row     = first + t;
+        if (v < kVecsTotal && row < Tiles * 8) {
             const int group = v >> 1;
             const int khalf = v & 1;
-            const uint4 nv  = __ldg(reinterpret_cast<const uint4*>(nw) + v);
-            const auto* np  = reinterpret_cast<const __nv_bfloat162*>(&nv);
-            float2 n_f[4];
+            const int tile  = row >> 3;
+            const int r     = row & 7;
+            const std::int64_t dst =
+                ((static_cast<std::int64_t>(group) * Tiles + tile) * 2 + khalf) * 8 + r;
+            if (row >= tokens) {
+                out_gm[dst] = make_uint4(0u, 0u, 0u, 0u);
+            } else {
+                const uint4 nv  = __ldg(reinterpret_cast<const uint4*>(nw) + v);
+                const uint4 xv  = __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(row) * D) + v);
+                const auto* np  = reinterpret_cast<const __nv_bfloat162*>(&nv);
+                const auto* xp  = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                const float inv = inverse[t];
+                uint4 packed;
+                auto* hdst = reinterpret_cast<half2*>(&packed);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float2 n = __bfloat1622float2(np[j]);
-                n_f[j]         = make_float2(1.0f + n.x, 1.0f + n.y);
-            }
-#pragma unroll
-            for (int t = 0; t < Tile; ++t) {
-                const int row = first + t;
-                if (row >= Tiles * 8) continue;
-                const int tile = row >> 3;
-                const int r    = row & 7;
-                const std::int64_t dst =
-                    ((static_cast<std::int64_t>(group) * Tiles + tile) * 2 + khalf) * 8 + r;
-                if (row >= tokens) {
-                    out_gm[dst] = make_uint4(0u, 0u, 0u, 0u);
-                } else {
-                    const uint4 xv =
-                        __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(row) * D) + v);
-                    const auto* xp  = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                    const float inv = inverse[t];
-                    uint4 packed;
-                    auto* hdst = reinterpret_cast<half2*>(&packed);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const float2 xf         = __bfloat1622float2(xp[j]);
-                        const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * inv * n_f[j].x,
-                                                                        xf.y * inv * n_f[j].y);
-                        hdst[j]                 = __float22half2_rn(__bfloat1622float2(bf));
-                    }
-                    out_gm[dst] = packed;
+                for (int j = 0; j < 4; ++j) {
+                    const float2 n          = __bfloat1622float2(np[j]);
+                    const float2 xf         = __bfloat1622float2(xp[j]);
+                    const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * inv * (1.0f + n.x),
+                                                                    xf.y * inv * (1.0f + n.y));
+                    hdst[j]                 = __float22half2_rn(__bfloat1622float2(bf));
                 }
+                out_gm[dst] = packed;
             }
         }
     }
@@ -396,7 +382,9 @@ void dispatch_gm_tiles(Operands p, const uint4* gm_u4, Output output, Epilogue e
                        cudaStream_t stream) {
     if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) {
         if constexpr (Tiles == 1) {
-            if (p.k == 6144)
+            if (!Paired && p.rows == 16384 && p.k == 5120)
+                launch_gm_kernel<1, 4, Paired>(p, gm_u4, output, epilogue, stream);
+            else if (!Paired && p.rows <= 5120 && p.k >= 16384)
                 launch_gm_kernel<1, 16, Paired>(p, gm_u4, output, epilogue, stream);
             else if (p.rows <= 34816)
                 launch_gm_kernel<1, 8, Paired>(p, gm_u4, output, epilogue, stream);
@@ -409,7 +397,14 @@ void dispatch_gm_tiles(Operands p, const uint4* gm_u4, Output output, Epilogue e
                 launch_gm_kernel<2, 4, Paired>(p, gm_u4, output, epilogue, stream);
         }
     } else {
-        launch_gm_kernel<Tiles, 8, Paired>(p, gm_u4, output, epilogue, stream);
+        if constexpr (Tiles == 1) {
+            if (p.k >= 4096)
+                launch_gm_kernel<1, 16, Paired>(p, gm_u4, output, epilogue, stream);
+            else
+                launch_gm_kernel<1, 8, Paired>(p, gm_u4, output, epilogue, stream);
+        } else {
+            launch_gm_kernel<2, 8, Paired>(p, gm_u4, output, epilogue, stream);
+        }
     }
 }
 
@@ -424,7 +419,7 @@ void launch_gm_linear(const void* gm_x, int k, int tokens, const Weight& w, Outp
         op.rows   = w.n;
         op.k      = k;
         op.tokens = tokens;
-        op.alpha  = 1.0f / w.weight_scale_divisor;
+        op.alpha  = 1.0f / w.weight_scale;
         if (tokens <= 8)
             dispatch_gm_tiles<1, Paired>(op, gm_u4, output, epilogue, stream);
         else
@@ -658,21 +653,19 @@ void* get_stage_scratch(cudaStream_t stream, std::size_t bytes) {
     const std::lock_guard<std::mutex> lock(mutex);
     auto& entry = buffers[{device, stream}];
     if (entry.ptr && entry.capacity >= bytes) return entry.ptr;
-    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess ||
-        capture != cudaStreamCaptureStatusNone) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
+    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+    const bool exchanged       = cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess;
+    if (!exchanged) (void)cudaGetLastError();
     if (!entry.ptr) {
         if (cudaMalloc(&entry.ptr, kMaxStageBytes) != cudaSuccess) {
             (void)cudaGetLastError();
             entry.ptr      = nullptr;
             entry.capacity = 0;
-            return nullptr;
+        } else {
+            entry.capacity = kMaxStageBytes;
         }
-        entry.capacity = kMaxStageBytes;
     }
+    if (exchanged) (void)cudaThreadExchangeStreamCaptureMode(&mode);
     return entry.ptr;
 }
 
@@ -766,19 +759,19 @@ void volta_gdn_norm_control_to_gm(const Tensor& residual, const Tensor& norm_wei
         bw = aw + std::int64_t(48) * 5120;
     } else {
         const auto& pair = std::get<PairedProjectionWeights>(control);
-        aw               = static_cast<const __nv_bfloat16*>(pair.first.qdata);
-        bw               = static_cast<const __nv_bfloat16*>(pair.second.qdata);
+        aw               = static_cast<const __nv_bfloat16*>(pair.first.weight.qdata);
+        bw               = static_cast<const __nv_bfloat16*>(pair.second.weight.qdata);
     }
     const int tokens = residual.ne[1];
     auto* dst        = static_cast<uint4*>(out_gm);
     if (tokens <= 8) {
-        gdn_norm_control_to_gm_kernel<1, 2, 640><<<dim3(48, 4), 640, 0, execution.stream()>>>(
+        gdn_norm_control_to_gm_kernel<1, 4, 640><<<dim3(48, 2), 640, 0, execution.stream()>>>(
             static_cast<const __nv_bfloat16*>(residual.data),
             static_cast<const __nv_bfloat16*>(norm_weight.data), aw, bw,
             static_cast<const float*>(a_log.data), static_cast<const float*>(dt_bias.data), dst,
             static_cast<float*>(g.data), static_cast<float*>(beta.data), tokens, eps);
     } else {
-        gdn_norm_control_to_gm_kernel<2, 2, 640><<<dim3(48, 8), 640, 0, execution.stream()>>>(
+        gdn_norm_control_to_gm_kernel<2, 8, 640><<<dim3(48, 2), 640, 0, execution.stream()>>>(
             static_cast<const __nv_bfloat16*>(residual.data),
             static_cast<const __nv_bfloat16*>(norm_weight.data), aw, bw,
             static_cast<const float*>(a_log.data), static_cast<const float*>(dt_bias.data), dst,

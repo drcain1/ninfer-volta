@@ -54,24 +54,36 @@ struct VoltaPvTile {
         }
     }
 
-    template <class Geometry>
-    __device__ __forceinline__ void store(float* output, int warp, int lane, int kv_head,
-                                          int tokens, int begin, int split, int width) const {
+    template <class Geometry, bool Direct, bool Ragged = false>
+    __device__ __forceinline__ void
+    store(float* output, int warp, int lane, int kv_head, int tokens, int begin, int split,
+          int width, __nv_bfloat16* out, const float* sums, int valid_tokens) const {
         const int quadpair = (lane / 4) % 4;
 #pragma unroll
         for (int n = 0; n < OutputTiles; ++n) {
 #pragma unroll
             for (int i = 0; i < 8; i += 2) {
-                const int row = (warp % RowTiles) * 16 + (quadpair / 2) * 8 + (i & 2) +
-                                (lane & 1) + ((lane & 16) >> 2);
-                const int d = (warp / RowTiles) * OutputTiles * 16 + n * 16 +
-                              (quadpair % 2) * 8 + (lane & 2) + (i / 4) * 4;
+                const int row = (warp % RowTiles) * 16 + (quadpair / 2) * 8 + (i & 2) + (lane & 1) +
+                                ((lane & 16) >> 2);
+                const int d = (warp / RowTiles) * OutputTiles * 16 + n * 16 + (quadpair % 2) * 8 +
+                              (lane & 2) + (i / 4) * 4;
                 if (row < tokens * Geometry::GroupSize) {
                     int q_head = 0, token = 0;
                     causal_row_to_qt<Geometry>(row, kv_head, q_head, token);
-                    const auto dst =
-                        causal_partial_index<Geometry>(q_head, d, begin + token, split, width);
-                    causal_store_partial_pair(output + dst, values[n][i], values[n][i + 1]);
+                    if constexpr (Direct) {
+                        const float sum = sums[row];
+                        const bool live = token < valid_tokens && sum > 0.f;
+                        const float a   = live ? values[n][i] / sum : 0.f;
+                        const float b   = live ? values[n][i + 1] / sum : 0.f;
+                        if constexpr (Ragged)
+                            causal_store_ragged_output_pair<Geometry>(out, q_head, d, token, a, b);
+                        else
+                            causal_store_output_pair<Geometry>(out, q_head, d, token, a, b);
+                    } else {
+                        const auto dst =
+                            causal_partial_index<Geometry>(q_head, d, begin + token, split, width);
+                        causal_store_partial_pair(output + dst, values[n][i], values[n][i + 1]);
+                    }
                 }
             }
         }

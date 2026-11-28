@@ -46,6 +46,10 @@ public:
     [[nodiscard]] QsaCache& pool(std::uint32_t index);
     [[nodiscard]] const QsaCache& pool(std::uint32_t index) const;
 
+    void select_batch(std::uint32_t rows);
+
+    [[nodiscard]] const BufferLayout& buffers() const { return buffers_; }
+
     [[nodiscard]] Tensor tensor(const TensorRegion&);
     [[nodiscard]] Tensor packed(const TensorRegion&, std::initializer_list<std::int32_t>);
     [[nodiscard]] execution::BatchView main_batch(std::int32_t tokens, std::int32_t batch,
@@ -54,9 +58,26 @@ public:
                                                  std::int32_t batch, std::uint32_t visible);
     [[nodiscard]] ops::QsaTailStateView mtp_working_tail(std::uint32_t slot, std::int32_t batch);
 
+    struct Replay {
+        GdnReplayRecords records;
+        ops::GdnReplayFoldPlan fold;
+    };
+
+    [[nodiscard]] const Replay& replay(std::int32_t width) const {
+        return replay_widths_.at(width - 2);
+    }
+
+    struct MainRecords {
+        Tensor keys, coordinates, ple;
+    };
+
+    [[nodiscard]] MainRecords main_records(std::int32_t width, std::int32_t batch);
     const ExecutionPlan plan;
 private:
     DeviceContext& device_;
+    BufferLayout buffers_;
+    std::vector<Replay> replay_widths_;
+    std::uint32_t selected_rows_ = 0;
     DeviceBuffer context_, persistent_, workspace_;
     PinnedHostBuffer ingress_, egress_, sampling_, ple_handoff_, compute_aux_, context_counts_;
     PinnedHostBuffer host_context_;
@@ -69,8 +90,6 @@ public:
     std::unique_ptr<QsaCache> main, mtp;
     std::unique_ptr<context::ContextStorage> context;
     std::unique_ptr<context::ContextMigration> compute_actions, context_actions;
-    std::optional<GdnReplayRecords> gdn_records;
-    std::optional<ops::GdnReplayFoldPlan> gdn_fold;
     std::unique_ptr<moe::Schedule> experts;
     std::unique_ptr<ple::UploadSlots> ple_upload;
     std::unique_ptr<ple::disk::PrepareService> ple_prepare;

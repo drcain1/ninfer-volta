@@ -443,7 +443,7 @@ void verify_volta_activation_range() {
             if constexpr (Packed) weight.layout = ninfer::QuantLayout::VoltaQpn;
             weight.qdata                = weights;
             weight.scales               = scales;
-            weight.weight_scale_divisor = 1.f;
+            weight.weight_scale = 1.f;
             const ninfer::Tensor input_tensor{x, device, ninfer::DType::BF16, {k, tokens}};
             const ninfer::Tensor output_tensor{y, device, ninfer::DType::BF16, {n, tokens}};
             volta_linear_projection(input_tensor, weight, {&output_tensor, 1}, scratch, nullptr);

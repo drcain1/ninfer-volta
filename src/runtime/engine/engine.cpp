@@ -204,19 +204,21 @@ public:
             },
             active);
         initialize_description();
-        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         std::visit(
             [&](auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
                 if (options.purpose == EnginePurpose::CausalScoring) {
+                    StartupPhaseScope phase(options.startup_observer, StartupPhase::EngineFinalize);
                     core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance);
+                    phase.complete();
                 } else {
-                    core = std::make_unique<runtime::EngineCore<Instance>>(
+                    auto generation = std::make_unique<runtime::EngineCore<Instance>>(
                         *instance, options, std::move(constructed.context_cost));
+                    startup.speculative = generation->take_speculative_startup();
+                    core                = std::move(generation);
                 }
             },
             active);
-        finalize_phase.complete();
     }
 
     ~Impl() noexcept { core.emplace<std::monostate>(); }
@@ -250,8 +252,9 @@ private:
         description.model_name      = startup.load.model_name;
         description.max_context     = options.max_context;
         description.max_concurrency = options.max_concurrency;
-        description.prefill_chunk   = options.prefill_chunk;
-        description.kv_cache        = options.kv_cache;
+        description.prefill_chunk      = options.prefill_chunk;
+        description.kv_cache           = options.kv_cache;
+        description.linear_state_dtype = options.linear_state_dtype;
         std::visit(
             [&](const auto& instance) {
                 description.context_token_capacity_estimate =
@@ -399,6 +402,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
                            runtime::context_length_error_message(prompt_summary.prompt_tokens,
                                                                  impl_->options.max_context));
     }
+    if (!is_available())
+        throw RequestError(RequestErrorKind::Unavailable, "inference engine is unavailable");
     const double prepare_seconds = prompt.impl_->prepare.seconds;
     if (resolved_options.execution.requested_output_tokens == 0) {
         struct ImmediateSubmission {
@@ -501,6 +506,16 @@ EngineSnapshot Engine::snapshot(SnapshotOptions options) const {
         std::visit([](const auto& instance) { return instance->frontend.media_cache_summary(); },
                    impl_->active);
     return result;
+}
+
+void Engine::request_stop() noexcept {
+    if (!impl_) return;
+    std::visit(
+        [](auto& core) {
+            using State = std::remove_cvref_t<decltype(core)>;
+            if constexpr (!std::is_same_v<State, std::monostate>) core->request_stop();
+        },
+        impl_->core);
 }
 
 bool Engine::is_available() const {

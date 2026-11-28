@@ -17,6 +17,22 @@ artifact::Shape shape(Decoder& in) {
 }
 } // namespace
 
+void encode_batch_execution_spec(Encoder& out, const BatchExecutionSpec& spec) {
+    out.u32(spec.resident_capacity);
+    out.u32(spec.attention_owners);
+    out.u64(spec.graph_rows.size());
+    for (auto rows : spec.graph_rows) out.u32(rows);
+}
+
+BatchExecutionSpec decode_batch_execution_spec(Decoder& in) {
+    BatchExecutionSpec spec;
+    spec.resident_capacity = in.u32();
+    spec.attention_owners  = in.u32();
+    spec.graph_rows.resize(in.count(4));
+    for (auto& rows : spec.graph_rows) rows = in.u32();
+    return spec;
+}
+
 void encode_token_counts(Encoder& out, const TokenCounts& counts) {
     const auto& values = counts.storage();
     out.u8(static_cast<std::uint8_t>(values.index()));
@@ -120,9 +136,11 @@ void encode_rank_options(Encoder& out, const EngineOptions& o) {
     out.u32(o.max_concurrency);
     out.u32(o.prefill_chunk);
     out.u8(static_cast<std::uint8_t>(o.kv_cache));
+    out.u8(static_cast<std::uint8_t>(o.linear_state_dtype));
     out.u8(static_cast<std::uint8_t>(o.speculative.backend));
     out.u32(o.speculative.draft_tokens);
     out.u8(static_cast<std::uint8_t>(o.speculative.proposal_head));
+    out.u8(static_cast<std::uint8_t>(o.speculative.length_policy));
     out.boolean(o.enable_vision);
     out.u64(o.vision_memory_budget_bytes);
     out.boolean(o.use_cuda_graph);
@@ -139,9 +157,11 @@ EngineOptions decode_rank_options(Decoder& in) {
     o.max_concurrency                   = in.u32();
     o.prefill_chunk                     = in.u32();
     o.kv_cache                          = static_cast<KvCacheStorage>(in.u8());
+    o.linear_state_dtype                = static_cast<LinearStateDType>(in.u8());
     o.speculative.backend               = static_cast<SpeculativeBackend>(in.u8());
     o.speculative.draft_tokens          = in.u32();
     o.speculative.proposal_head         = static_cast<ProposalHead>(in.u8());
+    o.speculative.length_policy         = static_cast<SpeculativeLengthPolicy>(in.u8());
     o.enable_vision                     = in.boolean();
     o.vision_memory_budget_bytes        = in.u64();
     o.use_cuda_graph                    = in.boolean();

@@ -18,10 +18,15 @@ def pack(source: Path, destination: Path) -> None:
         for obj in artifact.objects:
             if isinstance(obj, TensorObject):
                 layout = obj.layout
-                if layout in ("row_scale_v1", "block_scale_k16_m128x4_v1"):
+                if (layout, obj.format) in (
+                    ("row_scale_v1", "fp8_e4m3fn_row_bf16"),
+                    ("block_scale_k16_m128x4_v1", "nvfp4"),
+                ) and len(obj.shape) == 2 and obj.shape[1] % 128 == 0 and obj.shape[0] % (
+                    128 if obj.format == "nvfp4" else 32
+                ) == 0:
                     layout = "volta_qpn_v1"
                     selected.add(obj.id)
-                specs.append(TensorSpec(obj.id, obj.shape, obj.format, layout))
+                specs.append(TensorSpec(obj.id, obj.shape, obj.format, layout, obj.layout_parameters))
             else:
                 specs.append(ResourceSpec(obj.id, obj.bytes, obj.encoding))
         d = artifact.directory
@@ -49,8 +54,8 @@ def pack(source: Path, destination: Path) -> None:
                     writer.write_region(obj.id, start * code_row, codes)
                     writer.write_region(obj.id, g.scale_plane_offset + start * scale_row, scales)
                 if nvfp4:
-                    writer.write_region(obj.id, g.weight_divisor_offset,
-                                        artifact.read_range(obj.offset + g.weight_divisor_offset, 4))
+                    writer.write_region(obj.id, g.matrix_scale_offset,
+                                        artifact.read_range(obj.offset + g.matrix_scale_offset, 4))
 
 
 def main() -> None:

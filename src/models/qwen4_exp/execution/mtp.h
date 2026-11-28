@@ -1,5 +1,7 @@
 #pragma once
 
+#include "models/qwen4_exp/execution/qsa.h"
+
 #include "models/qwen4_exp/execution/batch.h"
 #include "models/qwen4_exp/execution/parameters.h"
 #include "models/common/parallel_execution.h"
@@ -13,8 +15,8 @@ public:
            BatchView, ops::QsaTailStateView before, ops::QsaTailStateView after, ops::QsaCacheView,
            MemoryArena&, CudaExecutionView, ParallelExecution* = nullptr);
     void stem();
-    void local_mixer();
-    void finish_mixer();
+    void mixer(const QsaSubmit& = {});
+    [[nodiscard]] QsaRun local_qsa();
     void feed_forward();
     void finish(TextOutputs);
 
@@ -41,9 +43,17 @@ void mtp_forward(const TextConfig&, const QsaConfig&, const MtpParameters&,
                  CudaExecutionView, ParallelExecution* = nullptr);
 
 // Builds target-aligned history without attention readout, MoE or final mixing.
-void mtp_history(const TextConfig&, const QsaConfig&, const MtpParameters&,
-                 const Tensor& conditioning, const BatchView&, const ops::QsaTailStateView& before,
-                 ops::QsaTailStateView after, ops::QsaCacheView,
-                 std::optional<models::vision::EmbeddingView>, MemoryArena&, CudaExecutionView);
+// Conditioning contains the preceding Main columns for this token partition. Batch/cache
+// metadata still describes the complete sequence consumed by the rank-local QSA heads.
+struct MtpHistoryInput {
+    Tensor conditioning;
+    TokenPartition columns;
+    const ops::RaggedSequenceView* ragged = nullptr;
+};
+
+void mtp_history(const TextConfig&, const QsaConfig&, const MtpParameters&, MtpHistoryInput,
+                 const BatchView&, const ops::QsaTailStateView& before, ops::QsaTailStateView after,
+                 ops::QsaCacheView, std::optional<models::vision::EmbeddingView>, MemoryArena&,
+                 CudaExecutionView, ParallelExecution* = nullptr);
 
 } // namespace ninfer::models::qwen4_exp::execution

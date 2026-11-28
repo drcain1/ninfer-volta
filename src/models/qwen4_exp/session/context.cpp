@@ -1,3 +1,4 @@
+#include "models/common/vision/window.h"
 #include "models/qwen4_exp/session/internal.h"
 #include "models/common/context/work.h"
 
@@ -6,6 +7,10 @@
 namespace ninfer::models::qwen4_exp {
 
 std::size_t Session::checkpoint_extent() const noexcept { return impl_->checkpoints.size(); }
+
+std::uint64_t Session::checkpoint_catalog_revision() const noexcept {
+    return impl_->checkpoints.revision();
+}
 
 std::vector<runtime::ContextTransferRequirement>
 Session::checkpoint_restore_requirements(CheckpointHandle h) const {
@@ -30,19 +35,16 @@ CheckpointMetadata Session::checkpoint_metadata(CheckpointHandle h) const {
             .evidence = c.evidence};
 }
 
-PrefixShortlistKey Session::checkpoint_key(CheckpointHandle h, std::uint32_t f) const {
-    const auto& c = impl_->checkpoints.at(h);
-    if (f > c.frontier()) throw std::out_of_range("checkpoint key exceeds its frontier");
-    return detail::key(c.snapshot.identity(), f);
+PrefixKey Session::checkpoint_key(CheckpointHandle h) const {
+    return impl_->checkpoints.at(h).snapshot.input_prefix().key();
 }
 
 bool Session::checkpoint_matches(CheckpointHandle h, const RequestBasePlan& base) const {
     if (!valid_checkpoint(h) || !base.plan_->reuse) return false;
     const auto& c        = impl_->checkpoints.at(h);
-    const auto& identity = c.snapshot.identity();
-    return identity.tag == base.plan_->identity->tag &&
-           qwen::prefix_matches(base.plan_->prompt, identity.tokens, identity.positions,
-                                c.frontier());
+    const auto& identity = c.snapshot.input_prefix();
+    return impl_->prefixes.domain(identity.id()) == base.plan_->domain &&
+           base.plan_->query.matches(identity.id());
 }
 
 std::uint32_t Session::checkpoint_recovery_frontier(CheckpointHandle h, const RequestBasePlan& base,
@@ -79,19 +81,18 @@ bool detail::SessionImpl::source_matches(const RequestBasePlan& base, Checkpoint
                                          const ResumeState* resume) const {
     if (!checkpoints.valid(handle)) return false;
     const auto& checkpoint = checkpoints.at(handle);
-    const auto& identity   = checkpoint.snapshot.identity();
+    const auto& identity   = checkpoint.snapshot.input_prefix();
     if (resume) {
         if (!resume->state_ || resume->state_->owner != this || !resume->state_->sequence ||
             resume->state_->sequence->request != base.plan_)
             throw std::invalid_argument("resume state belongs to another Session");
-        const auto& previous = resume->state_->sequence->identity;
-        return qwen::recovery_prefix_matches(checkpoint.recovery_identity(),
-                                             {resume->frontier(), previous.tag, previous.tokens,
-                                              previous.positions, previous.digests, &previous});
+        const auto& previous = *resume->state_->sequence;
+        return checkpoint.frontier() <= resume->frontier() &&
+               prefixes.domain(identity.id()) == previous.request->domain &&
+               resume->state_->query.matches(identity.id());
     }
-    return base.plan_->reuse && identity.tag == base.plan_->identity->tag &&
-           qwen::prefix_matches(base.plan_->prompt, identity.tokens, identity.positions,
-                                checkpoint.frontier());
+    return base.plan_->reuse && prefixes.domain(identity.id()) == base.plan_->domain &&
+           base.plan_->query.matches(identity.id());
 }
 
 std::optional<SourceCandidate>
@@ -111,30 +112,16 @@ Session::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
     out.reused_tokens = h ? p.checkpoints.at(*h).frontier() : 0;
     const auto end    = resume ? resume->frontier() : base.summary().prompt_tokens;
     if (out.reused_tokens > end) return {};
-    out.remaining_work = runtime::make_prefill_work(out.reused_tokens, end - out.reused_tokens, 0,
-                                                    0, p.shape.prefill_chunk);
-    for (const auto& item : base.plan_->prompt.vision_items)
-        if (item.token_spans.back().begin + item.token_spans.back().count > out.reused_tokens &&
-            item.token_spans.front().begin < end) {
-            ++out.remaining_work.vision_items;
-            out.remaining_work.vision_patches += item.patch_count;
-        }
-    if (const auto& vision = base.plan_->vision) {
-        out.remaining_work.chunks = 0;
-        const vision::Window available;
-        for (auto cursor = out.reused_tokens; cursor < end;) {
-            cursor = available.limit({}, vision->units, cursor,
-                                     std::min(end, cursor + p.shape.prefill_chunk),
-                                     p.plan.vision_max_features);
-            ++out.remaining_work.chunks;
-        }
-    }
+    out.remaining_work = models::vision::recovery_work(
+        base.plan_->prompt.vision_items, [](const auto& item) -> const auto& { return item; },
+        out.reused_tokens, end, p.shape.prefill_chunk, p.plan.vision_max_features);
     if (h) {
         const auto& c      = p.checkpoints.at(*h);
         const auto image   = c.snapshot.continuation().image;
         const auto& states = p.directory.states();
-        out.consume_source = consume && p.checkpoints[h->index].pins == 0 &&
-                             states.checkpoint_references(image) == 1 && !states.source_pins(image);
+        const bool own     = resume && resume->snapshot_handle() == h;
+        out.consume_source = (consume || own) && p.checkpoints[h->index].pins == 0 &&
+                             states.can_recover_exclusively(image);
         out.transfers = c.snapshot.restore_requirements(p.directory);
         out.local_device =
             states.device_resident(image) &&
@@ -147,7 +134,19 @@ Session::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
             p.checkpoints.at(point).frontier() <= out.reused_tokens)
             out.private_points.push_back(point);
     for (const auto point : retired)
-        if ((!h || point != *h) && valid_checkpoint(point)) out.retired_points.push_back(point);
+        if ((!h || point != *h) && valid_checkpoint(point) &&
+            std::find(out.retired_points.begin(), out.retired_points.end(), point) ==
+                out.retired_points.end())
+            out.retired_points.push_back(point);
+    if (h) {
+        const auto& snapshot = p.checkpoints.at(*h).snapshot;
+        std::vector<const detail::Snapshot*> retired_snapshots;
+        for (auto point : out.retired_points)
+            retired_snapshots.push_back(&p.checkpoints.at(point).snapshot);
+        if (out.consume_source) retired_snapshots.push_back(&snapshot);
+        auto copies = snapshot.replay_requirements(p.directory, retired_snapshots);
+        out.transfers.insert(out.transfers.end(), copies.begin(), copies.end());
+    }
     return out;
 }
 
@@ -176,17 +175,14 @@ detail::SessionImpl::plan_binding(const RequestBasePlan& base, runtime::LaneId l
     const bool resident    = checkpoint && states.device_resident(image);
     const bool consume     = checkpoint && (own || candidate.consume_source) &&
                          checkpoints[source->index].pins == 0 &&
-                         states.checkpoint_references(image) == 1 && !states.source_pins(image);
+                         states.can_recover_exclusively(image);
     const bool split = checkpoint && !consume && resident && states.host_resident(image) &&
                        !states.source_pins(image);
     const auto target = resume ? resume->frontier() : frontier;
     const auto requested_peak =
-        resume
-            ? std::uint64_t(target) + (resume_kind == ExecutionUnitKind::Decode
-                                           ? std::min(shape.draft_tokens + 1, std::max(tokens, 1U))
-                                           : tokens)
-            : std::min<std::uint64_t>(base.summary().prompt_tokens,
-                                      std::uint64_t(frontier) + shape.prefill_chunk);
+        resume ? std::uint64_t(target) + (resume_kind == ExecutionUnitKind::Decode ? 1U : tokens)
+               : std::min<std::uint64_t>(base.summary().prompt_tokens,
+                                         std::uint64_t(frontier) + shape.prefill_chunk);
     auto peak =
         static_cast<std::uint32_t>(std::min<std::uint64_t>(requested_peak, shape.max_context));
     if (resume && resume_kind == ExecutionUnitKind::Prefill)
@@ -368,6 +364,16 @@ ContextProgress detail::SessionImpl::complete_context() {
         if (auto* tx = std::get_if<detail::BindOperation>(&operation.action)) {
             if (!tx->binding) throw std::logic_error("binding operation has no prepared sequence");
             auto& s = *tx->binding;
+            if (tx->resume) {
+                result.recovery = {
+                    .route = s.phase == detail::Phase::Replay ? GenerationRecoveryRoute::Replay
+                             : tx->source                     ? GenerationRecoveryRoute::Snapshot
+                                                              : GenerationRecoveryRoute::Direct,
+                    .begin_frontier  = tx->frontier,
+                    .frontier        = tx->frontier,
+                    .target_frontier = tx->target,
+                };
+            }
             for (std::uint16_t pool = 0; pool < p.directory.pool_count(); ++pool)
                 s.histories[pool] = migration.binding(pool)->commit();
             using StateAction = detail::StateBindingAction;
@@ -412,10 +418,10 @@ ContextProgress detail::SessionImpl::complete_context() {
             result.operations.partial_tail_cow_pages = tail_copies;
             result.sequence                          = p.handle(s);
             result.residency                         = p.member(s).residency;
-            result.replaying                         = s.phase == detail::Phase::Replay;
             result.private_points                    = std::move(tx->carried);
             result.retired_checkpoints               = std::move(tx->retired);
             p.sequences[tx->lane]                    = std::move(tx->binding);
+            p.resident_sequences.emplace(s.id, &s);
             tx->clones.clear();
         } else if (auto* tx = std::get_if<detail::CaptureOperation>(&operation.action)) {
             auto& s = *p.sequences[tx->lane];
@@ -465,6 +471,7 @@ ResourceReservation detail::SessionImpl::reserve_units(std::span<const Execution
 
     std::vector<Need> needed;
     ContextDemand demand;
+    const auto mark = p.next_membership_mark();
     for (const auto& unit : units) {
         auto& sequence = p.sequence(unit.sequence);
         if ((unit.kind == ExecutionUnitKind::Prefill || unit.kind == ExecutionUnitKind::Replay) &&
@@ -472,9 +479,9 @@ ResourceReservation detail::SessionImpl::reserve_units(std::span<const Execution
                 sequence.continuation.metadata.main_frontier &&
             sequence.continuation.metadata.main_frontier < sequence.request->summary.prompt_tokens)
             return {.status = runtime::UnitReservationStatus::ExecutionUnavailable};
-        if (std::any_of(needed.begin(), needed.end(),
-                        [&](const auto& n) { return n.sequence == &sequence; }))
+        if (sequence.membership_mark == mark)
             throw std::logic_error("execution reservation repeats a sequence");
+        sequence.membership_mark = mark;
         Need need{&sequence,
                   std::max(sequence.recovery_peak, p.unit_end(sequence, unit.kind, unit.tokens))};
         if (need.end > p.shape.max_context) throw std::out_of_range("execution exceeds context");

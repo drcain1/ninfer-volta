@@ -1,10 +1,12 @@
 #include "reference.h"
+#include "ops/ragged_fixture.h"
 #include "cuda_fixture.h"
 #include "core/decode_graph.h"
 #include "../../../../tools/support/kpool_prepare_fixture.h"
 
 #include <cmath>
 #include <iostream>
+#include <tuple>
 
 using namespace ninfer;
 using namespace ninfer::test;
@@ -18,18 +20,33 @@ int exact(const std::vector<T>& a, const std::vector<T>& b, const char* label) {
     return 1;
 }
 
-int verify(kp::Fixture& f) {
+int verify(kp::Fixture& f, bool check_workspace = true) {
     const auto& w         = f.w;
     const bool fp8        = f.cache.index.format == KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0;
     const bool fp8_latent = f.cache.latent.storage == ops::KpoolMlaStorage::Fp8E4m3fnGroup128Ue8m0;
     const int patterns = std::min(f.T, 7), count = patterns * f.B;
+    const auto weight_value = [&](int row, int k) {
+        if (!w.encoded) return double(kp::decode(w.weight.at(k, row)));
+        const auto& map = w.params.rows;
+        const std::array roles{map.latent, map.index_key, map.pool_gate, map.query,
+                               map.coefficients};
+        constexpr int origins[]{0, 512, 640, 768, 2304};
+        for (int i = 0; i < 5; ++i)
+            if (row >= origins[i] && row < origins[i] + roles[i].rows) {
+                const int physical_row = roles[i].row_begin + row - origins[i];
+                return roles[i].parent == 0 ? represented_weight(*w.encoded, physical_row, k)
+                                            : double(kp::decode(w.auxiliary->at(k, physical_row)));
+            }
+        throw std::logic_error("missing reference projection role");
+    };
     std::vector<std::vector<double>> projected(count, std::vector<double>(w.rows));
     parallel_rows(count * w.rows, std::uint64_t(count) * w.rows * 4096, [&](int lo, int hi) {
         for (int i = lo; i < hi; ++i) {
             const int row = i % w.rows, m = i / w.rows, b = m / patterns, t = m % patterns;
+            if (t >= f.valid.at(b)) continue;
             double value = 0;
             for (int k = 0; k < 4096; ++k)
-                value += double(kp::decode(w.weight.at(k, row))) * kp::decode(f.x.at(k, t, b));
+                value += weight_value(row, k) * kp::decode(f.x.at(k, t, b));
             projected[m][row] = value;
         }
     });
@@ -182,39 +199,65 @@ int verify(kp::Fixture& f) {
                     }
         }
     }
-    failures +=
-        latent.check("latent", fp8_latent ? kPreparedFp8LatentCriterion : kPreparedBf16Criterion) +
-        query.check("query", kPreparedBf16Criterion) +
-        raw_key.check("raw key", kPreparedBf16Criterion) +
-        raw_gate.check("raw gate", kPreparedBf16Criterion);
+    const bool a8 =
+        w.encoded &&
+        ops::allows_a8(std::get<ops::PairedProjectionWeights>(w.params.weights).first.policy);
+    const ReductionCriterion prepared_a8{.045, 1e-4, .075};
+    const ReductionCriterion encoded_a8{.085, 1e-4, .13};
+    const auto prepared = a8 ? prepared_a8 : kPreparedBf16Criterion;
+    failures += latent.check("latent", fp8_latent ? (a8 ? encoded_a8 : kPreparedFp8LatentCriterion)
+                                                  : prepared) +
+                query.check("query", prepared) + raw_key.check("raw key", prepared) +
+                raw_gate.check("raw gate", kPreparedBf16Criterion);
     // Record exposes the actual raw operands; update's reference includes their encoding.
-    failures += pooled.check("pool", fp8        ? kPooledFp8Criterion
-                                     : f.update ? kPooledBf16Criterion
-                                                : kPreparedBf16Criterion) +
-                coeff.check("coeff", kCoefficientCriterion) +
-                tail.check("tail", kPreparedBf16Criterion);
+    failures +=
+        pooled.check("pool", a8         ? (fp8 ? encoded_a8 : prepared_a8)
+                             : fp8      ? kPooledFp8Criterion
+                             : f.update ? kPooledBf16Criterion
+                                        : kPreparedBf16Criterion) +
+        coeff.check("coeff", a8 ? ReductionCriterion{.04, 1e-6, .06} : kCoefficientCriterion) +
+        tail.check("tail", prepared);
     failures += exact(cache, expected_cache, "cache") + exact(state, expected_state, "state") +
                 exact(actual_k, expected_k, "raw keys") + exact(actual_g, expected_g, "raw gates");
     for (const auto* v : {&f.x, &f.q, &f.keys, &f.gates}) failures += !v->guards();
     failures += !f.coeff.guards() || !f.tables.guards();
+    if (w.encoded)
+        failures += !w.encoded->unchanged() || w.auxiliary->download() != w.auxiliary->host;
     const auto capacity = f.update ? ops::kpool_mla_prepare_update_workspace_capacity_bytes
                                    : ops::kpool_mla_prepare_record_workspace_capacity_bytes;
-    failures +=
-        f.workspace->used() != 0 || f.workspace->peak_used() > f.workspace_bytes ||
-        f.workspace->peak_used() !=
-            capacity(w.profile(), f.cache.latent.storage, f.cache.index.format, f.B, f.T, f.T,
-                     cuda_environment().context.execution_view().multiprocessor_count());
+    if (check_workspace)
+        failures +=
+            f.workspace->used() != 0 || f.workspace->peak_used() > f.workspace_bytes ||
+            f.workspace->peak_used() !=
+                capacity(w.profile(), f.cache.latent.storage, f.cache.index.format, f.B, f.T, f.T,
+                         cuda_environment().context.execution_view().multiprocessor_count());
     return failures;
 }
 
 int run(kp::Projection mode, int T, int B, bool update, bool graph, int phase, bool fp8 = false,
-        bool fp8_latent = false) {
+        bool fp8_latent = false, kp::ProjectionFormat format = kp::ProjectionFormat::BFloat16,
+        bool a16_only = false, bool padded = false) {
     auto& device = cuda_environment().context;
-    kp::Weights weights(device.device(), mode);
-    kp::Fixture f(weights, device.execution_view(), T, B, update, true, true, update, phase,
+    kp::Weights weights(device.device(), mode, format);
+    if (a16_only)
+        std::get<ops::PairedProjectionWeights>(weights.params.weights).first.policy =
+            ops::LinearPolicy::A16Only;
+    kp::Fixture f(weights, device.execution_view(), T, B, update, !padded, true, update, phase,
                   fp8 ? KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0 : KvCacheVectorFormat::BFloat16,
                   fp8_latent ? ops::KpoolMlaStorage::Fp8E4m3fnGroup128Ue8m0
                              : ops::KpoolMlaStorage::BFloat16);
+    if (padded) {
+        for (int b = 0; b < B; ++b) {
+            if (b == 0 || b == B / 2 || b == B - 1) continue;
+            f.valid.at(b)     = 0;
+            f.selectors.at(b) = f.offsets.at(b) = -1;
+            f.before_offsets.at(b) = f.after_offsets.at(b) = -1;
+            for (int t = 0; t < T; ++t) f.positions.at(t, b) = -1;
+        }
+        for (auto* v : {&f.valid, &f.selectors, &f.offsets, &f.positions}) v->upload();
+        f.before_offsets.upload();
+        f.after_offsets.upload();
+    }
     // Seven independent activation vectors keep long-window oracle cost bounded. Every output
     // column is still checked, including page placements, padding, and tail/record write sets.
     for (int b = 0; b < B; ++b)
@@ -252,13 +295,172 @@ int run(kp::Projection mode, int T, int B, bool update, bool graph, int phase, b
     return verify(f);
 }
 
-int inert(bool update, bool fp8 = false, bool fp8_latent = false) {
+enum class TailAlias { Disjoint, InPlace, Mixed };
+
+int ragged_prepare(std::vector<int> lengths, kp::Projection projection, kp::ProjectionFormat format,
+                   bool fp8, bool a16_only, TailAlias alias, int phase, bool replay = false) {
+    RaggedFixture ragged(std::move(lengths));
+    const int width = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
+    const int n = ragged.tokens(), s = ragged.segments();
+    const auto execution = cuda_environment().context.execution_view();
+    kp::Weights weights(execution.device(), projection, format);
+    if (a16_only)
+        std::get<ops::PairedProjectionWeights>(weights.params.weights).first.policy =
+            ops::LinearPolicy::A16Only;
+    kp::Fixture f(
+        weights, execution, width, s, true, false, true, alias == TailAlias::InPlace, phase,
+        fp8 ? KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0 : KvCacheVectorFormat::BFloat16,
+        fp8 ? ops::KpoolMlaStorage::Fp8E4m3fnGroup128Ue8m0 : ops::KpoolMlaStorage::BFloat16);
+    if (alias == TailAlias::Mixed)
+        for (int b = 0; b < s; b += 2) f.after_offsets.at(b) = f.before_offsets.at(b);
+    f.after_offsets.upload();
+    f.valid.host = ragged.lengths;
+    f.valid.upload();
+    const auto bytes = ops::kpool_mla_prepare_update_ragged_workspace_capacity_bytes(
+        weights.profile(), f.cache.latent.storage, f.cache.index.format, n, n, s, s,
+        execution.multiprocessor_count());
+    GuardedDeviceBuffer storage(bytes + 2ULL * n * (4096 + weights.q) +
+                                4ULL * n * (1 + weights.heads) + 4 * 256);
+    MemoryArena arena(storage.span());
+    const auto x      = arena.alloc(DType::BF16, {4096, n});
+    const auto pos    = arena.alloc(DType::I32, {n});
+    const auto q      = weights.q ? arena.alloc(DType::BF16, {weights.q, n}) : Tensor{};
+    const auto coeff  = weights.heads ? arena.alloc(DType::FP32, {weights.heads, n}) : Tensor{};
+    const auto prefix = arena.used();
+    const auto aligned_prefix = (prefix + 255) / 256 * 256;
+    const ops::KpoolMlaRaggedBatchView batch{ragged.view, pos, f.selectors.view};
+    const auto fill = [&](int seed) {
+        for (int b = 0; b < s; ++b)
+            for (int t = 0; t < ragged.lengths[b]; ++t)
+                for (int k = 0; k < 4096; ++k)
+                    f.x.at(k, t, b) = kp::sample(k + 4096 * (t % 7) + 9397 * b + seed, 1.F / 256);
+        const auto x_host    = ragged.pack(f.x.host, width, 4096);
+        const auto positions = ragged.pack(f.positions.host, width, 1);
+        CUDA_CHECK(cudaMemcpy(x.data, x_host.data(), x.bytes(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(pos.data, positions.data(), pos.bytes(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    };
+    const auto launch = [&](MemoryArena& scratch) {
+        ops::kpool_mla_prepare_update(x, weights.params, batch, f.before, f.cache, f.after,
+                                      {q, coeff}, scratch, execution);
+    };
+    const auto check = [&] {
+        cuda_environment().context.synchronize();
+        if (q.data) {
+            const auto padded =
+                ragged.unpack(from_device<std::uint16_t>(q.data, 1536 * n), width, 1536);
+            f.q.storage.copy_from_host(padded.data(), padded.size() * 2, 256);
+        }
+        if (coeff.data) {
+            const auto padded = ragged.unpack(from_device<float>(coeff.data, 32 * n), width, 32);
+            f.coeff.storage.copy_from_host(padded.data(), padded.size() * 4, 256);
+        }
+        return verify(f, false) + storage.verify_guards("ragged prepare arena") +
+               (arena.used() != prefix || arena.peak_used() != aligned_prefix + bytes);
+    };
+    fill(317);
+    int failures = 0;
+    if (replay) {
+        MemoryArena overlapping(storage.span());
+        bool rejected = false;
+        try {
+            launch(overlapping);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += !rejected || overlapping.used() != 0;
+        DecodeGraphDefinition capture;
+        capture.capture(execution.stream(), [&] { launch(arena); });
+        DecodeGraphExecutable graph;
+        graph.instantiate(capture);
+        graph.launch(execution.stream());
+        failures += check();
+
+        CUDA_CHECK(cudaMemset(f.packed.storage().data, 0xa5, f.packed.storage().bytes));
+        const auto stride = std::int64_t(f.state_layout.image_bytes + 256);
+        for (int b = 0; b < s; ++b) {
+            const auto delta = s * stride;
+            f.before_offsets.at(b) += delta;
+            f.after_offsets.at(b) +=
+                f.after_offsets.at(b) == f.before_offsets.at(b) ? -delta : delta;
+            f.selectors.at(b) = b;
+            ++f.bases[b];
+            for (int t = 0; t < ragged.lengths[b]; ++t) f.positions.at(t, b) = f.bases[b] + t;
+            for (int kind = 0; kind < 2; ++kind)
+                for (int r = 0; r < 3; ++r)
+                    for (int d = 0; d < 128; ++d)
+                        f.state_host[f.state_index(false, kind, b, r, d)] =
+                            r < f.bases[b] % 4
+                                ? kp::sample(d + 128 * r + 777 * b + 99 * kind, 1.F / 512)
+                                : 0;
+        }
+        f.selectors.upload();
+        f.before_offsets.upload();
+        f.after_offsets.upload();
+        f.state.copy_from_host(f.state_host.data(), f.state.size());
+        fill(731);
+        graph.launch(execution.stream());
+        failures += check();
+    } else {
+        launch(arena);
+        failures += check();
+    }
+    return failures;
+}
+
+int ragged_prepare_capacity() {
+    const auto execution = cuda_environment().default_execution;
+    kp::Weights mx(execution.device(), kp::Projection::History, kp::ProjectionFormat::Mxfp8);
+    int failures                = 0;
+    auto mx_a16                 = mx.profile();
+    mx_a16.weights.first.policy = ops::LinearPolicy::A16Only;
+    for (const auto profile :
+         {kp::bf16_prepare_profile(kp::Projection::History),
+          kp::bf16_prepare_profile(kp::Projection::Full), mx.profile(), mx_a16}) {
+        const auto bytes = [&](int lo, int hi, int min_segments, int max_segments) {
+            return ops::kpool_mla_prepare_update_ragged_workspace_capacity_bytes(
+                profile, ops::KpoolMlaStorage::BFloat16, KvCacheVectorFormat::BFloat16, lo, hi,
+                min_segments, max_segments, execution.multiprocessor_count());
+        };
+        // A moved cut may produce any of these widths. Independently scan the
+        // rectangular per-width capacities, including the short split routes.
+        std::size_t one_window_peak = 0;
+        for (int n = 1; n <= 1024; ++n)
+            one_window_peak =
+                std::max(one_window_peak,
+                         ops::kpool_mla_prepare_update_workspace_capacity_bytes(
+                             profile, ops::KpoolMlaStorage::BFloat16, KvCacheVectorFormat::BFloat16,
+                             1, n, n, execution.multiprocessor_count()));
+        failures += bytes(1025, 1025, 1025, 1025) != one_window_peak;
+        for (const auto [lo, hi, first, last] : {std::array{1, 133, 1, 5},
+                                                 {1000, 1160, 2, 4},
+                                                 {1019, 1031, 1025, 1029},
+                                                 {2045, 2055, 1, 3},
+                                                 {2199, 3350, 2, 3}}) {
+            std::size_t peak = 0;
+            for (int n = lo; n <= hi; ++n)
+                for (int s = first; s <= std::min(last, n); ++s)
+                    peak = std::max(peak, bytes(n, n, s, s));
+            failures += peak != bytes(lo, hi, first, last);
+        }
+        failures += bytes(1025, 1025, 2, 2) != bytes(1025, 1025, 1025, 1025) + 3072;
+    }
+    return failures;
+}
+
+int inert(bool update, bool fp8 = false, bool fp8_latent = false,
+          kp::ProjectionFormat format = kp::ProjectionFormat::BFloat16, int tokens = 9,
+          int batch = 3) {
     auto& device = cuda_environment().context;
-    kp::Weights weights(device.device(), kp::Projection::Full);
-    kp::Fixture f(weights, device.execution_view(), 9, 3, update, false, true, update, 0,
+    kp::Weights weights(device.device(), kp::Projection::Full, format);
+    kp::Fixture f(weights, device.execution_view(), tokens, batch, update, false, true, update, 0,
                   fp8 ? KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0 : KvCacheVectorFormat::BFloat16,
                   fp8_latent ? ops::KpoolMlaStorage::Fp8E4m3fnGroup128Ue8m0
                              : ops::KpoolMlaStorage::BFloat16);
+    DecodeGraphDefinition capture;
+    DecodeGraphExecutable graph;
+    if (format != kp::ProjectionFormat::BFloat16) {
+        capture.capture(device.stream(), [&] { f.launch(device.execution_view()); });
+        graph.instantiate(capture);
+    }
     for (int b = 0; b < f.B; ++b) {
         f.valid.at(b)     = 0;
         f.selectors.at(b) = f.offsets.at(b) = -1;
@@ -268,9 +470,32 @@ int inert(bool update, bool fp8 = false, bool fp8_latent = false) {
     for (auto* v : {&f.valid, &f.selectors, &f.offsets, &f.positions}) v->upload();
     f.before_offsets.upload();
     f.after_offsets.upload();
-    f.launch(device.execution_view());
+    if (format != kp::ProjectionFormat::BFloat16)
+        graph.launch(device.stream());
+    else
+        f.launch(device.execution_view());
     device.synchronize();
     return verify(f);
+}
+
+int workspace_interval() {
+    int failures = 0;
+    for (bool update : {false, true}) {
+        const auto capacity = update ? ops::kpool_mla_prepare_update_workspace_capacity_bytes
+                                     : ops::kpool_mla_prepare_record_workspace_capacity_bytes;
+        for (auto [B, lo, hi] :
+             {std::tuple{65, 1, 129}, {129, 1, 31}, {1025, 1023, 1025}, {65537, 1, 17}}) {
+            const auto bytes = [&](int first, int last) {
+                return capacity(kp::bf16_prepare_profile(kp::Projection::Full),
+                                ops::KpoolMlaStorage::BFloat16, KvCacheVectorFormat::BFloat16, B,
+                                first, last, 48);
+            };
+            std::size_t maximum = 0;
+            for (int T = lo; T <= hi; ++T) maximum = std::max(maximum, bytes(T, T));
+            failures += bytes(lo, hi) != maximum;
+        }
+    }
+    return failures;
 }
 
 int admission() {
@@ -315,7 +540,62 @@ int admission() {
 
 int main(int argc, char** argv) {
     OpSuite suite;
+    suite.add("kpool_prepare/ragged/bf16_carry_then_complete", [] {
+        return ragged_prepare({1025, 1024}, kp::Projection::Full, kp::ProjectionFormat::BFloat16,
+                              false, false, TailAlias::Mixed, 1);
+    });
+    suite.add("kpool_prepare/ragged/fp8_carry_then_complete", [] {
+        return ragged_prepare({1023, 1025, 1024}, kp::Projection::Full,
+                              kp::ProjectionFormat::BlockFp8, true, false, TailAlias::Mixed, 1);
+    });
+    suite.add("kpool_prepare/ragged/bf16_ping_pong", [] {
+        // A multiple of the window width forces both cuts. The middle window
+        // reads carry for segment zero and writes it for segment one.
+        return ragged_prepare({1025, 1024, 1023}, kp::Projection::Full,
+                              kp::ProjectionFormat::BFloat16, false, false, TailAlias::Mixed, 1);
+    });
+    suite.add("kpool_prepare/ragged/block_fp8_replay", [] {
+        return ragged_prepare({1023, 2, 1025}, kp::Projection::QueryAndHistory,
+                              kp::ProjectionFormat::BlockFp8, true, false, TailAlias::Mixed, 1,
+                              true);
+    });
+    suite.add("kpool_prepare/ragged/mxfp8_a16", [] {
+        return ragged_prepare({3, 62, 63}, kp::Projection::History, kp::ProjectionFormat::Mxfp8,
+                              false, true, TailAlias::Disjoint, 2);
+    });
+    suite.add("kpool_prepare/ragged/mxfp8_a8", [] {
+        return ragged_prepare({513, 512}, kp::Projection::Full, kp::ProjectionFormat::Mxfp8, true,
+                              false, TailAlias::InPlace, 3);
+    });
+    suite.add("kpool_prepare/ragged/split_history", [] {
+        return ragged_prepare({1, 126, 1}, kp::Projection::History, kp::ProjectionFormat::BFloat16,
+                              false, false, TailAlias::Disjoint, 1);
+    });
+    suite.add("kpool_prepare/ragged/capacity", ragged_prepare_capacity);
     suite.add("kpool_prepare/admission", admission);
+    suite.add("kpool_prepare/large_batch/workspace_interval", workspace_interval,
+              {{"suite", "concurrency"}});
+    suite.add("kpool_prepare/large_batch/bf16_record",
+              [] {
+                  return run(kp::Projection::Full, 1, 9, false, true, 3, false, false,
+                             kp::ProjectionFormat::BFloat16, false, true);
+              },
+              {{"suite", "concurrency"}, {"execution", "graph"}});
+    suite.add("kpool_prepare/large_batch/fp8_update",
+              [] {
+                  return run(kp::Projection::Full, 4, 17, true, true, 3, true, true,
+                             kp::ProjectionFormat::BlockFp8, false, true);
+              },
+              {{"suite", "concurrency"}, {"execution", "graph"}});
+    suite.add("kpool_prepare/large_batch/mxfp8_window",
+              [] {
+                  return run(kp::Projection::Full, 9, 129, true, true, 3, true, true,
+                             kp::ProjectionFormat::Mxfp8, false, true);
+              },
+              {{"suite", "concurrency"}, {"execution", "graph"}});
+    suite.add("kpool_prepare/large_batch/inert",
+              [] { return inert(false, true, true, kp::ProjectionFormat::Mxfp8, 1, 65); },
+              {{"suite", "concurrency"}, {"execution", "graph"}});
     for (bool update : {false, true})
         suite.add(std::string("kpool_prepare/inert/") + (update ? "update" : "record"),
                   [=] { return inert(update); });
@@ -379,5 +659,113 @@ int main(int argc, char** argv) {
                         {{"format", "fp8"}, {"execution", T == 513 ? "graph" : "eager"}});
         }
     }
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (auto mode :
+             {kp::Projection::Full, kp::Projection::QueryAndHistory, kp::Projection::History})
+            for (bool update : {false, true}) {
+                const int T = update ? 17 : mode == kp::Projection::Full ? 1 : 9;
+                suite.add(
+                    std::string("kpool_prepare/native/") + kp::name(format) + "/" + kp::name(mode) +
+                        (update ? "/update" : "/record"),
+                    [=] { return run(mode, T, 3, update, update, 3, update, !update, format); },
+                    {{"format", kp::name(format)}, {"execution", update ? "graph" : "eager"}});
+            }
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (auto mode :
+             {kp::Projection::Full, kp::Projection::QueryAndHistory, kp::Projection::History})
+            for (bool update : {false, true})
+                suite.add(std::string("kpool_prepare/native/") + kp::name(format) + "/decode/" +
+                              kp::name(mode) + (update ? "/update" : "/record"),
+                          [=] { return run(mode, 4, 5, update, true, 3, true, true, format); },
+                          {{"format", kp::name(format)}, {"execution", "graph"}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (auto [T, B] : {std::pair{5, 3}, {6, 5}})
+            suite.add(
+                std::string("kpool_prepare/native/") + kp::name(format) + "/decode/" +
+                    std::to_string(T) + "x" + std::to_string(B),
+                [=] { return run(kp::Projection::Full, T, B, true, true, 3, true, true, format); },
+                {{"format", kp::name(format)}, {"execution", "graph"}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        suite.add(
+            std::string("kpool_prepare/native/") + kp::name(format) + "/window",
+            [=] { return run(kp::Projection::Full, 1025, 1, true, false, 3, true, true, format); },
+            {{"format", kp::name(format)}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        suite.add(
+            std::string("kpool_prepare/native/") + kp::name(format) + "/history_short",
+            [=] { return run(kp::Projection::History, 4, 1, false, false, 3, true, true, format); },
+            {{"format", kp::name(format)}});
+    for (auto mode : {kp::Projection::QueryAndHistory, kp::Projection::History})
+        suite.add(std::string("kpool_prepare/native/mxfp8/tiles/") + kp::name(mode),
+                  [=] {
+                      return run(mode, 256, 1, true, false, 3, true, true,
+                                 kp::ProjectionFormat::Mxfp8);
+                  },
+                  {{"format", "mxfp8"}});
+    for (auto [T, B] : {std::pair{33, 1}, {6, 8}})
+        for (bool update : {false, true})
+            suite.add("kpool_prepare/native/mxfp8/query-history/" + std::to_string(T) + "x" +
+                          std::to_string(B) + (update ? "/update" : "/record"),
+                      [=] {
+                          return run(kp::Projection::QueryAndHistory, T, B, update, true, 3, true,
+                                     true, kp::ProjectionFormat::Mxfp8);
+                      },
+                      {{"format", "mxfp8"}, {"execution", "graph"}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (auto [T, B] : {std::pair{128, 1}, {193, 1}, {257, 1}, {4096, 1}, {4097, 1}, {1025, 8}})
+            suite.add(
+                std::string("kpool_prepare/native/") + kp::name(format) + "/extended/" +
+                    std::to_string(T) + "x" + std::to_string(B),
+                [=] { return run(kp::Projection::Full, T, B, true, true, 3, true, true, format); },
+                {{"format", kp::name(format)}, {"execution", "graph"}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (bool update : {false, true})
+            suite.add(std::string("kpool_prepare/native/") + kp::name(format) + "/inert/" +
+                          (update ? "update" : "record"),
+                      [=] { return inert(update, true, true, format); },
+                      {{"format", kp::name(format)}, {"execution", "graph"}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (bool update : {false, true})
+            suite.add(std::string("kpool_prepare/native/") + kp::name(format) + "/inert_t1/" +
+                          (update ? "update" : "record"),
+                      [=] { return inert(update, true, true, format, 1); },
+                      {{"format", kp::name(format)}, {"execution", "graph"}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (int tokens : {17, 129})
+            suite.add(std::string("kpool_prepare/native/") + kp::name(format) + "/inert-t" +
+                          std::to_string(tokens),
+                      [=] { return inert(true, true, true, format, tokens); },
+                      {{"format", kp::name(format)}, {"execution", "graph"}});
+    for (auto mode :
+         {kp::Projection::Full, kp::Projection::QueryAndHistory, kp::Projection::History})
+        suite.add(std::string("kpool_prepare/native/mxfp8/short-boundary/") + kp::name(mode),
+                  [=] {
+                      return run(mode, mode == kp::Projection::Full ? 49 : 65, 1, true, true, 3,
+                                 true, true, kp::ProjectionFormat::Mxfp8);
+                  },
+                  {{"format", "mxfp8"}, {"execution", "graph"}});
+    for (auto format : {kp::ProjectionFormat::BlockFp8, kp::ProjectionFormat::Mxfp8})
+        for (bool update : {false, true})
+            suite.add(std::string("kpool_prepare/native/") + kp::name(format) + "/single/" +
+                          (update ? "update" : "record"),
+                      [=] {
+                          return run(kp::Projection::Full, 1, 1, update, true, 3, true, true,
+                                     format);
+                      },
+                      {{"format", kp::name(format)}, {"execution", "graph"}});
+    for (auto mode :
+         {kp::Projection::Full, kp::Projection::QueryAndHistory, kp::Projection::History})
+        suite.add(std::string("kpool_prepare/native/mxfp8/aux_record/") + kp::name(mode),
+                  [=] {
+                      return run(mode, 512, 3, false, true, 3, true, true,
+                                 kp::ProjectionFormat::Mxfp8);
+                  },
+                  {{"format", "mxfp8"}, {"execution", "graph"}});
+    suite.add("kpool_prepare/native/mxfp8/a16",
+              [] {
+                  return run(kp::Projection::Full, 65, 1, true, false, 3, false, false,
+                             kp::ProjectionFormat::Mxfp8, true);
+              },
+              {{"format", "mxfp8"}});
     return suite.main(argc, argv);
 }

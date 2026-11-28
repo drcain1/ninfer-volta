@@ -336,6 +336,14 @@ def test_result_record_parses_production_timings(
     assert record["metrics"]["decode_scheduler_yield_us_per_round"] == pytest.approx(
         100000.0
     )
+    event["timings_seconds"]["ttft"] = None
+    event["result"]["finish_reason"] = "cancelled"
+    event["result"]["completion_tokens"] = 0
+    response["usage"]["completion_tokens"] = 0
+    cancelled = build_result_record(
+        spec, "cancelled-prefill-bindings", payload, response, event
+    )
+    assert cancelled["metrics"]["server_ttft_ms"] is None
 
 
 @pytest.mark.parametrize("resource_case", ["single", "pair", "missing", "partial"])
@@ -361,6 +369,16 @@ def test_startup_resources_reach_concurrency_and_ttft_reports(
             "context_device_bytes": sum(
                 rank["budget"]["context_capacity_bytes"] for rank in ranks
             ),
+        },
+        "speculative": {
+            "backend": "mtp",
+            "length_policy": "adaptive",
+            "draft_window": 3,
+            "calibrated": True,
+            "calibration_anchors": 16,
+            "calibration_contexts": 4,
+            "calibration_seconds": 0.75,
+            "target_widths": [1, 2, 4],
         },
     }
     start = {
@@ -434,7 +452,11 @@ def test_startup_resources_reach_concurrency_and_ttft_reports(
     observed = run["global_diagnostics"]
     assert observed["reason"] == "runtime_intervals_missing"
     if resource_case in ("single", "pair"):
-        expected = {"status": "available", **resources}
+        expected = {
+            "status": "available",
+            "ranks": ranks,
+            "total_allocations": resources["total_allocations"],
+        }
     else:
         reason = (
             "startup_resources_missing"

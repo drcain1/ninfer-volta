@@ -1,24 +1,28 @@
 #include "ops/linear_attention/kimi_delta_attention/plan.h"
 #include "ops/linear_attention/kimi_delta_attention/input_conv/launch.h"
-#include <climits>
+#include <limits>
 
 namespace ninfer::ops::detail::kimi_delta_attention {
-int select_value_tile(int value_heads, int multiprocessor_count) {
-    // Small grids need the narrowest stripe. Otherwise use a fixed cost model
-    // to balance SM waves against stripe width. These are scheduling heuristics,
-    // not measured V100 latencies. Wider stripes retain more state per CTA.
-    if (static_cast<std::int64_t>(value_heads) * 16 <= multiprocessor_count) return 8;
-    int best               = 64;
-    std::int64_t best_work = INT64_MAX;
+int select_value_tile(int value_heads, int multiprocessor_count, int active_segments,
+                      int total_chunks, int longest_chunks) {
+    const auto head_groups = static_cast<std::int64_t>(value_heads) * active_segments;
+    if (head_groups <= multiprocessor_count / 16) return 8;
+    int best                    = 64;
+    double best_work            = std::numeric_limits<double>::infinity();
+    const double average_chunks = static_cast<double>(total_chunks) / active_segments;
 
     struct Choice {
         int tile, cost;
     };
 
     for (const auto [tile, cost] : {Choice{64, 34}, Choice{32, 20}, Choice{16, 13}}) {
-        const auto blocks = static_cast<std::int64_t>(value_heads) * (kStateDim / tile);
-        const auto waves  = (blocks + multiprocessor_count - 1) / multiprocessor_count;
-        const auto work   = waves * cost;
+        const int stripes = kStateDim / tile;
+        const auto waves =
+            common::div_up(head_groups * stripes, std::int64_t(multiprocessor_count));
+        const auto tail_waves =
+            common::div_up(std::int64_t(value_heads) * stripes, std::int64_t(multiprocessor_count));
+        const double work =
+            std::max(waves * average_chunks, tail_waves * double(longest_chunks)) * cost;
         if (work < best_work) {
             best      = tile;
             best_work = work;
@@ -31,11 +35,18 @@ int recurrence_window_tokens(int, int tokens) { return tokens; }
 
 int recurrence_window_peak(int, int, int last) { return last; }
 
-int select_record_rows(int, int, int) { return 4; }
+int ragged_window_chunks(int, int chunks) { return chunks; }
 
-FoldSchedule select_fold_schedule(int layers, int heads, int width, int batch, int sms) {
-    if (std::int64_t(layers) * heads * batch < 2LL * sms) return {4, 4};
-    return width <= 8 ? FoldSchedule{16, 4} : FoldSchedule{8, 4};
+int ragged_window_peak(int, int, int last) { return last; }
+
+RecordSchedule select_record_schedule(int heads, int tokens, int batch) {
+    if (heads == 32 && tokens >= 16 && batch >= 64) return {16, true, 16};
+    return {4};
+}
+
+int select_fold_warps(int layers, int heads, int batch, int multiprocessors) {
+    const auto groups = std::int64_t(layers) * heads * batch;
+    return 2 * groups >= multiprocessors && groups <= 16LL * multiprocessors ? 8 : 4;
 }
 } // namespace ninfer::ops::detail::kimi_delta_attention
 

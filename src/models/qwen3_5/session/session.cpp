@@ -1,11 +1,12 @@
 #include "models/qwen3_5/session/internal.h"
+#include "core/paged_kv_geometry.h"
 
 #include <stdexcept>
 #include <utility>
 
 namespace ninfer::models::qwen3_5 {
 
-RequestBasePlan::RequestBasePlan(std::shared_ptr<detail::RequestBasePlanImpl> impl) noexcept
+RequestBasePlan::RequestBasePlan(std::shared_ptr<const detail::RequestBasePlanImpl> impl) noexcept
     : impl_(std::move(impl)) {}
 
 RequestBasePlan::RequestBasePlan(RequestBasePlan&&) noexcept = default;
@@ -24,16 +25,9 @@ const models::frontend::PreparedContextCache& RequestBasePlan::context_cache() c
     return impl_ != nullptr ? impl_->context_cache : empty;
 }
 
-std::optional<PrefixShortlistKey>
-RequestBasePlan::prefix_shortlist_key(std::uint32_t frontier) const noexcept {
-    if (impl_ == nullptr || frontier == 0 || frontier > impl_->prefix_digests.size()) {
-        return std::nullopt;
-    }
-    return PrefixShortlistKey{
-        .digests      = impl_->prefix_digests.at(frontier),
-        .frontier     = frontier,
-        .identity_tag = impl_->prefix_identity_tag,
-    };
+std::optional<PrefixKey> RequestBasePlan::prefix_key(std::uint32_t frontier) const {
+    if (!impl_ || !frontier || frontier > impl_->summary.prompt_tokens) return {};
+    return impl_->query.key(frontier);
 }
 
 ResumeState::ResumeState(std::unique_ptr<detail::ResumeStateImpl> impl) noexcept
@@ -60,8 +54,8 @@ PreparedSession::~PreparedSession()                                     = defaul
 
 PreparedSession prepare_session(std::shared_ptr<const ModelDefinition> definition,
                                 SessionPlan plan) {
-    return PreparedSession(
-        std::make_unique<detail::SessionImpl>(std::move(definition), std::move(plan)));
+    if (!definition) throw std::invalid_argument("Session preparation is incomplete");
+    return PreparedSession(std::make_unique<detail::SessionImpl>(std::move(plan)));
 }
 
 Session::Session(PreparedSession&& prepared, runtime::Executor<ExecutionTypes>& executor)
@@ -114,8 +108,8 @@ BindingEvaluation Session::assess_binding(const RequestBasePlan& base, runtime::
     return impl_->plan_binding(base, lane, candidate, resume, kind, tokens).evaluation;
 }
 
-PrefixShortlistKey Session::checkpoint_key(CheckpointHandle h, std::uint32_t f) const {
-    return impl_->checkpoint_key(h, f);
+PrefixKey Session::checkpoint_key(CheckpointHandle h) const {
+    return impl_->checkpoint(h).snapshot.input_prefix().key();
 }
 
 std::span<const runtime::KvPoolDescriptor> Session::kv_pools() const noexcept {
@@ -181,11 +175,16 @@ std::uint32_t Session::checkpoint_recovery_frontier(CheckpointHandle retained,
 
 context::RecoveryEvaluation<>
 Session::evaluate_recovery(std::span<const CheckpointHandle> advertised) const {
-    impl_->recovery_index.synchronize(qwen::RecoveryStoreView{impl_->checkpoints});
+    impl_->recovery_index.synchronize(
+        context::RecoveryStoreView{impl_->checkpoints, impl_->prefixes});
     return impl_->recovery_index.evaluate(advertised);
 }
 
 std::size_t Session::checkpoint_extent() const noexcept { return impl_->checkpoints.size(); }
+
+std::uint64_t Session::checkpoint_catalog_revision() const noexcept {
+    return impl_->checkpoints.revision();
+}
 
 std::vector<runtime::ContextTransferRequirement>
 Session::checkpoint_restore_requirements(CheckpointHandle h) const {
@@ -231,12 +230,22 @@ BindingReservation Session::start_binding(const RequestBasePlan& base, runtime::
     return impl_->start_binding(base, lane, source, resume, kind, tokens);
 }
 
-bool Session::start_capture(SequenceHandle h) { return impl_->start_capture(h); }
+runtime::ContextStart Session::start_capture(SequenceHandle h) { return impl_->start_capture(h); }
 
-std::vector<std::uint32_t> Session::capture_frontiers(SequenceHandle h) const {
+bool Session::retry_capture(SequenceHandle h) { return impl_->retry_capture(h); }
+
+std::vector<CheckpointHandle> Session::share_capture(SequenceHandle h, CheckpointHandle source) {
+    return impl_->share_capture(h, source);
+}
+
+std::vector<std::uint32_t> Session::capture_frontiers(SequenceHandle h, std::uint32_t begin,
+                                                      std::uint32_t end) const {
     std::vector<std::uint32_t> result;
-    for (const auto& point : impl_->requests[impl_->lane(h)].capture_groups)
-        result.push_back(point.frontier);
+    const auto& points = impl_->requests[impl_->lane(h)].capture_groups;
+    for (auto it = std::upper_bound(points.begin(), points.end(), begin,
+                                    [](auto f, const auto& point) { return f < point.frontier; });
+         it != points.end() && it->frontier <= end; ++it)
+        result.push_back(it->frontier);
     return result;
 }
 
@@ -250,8 +259,9 @@ bool Session::capture_is_shared(SequenceHandle h) const {
 bool Session::capture_is_input(SequenceHandle h) const { return impl_->capture_is_input(h); }
 
 std::optional<CapturePreparation>
-Session::prepare_capture(SequenceHandle h, std::span<const CheckpointHandle> host_victims) {
-    return impl_->prepare_capture(h, host_victims);
+Session::prepare_capture(SequenceHandle h, std::span<const CheckpointHandle> victims,
+                         runtime::CaptureStorage storage) {
+    return impl_->prepare_capture(h, victims, storage);
 }
 
 void Session::skip_capture(SequenceHandle h, runtime::CaptureSkip reason) {
@@ -329,8 +339,27 @@ bool Session::recovery_pending(SequenceHandle sequence) const noexcept {
 
 bool Session::has_context_operation() const noexcept { return impl_->has_context_operation(); }
 
-std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle h, bool c) {
-    return impl_->start_prefill(h, c);
+runtime::PrefillBudgetPolicy Session::prefill_budget_policy() const noexcept {
+    return {.max_tokens_global           = impl_->prefill_chunk,
+            .max_tokens_per_placement    = impl_->prefill_chunk,
+            .max_sequences_per_step      = impl_->max_concurrency,
+            .max_sequences_per_placement = impl_->max_concurrency};
+}
+
+runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) const {
+    auto info      = impl_->prefill_candidate(handle);
+    info.placement = placement(handle);
+    return info;
+}
+
+std::optional<runtime::ExecutionTicket> Session::start_prefill(SequenceHandle h, bool constrained) {
+    return impl_->start_prefill(h, constrained);
+}
+
+std::optional<runtime::ExecutionTicket>
+Session::start_prefill(std::span<const SequenceHandle> members,
+                       std::span<const runtime::PrefillGrant> grants) {
+    return impl_->start_prefill(members, grants);
 }
 
 std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle h) {
@@ -339,14 +368,21 @@ std::optional<runtime::ExecutionTicket> Session::start_replay(SequenceHandle h) 
 
 std::optional<runtime::ExecutionTicket>
 Session::start_decode(std::span<const SequenceHandle> h, std::span<const runtime::RoundBudget> b,
-                      std::span<const bool> c) {
-    return impl_->start_decode(h, b, c);
+                      std::span<const std::uint8_t> c) {
+    return start_decode_round(h, {.budgets = b}, c);
 }
 
 std::optional<runtime::ExecutionTicket>
-Session::start_control(std::span<const SequenceHandle> h, std::span<const TokenId> ids,
-                       std::uint32_t stride, std::span<const std::optional<std::uint32_t>> splits) {
-    return impl_->start_control(h, ids, stride, splits);
+Session::start_decode_round(std::span<const SequenceHandle> members,
+                            speculative::DecodeRoundRequest selection,
+                            std::span<const std::uint8_t> constrained) {
+    return impl_->start_decode_round(members, selection, constrained);
+}
+
+std::optional<runtime::ExecutionTicket> Session::start_control(std::span<const SequenceHandle> h,
+                                                               std::span<const TokenId> ids,
+                                                               std::uint32_t stride) {
+    return impl_->start_control(h, ids, stride);
 }
 
 std::optional<runtime::ExecutionTicket> Session::start_score(qwen::PreparedPrompt&& prompt,
@@ -382,6 +418,60 @@ void Session::fail_all_cleanup() noexcept { impl_->fail_all_cleanup(); }
 
 PhysicalUsageSnapshot Session::physical_usage() const noexcept { return impl_->physical_usage(); }
 
+std::optional<runtime::ExecutionTicket>
+Session::start_decode_probe(std::span<const SequenceHandle> members,
+                            const speculative::RoundRoute& route,
+                            std::span<const std::uint32_t> extents,
+                            std::span<const std::uint8_t> constrained, bool record_online_cost) {
+    return start_decode_round(
+        members, {.extents = extents, .route = &route, .record_online_cost = record_online_cost},
+        constrained);
+}
+
+std::optional<runtime::ExecutionTicket>
+Session::start_decode_extents(std::span<const SequenceHandle> members,
+                              std::span<const std::uint32_t> extents,
+                              std::span<const std::uint8_t> constrained) {
+    return start_decode_round(members, {.extents = extents}, constrained);
+}
+
+speculative::CostModelSummary Session::speculative_cost_summary() const noexcept {
+    return impl_->cost_model.summary();
+}
+
+std::vector<std::uint32_t> Session::decode_target_widths() const {
+    const auto& routes = impl_->plan.decode_routes;
+    return routes ? routes->target_widths() : std::vector<std::uint32_t>{};
+}
+
+speculative::CalibrationConstraints Session::calibration_constraints() const {
+    const auto& p = *impl_;
+    return {.model           = p.cost_model.config(),
+            .batches         = p.plan.batch_execution.get(),
+            .path            = p.plan.decode_path,
+            .routes          = p.plan.decode_routes.get(),
+            .max_concurrency = p.max_concurrency,
+            .max_context     = p.capacity,
+            .kv_page_tokens  = kPagedKVPageSize,
+            .available_kv_pages =
+                speculative::available_calibration_pages(p.directory, placement_descriptions())};
+}
+
+std::optional<speculative::CostQuery>
+Session::decode_cost_query(runtime::ExecutionTicket ticket) const noexcept {
+    const auto& active = impl_->execution;
+    return active && active->ticket == ticket ? active->cost_query : std::nullopt;
+}
+
+void Session::fit_speculative_cost_model(std::span<const speculative::TimedCostAnchor> anchors,
+                                         double elapsed_ms) {
+    impl_->cost_model.fit(anchors, elapsed_ms);
+}
+
+std::uint32_t Session::decode_frontier(SequenceHandle handle) const {
+    return impl_->sequences[impl_->lane(handle)].continuation.metadata.execution_frontier;
+}
+
 std::optional<SequenceHandle> Session::prefill_continuation() const {
     const auto owner = impl_->vision_window.owner();
     if (owner && impl_->valid_sequence(owner->sequence)) return owner->sequence;
@@ -393,22 +483,55 @@ void Session::yield_prefill(SequenceHandle sequence) {
     if (owner && owner->sequence == sequence) impl_->vision_window.revoke(*owner);
 }
 
+runtime::PrefixId Session::checkpoint_prefix(CheckpointHandle h) const {
+    return impl_->checkpoints.at(h).snapshot.input_prefix().id();
+}
+
+std::vector<runtime::PrefixId> Session::matching_prefixes(const RequestBasePlan& base) const {
+    const auto& plan = *base.impl_;
+    return plan.query.ancestors();
+}
+
+std::vector<runtime::PrefixRelation>
+Session::recovery_relations(std::span<const runtime::PrefixId> ids) const {
+    return impl_->prefixes.relations(ids);
+}
+
+bool Session::recovery_precedes(runtime::PrefixId a, std::uint32_t af, runtime::PrefixId b,
+                                std::uint32_t bf) const {
+    return af <= bf && impl_->prefixes.valid(a) && impl_->prefixes.valid(b) &&
+           impl_->prefixes.is_prefix(a, b);
+}
+
 } // namespace ninfer::models::qwen3_5
 
 namespace ninfer::models::qwen3_5::detail {
+namespace {
+speculative::CostModelConfig cost_config(const SessionPlan& plan) {
+    const auto* moe =
+        plan.profile ? std::get_if<MoeConfig>(&plan.profile->config.text.ffn) : nullptr;
+    return {
+        plan.speculative_backend,           plan.draft_window,     1, moe ? moe->num_experts : 0,
+        moe ? moe->num_experts_per_tok : 0, plan.hybrid_max_tokens};
+}
+} // namespace
 
-SessionImpl::SessionImpl(std::shared_ptr<const ModelDefinition> definition_in, SessionPlan plan_in)
-    : definition(std::move(definition_in)), plan(std::move(plan_in)), directory(plan.context),
-      state_store(&directory.states()), text_kv_histories(&directory.pool(0).histories()),
+SessionImpl::SessionImpl(SessionPlan plan_in)
+    : plan(std::move(plan_in)), directory(plan.context), state_store(&directory.states()),
+      text_kv_histories(&directory.pool(0).histories()),
       backend_kv_histories(directory.pool_count() > 1 ? &directory.pool(1).histories() : nullptr),
       text_kv_pages(&directory.pool(0).pages()),
       backend_kv_pages(directory.pool_count() > 1 ? &directory.pool(1).pages() : nullptr),
       host_context_enabled(plan.context.ranks.at(0).host_bytes != 0), capacity(plan.capacity),
       max_concurrency(plan.max_concurrency), prefill_chunk(plan.prefill_chunk),
       draft_window(plan.draft_window), speculative_backend(plan.speculative_backend),
-      context_cache(plan.context_cache), vision_enabled(plan.profile->options.vision),
-      causal_scoring(plan.causal_scoring) {
-    if (!definition || !plan.profile || plan.context.pools.empty())
+      cost_model(cost_config(plan)), context_cache(plan.context_cache),
+      vision_enabled(plan.profile->options.vision), causal_scoring(plan.causal_scoring),
+      sequences(max_concurrency), requests(max_concurrency), lane_epochs(max_concurrency),
+      lane_marks(max_concurrency),
+      recovery_metadata(directory.metadata_budget(), plan.causal_scoring ? 0 : plan.max_concurrency,
+                        1, 1) {
+    if (!plan.profile || !plan.batch_execution || plan.context.pools.empty())
         throw std::invalid_argument("Session preparation is incomplete");
     checkpoints.configure(Checkpoints::capacity_for_metadata(directory.metadata_budget().limit()),
                           directory.metadata_budget(), &recovery_index);
@@ -417,7 +540,16 @@ SessionImpl::SessionImpl(std::shared_ptr<const ModelDefinition> definition_in, S
         count_builder.prepare(plan.profile->public_tokens);
     }
     releases.reserve(max_concurrency);
+    resident_sequences.reserve(max_concurrency);
     for (std::uint32_t i = 0; i < max_concurrency; ++i) sequences[i].lane = i;
+}
+
+std::uint64_t SessionImpl::next_lane_mark() {
+    if (++lane_mark_generation == 0) {
+        std::fill(lane_marks.begin(), lane_marks.end(), 0);
+        ++lane_mark_generation;
+    }
+    return lane_mark_generation;
 }
 
 SessionImpl::~SessionImpl() {
@@ -431,7 +563,6 @@ void SessionImpl::fail_all_cleanup() noexcept {
             executor().drain();
         } catch (...) {}
     }
-    pending_maintenance_.reset();
     if (context_operation_) context_operation_->transaction.fail_after_drain();
     abort_context();
     if (execution) {

@@ -8,6 +8,8 @@ struct SlidingWindowAttentionPolicy {
     static constexpr bool PageMapped = false;
 
     const std::int32_t* positions;
+    const std::int64_t* key_offset;
+    const std::int64_t* value_offset;
     int padded_context;
     int window_mask;
 
@@ -31,11 +33,14 @@ struct SlidingWindowAttentionPolicy {
         return tile + d + static_cast<std::int64_t>(kContextQueryHeadDim) * slot;
     }
 
-    template <int Tokens, int KeyBlock>
-    __device__ __forceinline__ void prime(int, int, int, int) {}
+    __device__ __forceinline__ void bind_record(const __nv_bfloat16* __restrict__& context_k,
+                                                const __half* __restrict__& context_v) const {
+        context_k += *key_offset / 2;
+        context_v += *value_offset / 2;
+    }
 };
 
-template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput>
+template <int Tokens, int WarpsPerCta, int KeyBlock, bool DirectOutput, int KVHeads>
 __launch_bounds__(WarpsPerCta * 32, 2) __global__
     void sliding_window_attention_split_partial_kernel(
         const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
@@ -47,92 +52,34 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
         int split_capacity, float scale, float* __restrict__ partial_acc,
         float* __restrict__ partial_m, float* __restrict__ partial_l,
         __nv_bfloat16* __restrict__ out) {
-    const int batch = static_cast<int>(blockIdx.z);
-    if (valid_columns[batch] > 0) {
-        context_k += key_offsets[batch] / 2;
-        context_v += value_offsets[batch] / 2;
-    }
+    const int batch                     = static_cast<int>(blockIdx.z);
+    const int valid                     = valid_columns[batch];
     const std::int32_t* batch_positions = positions + static_cast<std::int64_t>(Tokens) * batch;
     SlidingWindowAttentionPolicy policy{
         .positions      = batch_positions,
+        .key_offset     = key_offsets + batch,
+        .value_offset   = value_offsets + batch,
         .padded_context = padded_context,
         .window_mask    = window_mask,
     };
     context_query_split_partial_body<SlidingWindowAttentionPolicy, Tokens, WarpsPerCta, KeyBlock,
-                                     DirectOutput>(
-        q, query_k, query_v, valid_columns, context_k, context_v, policy,
-        DirectOutput && valid_columns[batch] == 0 ? 0 : batch_positions[0], max_context,
-        split_capacity, scale, partial_acc, partial_m, partial_l, out);
+                                     DirectOutput, float, KVHeads>(
+        q, query_k, query_v, valid, context_k, context_v, policy,
+        valid > 0 ? batch_positions[0] : 0, max_context, split_capacity, scale, partial_acc,
+        partial_m, partial_l, out);
 }
 
-template <int Tokens, int KeyBlock, int WarpsPerBlock>
+template <int Tokens, int KeyBlock, int WarpsPerBlock, int KVHeads>
 __launch_bounds__(WarpsPerBlock * 32, 2) __global__ void sliding_window_attention_reduce_kernel(
     const float* __restrict__ partial_acc, const float* __restrict__ partial_m,
     const float* __restrict__ partial_l, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ valid_columns, int window_mask, int max_context,
     int split_capacity, __nv_bfloat16* __restrict__ out) {
-    static_assert(WarpsPerBlock >= 1 && WarpsPerBlock <= 8);
-    constexpr int MaxSplits = 32;
-    constexpr unsigned Mask = 0xffffffffu;
-    __shared__ float weights[WarpsPerBlock][MaxSplits];
-
-    const int warp       = static_cast<int>(threadIdx.x) >> 5;
-    const int lane       = static_cast<int>(threadIdx.x) & 31;
-    const int batch      = static_cast<int>(blockIdx.z);
-    const int output_row = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
-    const int token      = output_row / kContextQueryQHeads;
-    const int q_head     = output_row - token * kContextQueryQHeads;
-    if (warp >= WarpsPerBlock || token >= Tokens) return;
-
-    constexpr std::int64_t QueryElements =
-        static_cast<std::int64_t>(kContextQueryHeadDim) * kContextQueryQHeads * Tokens;
-    constexpr std::int64_t StatElements = static_cast<std::int64_t>(kContextQueryQHeads) * Tokens;
-    partial_acc += QueryElements * split_capacity * batch;
-    partial_m += StatElements * split_capacity * batch;
-    partial_l += StatElements * split_capacity * batch;
-    positions += static_cast<std::int64_t>(Tokens) * batch;
-    out += QueryElements * batch;
-
-    const int length = positions[0];
-    if (length < 0 || length > max_context || token >= valid_columns[batch]) {
-#pragma unroll
-        for (int item = 0; item < 4; ++item) {
-            const int d                                  = lane + item * 32;
-            out[context_query_q_index(q_head, d, token)] = __float2bfloat16(0.0f);
-        }
-        return;
-    }
-    const int context_count = min(length, window_mask);
-    const int context_tiles = (context_count + KeyBlock - 1) / KeyBlock;
-    const int active_splits = context_tiles > 0 ? min(context_tiles, split_capacity) : 1;
-
-    float local_m = -CUDART_INF_F;
-    for (int split = lane; split < active_splits; split += 32) {
-        local_m = fmaxf(local_m, partial_m[context_query_stat_index<Tokens>(q_head, token, split)]);
-    }
-    const float global_m = common::warp_max<32>(local_m, Mask);
-
-    float local_l = 0.0f;
-    for (int split = lane; split < active_splits; split += 32) {
-        const auto stat      = context_query_stat_index<Tokens>(q_head, token, split);
-        const float weight   = expf(partial_m[stat] - global_m);
-        weights[warp][split] = weight;
-        local_l += partial_l[stat] * weight;
-    }
-    const float global_l = common::warp_sum<32>(local_l, Mask);
-    __syncwarp(Mask);
-
-#pragma unroll
-    for (int item = 0; item < 4; ++item) {
-        const int d     = lane + item * 32;
-        float numerator = 0.0f;
-        for (int split = 0; split < active_splits; ++split) {
-            numerator += partial_acc[context_query_partial_index<Tokens>(q_head, d, token, split)] *
-                         weights[warp][split];
-        }
-        const float value = global_l > 0.0f ? numerator / global_l : 0.0f;
-        out[context_query_q_index(q_head, d, token)] = __float2bfloat16(value);
-    }
+    const int batch  = blockIdx.z;
+    const int length = valid_columns[batch] > 0 ? positions[std::int64_t(Tokens) * batch] : 0;
+    context_query_reduce_body<Tokens, KeyBlock, WarpsPerBlock, KVHeads, 32>(
+        partial_acc, partial_m, partial_l, length, min(length, window_mask), valid_columns,
+        max_context, split_capacity, out);
 }
 
 } // namespace ninfer::ops::detail

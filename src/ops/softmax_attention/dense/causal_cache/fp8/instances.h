@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ops/softmax_attention/kernels/causal/fp8/schedule.cuh"
 
 namespace ninfer::ops::detail {
@@ -16,6 +17,6 @@ struct Fp8KvGroupedInstance {
     using Merge                    = Fp8KvMergeSchedule<G::QHeads == 24 ? 256 : 64>;
 };
 
-using Fp8KvTiledInstance = Fp8KvTiledMmaSchedule<128, 64>;
+using Fp8KvTiledInstance = Fp8KvTiledMmaSchedule<NINFER_TARGET_V100 ? 64 : 128, 64>;
 
 } // namespace ninfer::ops::detail

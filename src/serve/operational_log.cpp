@@ -240,10 +240,13 @@ OperationalRecord render_request_done(const RequestLogContext& context,
     if (metrics.prefix_reuse_path != ninfer::PrefixReusePath::Root) {
         out << ", " << prefix_reuse_path_name(metrics.prefix_reuse_path);
     }
-    out << ") | TTFT "
-        << product::format_pretty_duration(metrics.timings.first_token_seconds +
-                                           outcome.service_prepare_seconds)
-        << " | total "
+    out << ") | TTFT ";
+    if (metrics.timings.first_token_seconds)
+        out << product::format_pretty_duration(*metrics.timings.first_token_seconds +
+                                               outcome.service_prepare_seconds);
+    else
+        out << "—";
+    out << " | total "
         << product::format_pretty_duration(metrics.timings.total_seconds +
                                            outcome.service_prepare_seconds);
     if (metrics.engine_timing.queue_wait_seconds >= 0.01) {
@@ -256,13 +259,18 @@ OperationalRecord render_request_done(const RequestLogContext& context,
     if (metrics.timings.decode_seconds > 0.0) {
         out << " | decode " << product::format_pretty_rate(rates.output_tokens_per_second, "tok");
     }
-    if (metrics.speculative.drafted_tokens != 0) {
-        const double acceptance = static_cast<double>(metrics.speculative.accepted_tokens) /
-                                  static_cast<double>(metrics.speculative.drafted_tokens);
-        out << " | " << product::speculative_backend_name(metrics.speculative.backend)
-            << " accepted " << product::format_pretty_count(metrics.speculative.accepted_tokens)
-            << '/' << product::format_pretty_count(metrics.speculative.drafted_tokens) << " ("
-            << product::format_pretty_percent(acceptance) << ')';
+    const auto& spec = metrics.speculative;
+    if (spec.enabled && (spec.drafted_tokens || spec.bypass_steps)) {
+        out << " | " << product::speculative_backend_name(spec.backend);
+        if (spec.drafted_tokens)
+            out << " accepted " << product::format_pretty_count(spec.accepted_tokens) << '/'
+                << product::format_pretty_count(spec.drafted_tokens) << " ("
+                << product::format_pretty_percent(double(spec.accepted_tokens) /
+                                                  spec.drafted_tokens)
+                << ')';
+        if (spec.bypass_steps)
+            out << (spec.drafted_tokens ? ", bypass " : " bypass ")
+                << product::format_pretty_count(spec.bypass_steps);
     }
     if (outcome.stats.thinking.configured_budget) {
         out << " | thinking "
@@ -327,6 +335,10 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
         out << " | decode " << product::format_pretty_rate(decode_rate, "tok") << " ("
             << product::format_pretty_count(report.committed_decode_tokens) << " tok)";
     }
+    if (report.replayed_tokens() || report.current.replaying_requests) {
+        out << " | replay " << product::format_pretty_rate(report.replay_tokens_per_second(), "tok")
+            << " (" << product::format_pretty_count(report.replayed_tokens()) << " tok)";
+    }
     out << " | running " << report.current.running_requests;
     if (report.current.prefilling_requests != 0 || report.current.decode_ready_requests != 0) {
         out << " (";
@@ -364,21 +376,26 @@ OperationalRecord render_throughput(const ThroughputReport& report) {
             << static_cast<double>(report.decode_row_rounds) /
                    static_cast<double>(report.decode_rounds);
     }
-    for (const auto kind : {ExecutionKind::Prefill, ExecutionKind::Decode}) {
+    for (const auto kind : {ExecutionKind::Prefill, ExecutionKind::Decode, ExecutionKind::Replay}) {
         const auto i = static_cast<std::size_t>(kind);
         const auto value =
             product::execution_window(report.previous_execution[i], report.current_execution[i]);
         if (auto mean = value.mean_seconds())
-            out << (kind == ExecutionKind::Prefill ? " | chunk " : " | step ")
+            out << (kind == ExecutionKind::Prefill  ? " | chunk "
+                    : kind == ExecutionKind::Replay ? " | replay-chunk "
+                                                    : " | step ")
                 << product::format_pretty_duration(*mean);
     }
     const auto drafts =
         report.current.speculative_draft_tokens - report.previous.speculative_draft_tokens;
     const auto accepted =
         report.current.speculative_accepted_tokens - report.previous.speculative_accepted_tokens;
+    const auto bypass =
+        report.current.speculative_bypass_steps - report.previous.speculative_bypass_steps;
     if (drafts)
         out << " | draft accepted " << accepted << '/' << drafts << " ("
             << product::format_pretty_percent(double(accepted) / drafts) << ')';
+    if (bypass) out << (drafts ? ", bypass " : " | bypass ") << bypass;
     const double host_seconds = static_cast<double>(host_active_ns(report)) * 1.0e-9;
     const double host_ratio =
         report.interval_seconds > 0.0 ? host_seconds / report.interval_seconds : 0.0;
@@ -450,9 +467,30 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     const auto& engine       = service.engine_options();
     const auto& cache        = engine.context_cache;
     const auto& context_cost = startup.load.context_cost;
-    logger_->info("capacity | {} | {} ranks | {} active lanes", kv_cache_name(description.kv_cache),
+    logger_->info("capacity | kv {} | linear state {} | {} ranks | {} active lanes",
+                  kv_cache_name(description.kv_cache),
+                  ninfer::linear_state_dtype_name(description.linear_state_dtype),
                   description.ranks.size(), engine.max_concurrency);
     product::log_context_capacity(*logger_, description);
+    if (startup.speculative) {
+        const auto& spec = *startup.speculative;
+        std::ostringstream summary;
+        summary << "speculative | " << product::speculative_backend_name(spec.backend) << " | "
+                << product::speculative_length_policy_name(spec.length_policy) << " | draft window "
+                << spec.draft_window;
+        if (!spec.target_widths.empty()) {
+            summary << " | target widths ";
+            for (std::size_t i = 0; i < spec.target_widths.size(); ++i) {
+                if (i) summary << ", ";
+                summary << spec.target_widths[i];
+            }
+        }
+        if (spec.calibrated)
+            summary << " | calibrated " << spec.calibration_anchors << " anchors across "
+                    << spec.calibration_contexts << " contexts in "
+                    << product::format_pretty_duration(spec.calibration_seconds);
+        logger_->info("{}", summary.str());
+    }
     for (std::size_t i = 0; i < description.ranks.size(); ++i) {
         const auto& rank   = description.ranks[i];
         const auto& budget = startup.ranks.at(i);

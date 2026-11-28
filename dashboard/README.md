@@ -63,6 +63,8 @@ The dashboard can run on a different machine from the engine.
 The dashboard reads `/monitor/info`, `/monitor/snapshot`, and `/monitor/events`.
 It has no authentication or engine-control actions. GPU timing details are available
 when GPU timing is enabled in the engine; missing measurements appear as `—`.
+The collector sends no API credentials; use a Serve endpoint it can access without authentication.
+The engine endpoints are described in the [monitoring API](../docs/serving.md#monitoring-api).
 
 Configuration paths are relative to the configuration file. Defaults in the example:
 
@@ -102,6 +104,12 @@ tokens committed by decode rounds; the first token produced by prefill is exclud
 Prefill throughput in the main chart is work per wall second; execution efficiency is
 shown separately in Details. Work is recorded at its engine publication boundary.
 
+Speculative telemetry shows accepted / drafted tokens and mean draft depth (verified drafts
+per decode step, including bypass and fallback). A policy bypass step has a grant and zero
+verified drafts. A fallback step has no grant. Details shows verified / proposed drafts, the
+startup backend, length policy, draft window, target widths, and calibration counts and duration
+when available.
+
 Latency percentiles are estimates from the engine's histogram buckets. A percentile
 falling in the unbounded overflow bucket is shown as `—`; bucket counts remain visible.
 Charts use wall-clock-aligned averages, from 1s at a 1m range to 5s at 15m and 5m at 24h.
@@ -111,10 +119,14 @@ aggregation as history, and zooming restores detail within the stored resolution
 Window summaries preserve counts, elapsed totals, histogram bins and time-weighted gauges.
 Queries select complete stored observations by their end time.
 
-Context usage represents physical backing and includes reservations, retirement and
-layout space. KV and State are subsets of the pool. Token capacity is the engine's
-estimate. GPU intervals are per measured interval and can overlap. Communication
-payload is the quantity passed to collectives, not measured network traffic.
+The Context headline shows request/execution use divided by pool capacity. Bars distinguish
+`in use`, cache-only records, reservations and retirement/layout space; hover shows their
+KV/State breakdown. Shared records count once, with request use taking precedence over cache
+ownership. Free space includes assigned and unassigned free capacity. Token capacity is the
+engine's estimate. The underlying accounting is defined in
+[observability](../docs/maintainer/observability.md#资源的边界).
+GPU intervals can overlap. Communication payload is the quantity passed to collectives, not
+measured network traffic.
 
 Engine restarts create separate histories. Connection gaps stay unobserved, and live
 events have no upstream replay. Request fields that were not observed remain unknown.
@@ -130,7 +142,7 @@ npm run dev
 ```
 
 `npm run check` checks TypeScript and Vue types. `npm run format` formats source files.
-There is no test framework in this application.
+`npm test` runs the unit test suite.
 
 `server/` owns collection, statistics and SQLite. `web/` owns presentation and
 interaction. `shared/types.ts` is the dashboard's browser/server contract. The engine's

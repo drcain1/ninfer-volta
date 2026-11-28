@@ -6,8 +6,6 @@
 #include "ops/softmax_attention/kernels/topk_512_words.cuh"
 #include "ops/softmax_attention/kpool_mla/indexer/work.cuh"
 
-#include <type_traits>
-
 namespace ninfer::ops::detail::kpool {
 
 __device__ inline int candidate_count(int count, int partition) {
@@ -15,42 +13,54 @@ __device__ inline int candidate_count(int count, int partition) {
            min(kIndexSelected, (count - 1) % partition + 1);
 }
 
-template <int Bits = 6, int Copies = 2>
-__global__
-__launch_bounds__(256) void indexer_partition_kernel(const __grid_constant__ IndexerArguments a) {
-    if (a.columns <= kIndexSelected) return;
-    __shared__ Top512Storage<Bits, Copies> radix;
-    const int tid = threadIdx.x;
-    for (int job = blockIdx.x; job < a.width * a.batch * a.partitions; job += gridDim.x) {
+#ifdef NINFER_KPOOL_PACKED
+template <int Items>
+__device__ __forceinline__ void select_indexer_partition(const IndexerArguments& a, int slot,
+                                                         int part, std::int64_t column,
+                                                         Top512WordStorage& radix) {
+    const int visible = a.ends[column] / 4, first = part * kIndexPartition;
+    const int count = min(kIndexPartition, visible - first);
+    const int tid   = threadIdx.x;
+    unsigned scores[Items];
+    const Top512DenseIds ids{first};
+#    pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int i = j * 256 + tid;
+        scores[j] =
+            i < count
+                ? common::ordered_score_bits(a.scores[std::int64_t(slot) * a.columns + first + i])
+                : 0;
+    }
+    if (visible <= kIndexPartition)
+        select_top512_words(scores, ids, count, radix,
+                            Top512StoreIds{a.ids + column * kIndexSelected});
+    else
+        select_top512_words(
+            scores, ids, count, radix,
+            Top512StoreKeys{a.candidates +
+                            (std::int64_t(slot) * a.partitions + part) * kIndexSelected});
+}
+
+template <int MinBlocks, int Items>
+__global__ __launch_bounds__(256, MinBlocks) void packed_indexer_partition_words_kernel(
+    const __grid_constant__ IndexerArguments a) {
+    __shared__ Top512WordStorage radix;
+    for (int job = blockIdx.x; job < a.width * a.partitions; job += gridDim.x) {
         const int slot = job / a.partitions, part = job % a.partitions;
-        const auto column = a.column(slot);
-        const int visible = a.ends[column] / 4, first = part * kIndexPartition;
-        if (visible <= kIndexSelected || first >= visible) continue;
-        const int count = min(kIndexPartition, visible - first);
-        std::uint64_t keys[kIndexPartition / 256];
-#pragma unroll
-        for (int j = 0; j < kIndexPartition / 256; ++j) {
-            const int i = j * 256 + tid;
-            keys[j]     = i < count
-                              ? common::score_id_order_key(
-                                a.scores[std::int64_t(slot) * a.columns + first + i], first + i)
-                              : 0;
-        }
-        if (visible <= kIndexPartition)
-            select_top512(keys, count, radix, Top512StoreIds{a.ids + column * kIndexSelected});
-        else
-            select_top512(
-                keys, count, radix,
-                Top512StoreKeys{a.candidates +
-                                (std::int64_t(slot) * a.partitions + part) * kIndexSelected});
+        const auto column = std::int64_t(a.begin) + slot;
+        const int visible = a.ends[column] / 4;
+        if (visible <= kIndexSelected || part * kIndexPartition >= visible) continue;
+        select_indexer_partition<Items>(a, slot, part, column, radix);
         __syncthreads();
     }
 }
 
-// FP8 score windows can contain very different live histories inside one captured
+#    define NINFER_INDEX_MERGE packed_indexer_merge_kernel
+#else
+// Score windows can contain very different live histories inside one captured
 // envelope. Enumerate actual partitions so short requests share all resident CTAs.
-template <int MinBlocks>
-__global__ __launch_bounds__(256, MinBlocks) void indexer_partition_fp8_kernel(
+template <int MinBlocks, int Items>
+__global__ __launch_bounds__(256, MinBlocks) void indexer_partition_words_kernel(
     const __grid_constant__ IndexerArguments a) {
     if (a.columns <= kIndexSelected) return;
     __shared__ Top512WordStorage radix;
@@ -71,10 +81,10 @@ __global__ __launch_bounds__(256, MinBlocks) void indexer_partition_fp8_kernel(
         const auto column = a.column(slot);
         const int visible = a.ends[column] / 4, first = part * kIndexPartition;
         const int count = min(kIndexPartition, visible - first);
-        unsigned scores[kIndexPartition / 256];
+        unsigned scores[Items];
         const Top512DenseIds ids{first};
-#pragma unroll
-        for (int j = 0; j < kIndexPartition / 256; ++j) {
+#    pragma unroll
+        for (int j = 0; j < Items; ++j) {
             const int i = j * 256 + tid;
             scores[j]   = i < count ? common::ordered_score_bits(
                                         a.scores[std::int64_t(slot) * a.columns + first + i])
@@ -92,11 +102,14 @@ __global__ __launch_bounds__(256, MinBlocks) void indexer_partition_fp8_kernel(
     }
 }
 
-template <bool Final, int Bits = 6, int Copies = 2, bool WordKeys = false>
+#    define NINFER_INDEX_MERGE indexer_merge_kernel
+#endif
+
+template <bool Final>
 __global__
-__launch_bounds__(256) void indexer_merge_kernel(const __grid_constant__ IndexerArguments a) {
+__launch_bounds__(256) void NINFER_INDEX_MERGE(const __grid_constant__ IndexerArguments a) {
     if (a.partitions <= (Final ? 1 : kIndexFanIn)) return;
-    __shared__ std::conditional_t<WordKeys, Top512WordStorage, Top512Storage<Bits, Copies>> radix;
+    __shared__ Top512WordStorage radix;
     const int tid     = threadIdx.x;
     const int slot    = Final ? blockIdx.x : blockIdx.x / a.merge_groups;
     const int group   = Final ? 0 : blockIdx.x % a.merge_groups;
@@ -130,25 +143,17 @@ __launch_bounds__(256) void indexer_merge_kernel(const __grid_constant__ Indexer
             return Top512StoreKeys{a.merged +
                                    (std::int64_t(slot) * a.merge_groups + group) * kIndexSelected};
     }();
-    if constexpr (WordKeys) {
-        unsigned scores[Items];
-        Top512GatherIds<Items> ids;
+    unsigned scores[Items];
+    Top512GatherIds<Items> ids;
 #pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            const int i    = j * 256 + tid;
-            const auto key = i < count ? input[i] : 0;
-            scores[j]      = unsigned(key >> 32);
-            ids.values[j]  = unsigned(key);
-        }
-        select_top512_words(scores, ids, count, radix, store);
-    } else {
-        std::uint64_t keys[Items];
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            const int i = j * 256 + tid;
-            keys[j]     = i < count ? input[i] : 0;
-        }
-        select_top512(keys, count, radix, store);
+    for (int j = 0; j < Items; ++j) {
+        const int i    = j * 256 + tid;
+        const auto key = i < count ? input[i] : 0;
+        scores[j]      = unsigned(key >> 32);
+        ids.values[j]  = unsigned(key);
     }
+    select_top512_words(scores, ids, count, radix, store);
 }
+
+#undef NINFER_INDEX_MERGE
 } // namespace ninfer::ops::detail::kpool

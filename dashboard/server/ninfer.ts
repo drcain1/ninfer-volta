@@ -1,4 +1,4 @@
-import type { EngineInfo, Numbers } from '../shared/types.js';
+import type { EngineInfo, Numbers, RecoveryProgress } from '../shared/types.js';
 
 export interface EngineRequest {
   id: number;
@@ -13,6 +13,10 @@ export interface EngineRequest {
   generated_tokens: number;
   logical_context_tokens: number;
   preemptions: number;
+  recovery: RecoveryProgress | null;
+  recovery_pending: boolean;
+  replayed_tokens: number;
+  last_progress_ns: number | null;
 }
 
 export interface ServiceRequest {
@@ -96,6 +100,7 @@ export interface NinferSnapshot {
     sampled_ns: number;
     sample_age_ns: number;
     status: string;
+    progress_owner: number | null;
     runtime: {
       [key: string]: unknown;
       requests: Numbers;
@@ -107,6 +112,21 @@ export interface NinferSnapshot {
     execution_latency_bounds_ns: number[];
     executions: Record<string, Execution>;
     decode_by_batch: (Execution & { batch: number })[];
+    in_flight?: {
+      id: number;
+      started_ns: number;
+      kind: string;
+      stage: string;
+      rows: number;
+      input_tokens: number;
+      scheduled_positions: number;
+      speculative?: {
+        verify_width: number;
+        valid_target_tokens: number;
+        mtp_steps: number;
+        head_columns: number;
+      } | null;
+    }[];
     context: {
       pools: ContextPool[];
       resources: ContextResource[];

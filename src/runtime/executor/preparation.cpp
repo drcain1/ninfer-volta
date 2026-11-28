@@ -1,4 +1,5 @@
 #include "runtime/executor/preparation.h"
+#include "distributed/communication/preparation.h"
 
 #include <algorithm>
 
@@ -187,6 +188,7 @@ prepare_execution_group(dist::ExecutionGroup& group, std::span<const wire::Bytes
             reports();
             if (attempt == 0) {
                 enter_phase(PreparationAction::PrepareCommunication);
+                dist::prepare_communication(group, timeout);
                 reports();
             }
             if (attempt == 0 &&
@@ -229,7 +231,7 @@ prepare_execution_group(dist::ExecutionGroup& group, std::span<const wire::Bytes
                 }
             }
             if (attempt == 1 || policy.mode == ContextCapacityMode::Explicit)
-                throw std::runtime_error(allocation_failure);
+                throw ContextBudgetError(allocation_failure);
             if (control.release) control.release();
             enter_phase(PreparationAction::Release);
         }

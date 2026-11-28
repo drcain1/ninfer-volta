@@ -172,7 +172,10 @@ public:
     [[nodiscard]] static std::size_t object_metadata_bytes(std::size_t parts);
     [[nodiscard]] std::size_t allocated_metadata_bytes() const;
     [[nodiscard]] bool reserve_metadata(std::uint32_t count);
-    [[nodiscard]] std::size_t metadata_requirement(std::uint32_t count) const;
+    [[nodiscard]] std::size_t metadata_requirement(std::uint32_t count,
+                                                   ProtectedMetadataSegments* pins = nullptr) const;
+    MetadataReclaim return_empty_segments(std::size_t needed,
+                                          const ProtectedMetadataSegments* keep = nullptr) noexcept;
     [[nodiscard]] std::uint32_t available_descriptors() const noexcept;
     [[nodiscard]] MetadataReservation reserve_descriptors(std::uint32_t count);
     void release_metadata(std::span<const std::uint32_t> ids) noexcept override;
@@ -217,6 +220,11 @@ public:
     [[nodiscard]] std::uint64_t content_epoch(StateId image) const;
     [[nodiscard]] std::uint32_t source_pins(StateId image) const;
     [[nodiscard]] std::uint32_t checkpoint_references(StateId image) const;
+    // Ownership after retiring checkpoints, publishing a replacement snapshot, and abandoning
+    // this request's prepared writer. Residency is handled independently by restore preparation.
+    [[nodiscard]] bool can_recover_exclusively(StateId image, std::uint32_t retired_checkpoints = 0,
+                                               std::uint32_t added_checkpoints = 0,
+                                               StateId abandoned_writer        = {}) const;
     [[nodiscard]] std::int64_t physical_offset(StateId image, std::uint32_t rank = 0) const;
     [[nodiscard]] ContextRecordBinding device_binding(StateId image, std::uint32_t rank = 0) const;
     [[nodiscard]] ContextRecordBinding host_binding(StateId image, std::uint32_t rank = 0) const;
@@ -287,7 +295,7 @@ private:
     static void refresh_usage(Object&) noexcept;
     void retain_request_reference(StateId image, ContextMemory memory);
     void release_request_reference(StateId image, ContextMemory memory) noexcept;
-    template <class Metadata, class Identity>
+    template <class Metadata>
     friend class ContextSnapshot;
     [[nodiscard]] bool can_release_checkpoint_owner(StateId image) const noexcept;
     [[nodiscard]] static bool has_pending_replica(const Object& object) noexcept;
@@ -311,7 +319,7 @@ private:
     MetadataAccount metadata_account_;
     MetadataBudget* metadata_budget_;
     std::size_t max_parts_ = 0;
-    DirectorySlots<Object> objects_;
+    ReclaimableSlots<Object> objects_;
     std::uint32_t initialized_objects_ = 0;
 
     std::vector<std::uint32_t> free_objects_;

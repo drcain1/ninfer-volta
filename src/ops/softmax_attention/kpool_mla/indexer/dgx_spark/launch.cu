@@ -9,6 +9,34 @@ namespace ninfer::ops::detail::kpool {
 namespace {
 __global__ void indexer_idle_kernel() {}
 
+__global__ void indexer_all_kernel(const __grid_constant__ IndexerArguments a) {
+    for (std::int64_t slot = blockIdx.x; slot < a.width * a.batch; slot += gridDim.x) {
+        const int end = a.end(int(slot)), count = end / 4;
+        const auto column = a.column(int(slot));
+        if (threadIdx.x == 0) {
+            a.ends[column]   = end;
+            a.counts[column] = count;
+        }
+        auto* ids = a.ids + column * kIndexSelected;
+        if (reinterpret_cast<std::uintptr_t>(ids) % alignof(int4) == 0) {
+            auto* vectors = reinterpret_cast<int4*>(ids);
+            for (int v = threadIdx.x; v < count / 4; v += blockDim.x) {
+                const int i = v * 4;
+                vectors[v]  = make_int4(i, i + 1, i + 2, i + 3);
+            }
+            const int i = count / 4 * 4 + threadIdx.x;
+            if (i < count) ids[i] = i;
+        } else {
+            for (int i = threadIdx.x; i < count; i += blockDim.x) ids[i] = i;
+        }
+    }
+}
+
+void select_all(IndexerArguments a, int workers, cudaStream_t stream) {
+    indexer_all_kernel<<<std::min(a.width * a.batch, workers), 128, 0, stream>>>(a);
+    for (int i = 0; i < 3; ++i) indexer_idle_kernel<<<1, 1, 0, stream>>>();
+}
+
 template <int Q, int G, int Stages>
 void score(IndexerArguments a, IndexerSchedule s, cudaStream_t stream) {
     constexpr auto kernel = indexer_score_kernel<Q, G, Stages>;
@@ -16,11 +44,32 @@ void score(IndexerArguments a, IndexerSchedule s, cudaStream_t stream) {
     kernel<<<s.score_workers, (Q < 4 ? 4 : Q) * 32, shared, stream>>>(a);
 }
 
-void launch_selection(IndexerArguments a, int workers, cudaStream_t stream) {
-    indexer_partition_kernel<<<workers, 256, 0, stream>>>(a);
-    indexer_merge_kernel<false>
-        <<<std::max(1, a.width * a.batch * a.merge_groups), 256, 0, stream>>>(a);
-    indexer_merge_kernel<true><<<a.width * a.batch, 256, 0, stream>>>(a);
+void launch_selection(IndexerArguments a, int workers, bool resident, cudaStream_t stream) {
+    const auto partition = [&]<int Items>() {
+        if (resident)
+            indexer_partition_words_kernel<4, Items><<<workers, 256, 0, stream>>>(a);
+        else
+            indexer_partition_words_kernel<1, Items><<<workers, 256, 0, stream>>>(a);
+    };
+    switch (indexer_selection_items(a.columns)) {
+    case 4:
+        partition.template operator()<4>();
+        break;
+    case 8:
+        partition.template operator()<8>();
+        break;
+    default:
+        partition.template operator()<16>();
+        break;
+    }
+    if (a.partitions > kIndexFanIn)
+        indexer_merge_kernel<false><<<a.width * a.batch * a.merge_groups, 256, 0, stream>>>(a);
+    else
+        indexer_idle_kernel<<<1, 1, 0, stream>>>();
+    if (a.partitions > 1)
+        indexer_merge_kernel<true><<<a.width * a.batch, 256, 0, stream>>>(a);
+    else
+        indexer_idle_kernel<<<1, 1, 0, stream>>>();
 }
 
 void launch_indexer_window(IndexerArguments a, IndexerSchedule s, cudaStream_t stream) {
@@ -41,7 +90,7 @@ void launch_indexer_window(IndexerArguments a, IndexerSchedule s, cudaStream_t s
         submit.template operator()<4, 32>();
         break;
     }
-    launch_selection(a, s.select_workers, stream);
+    launch_selection(a, s.select_workers, s.resident_selection, stream);
 }
 
 template <Fp8IndexerRoute Route>
@@ -75,111 +124,127 @@ void launch_fp8_window(Fp8IndexerArguments a, Fp8IndexerSchedule s, cudaStream_t
         score_fp8<Fp8IndexerRoute::Q8K16Prefetch>(a, s, stream);
         break;
     }
-    if (s.resident_selection)
-        indexer_partition_fp8_kernel<4><<<s.select_workers, 256, 0, stream>>>(a.index);
-    else
-        indexer_partition_fp8_kernel<1><<<s.select_workers, 256, 0, stream>>>(a.index);
-    indexer_merge_kernel<false, 8, 2, true>
-        <<<std::max(1, a.index.width * a.index.batch * a.index.merge_groups), 256, 0, stream>>>(
-            a.index);
-    indexer_merge_kernel<true, 8, 2, true>
-        <<<a.index.width * a.index.batch, 256, 0, stream>>>(a.index);
+    launch_selection(a.index, s.select_workers, s.resident_selection, stream);
 }
 
-int launch_fp8_windows(Fp8IndexerArguments f, int begin, int count, int windows, int sms,
-                       cudaStream_t stream) {
-    const int width = count / windows, larger = count % windows;
-    for (int slot = 0; slot < windows; ++slot) {
-        f.index.begin = begin + slot * width + std::min(slot, larger);
-        f.index.width = width + (slot < larger);
-        launch_fp8_window(f, select_fp8_indexer(f.index, sms), stream);
-    }
-    return windows;
+void pad_windows(int submitted, int slots, cudaStream_t stream) {
+    for (int slot = submitted; slot < slots; ++slot)
+        for (int stage = 0; stage < 4; ++stage) indexer_idle_kernel<<<1, 1, 0, stream>>>();
 }
 
-int launch_windows(IndexerArguments a, int windows, int sms, cudaStream_t stream) {
-    const int width = a.tokens / windows, larger = a.tokens % windows;
-    for (int slot = 0; slot < windows; ++slot) {
-        a.begin = slot * width + std::min(slot, larger);
-        a.width = width + (slot < larger);
-        launch_indexer_window(a, select_indexer(a, sms), stream);
+IndexerArguments request_group(IndexerArguments a, int begin, int count) {
+    const auto column = std::int64_t(begin) * a.tokens;
+    a.query += column * 4096;
+    a.coefficients += column * 32;
+    a.positions += column;
+    a.valid += begin;
+    a.table_rows += begin;
+    a.ids += column * kIndexSelected;
+    a.counts += column;
+    a.ends += column;
+    a.batch = count;
+    return a;
+}
+
+void launch_request_group(IndexerArguments group, int sms, cudaStream_t stream) {
+    const int slots    = indexer_graph_slots(group.tokens, group.tokens, group.batch);
+    const auto windows = indexer_windows(group.tokens, group.batch, group.columns);
+    int submitted      = 0;
+    for (int b = 0; b < group.batch;) {
+        const int take  = std::min(windows.group_size, group.batch - b);
+        auto a          = request_group(group, b, take);
+        const int count = windows.count(a.tokens, take);
+        for (int slot = 0; slot < count; ++slot) {
+            const auto window = indexer_window(a.tokens, count, slot, windows.tile);
+            a.begin           = window.begin;
+            a.width           = window.width;
+            if (a.columns <= kIndexSelected)
+                select_all(a, 4 * sms, stream);
+            else
+                launch_indexer_window(a, select_indexer(a, sms), stream);
+        }
+        submitted += count;
+        b += take;
     }
-    return windows;
+    pad_windows(submitted, slots, stream);
+}
+
+void launch_fp8_request_group(Fp8IndexerArguments group, int prepared_batch, int sms,
+                              cudaStream_t stream) {
+    const auto windows =
+        indexer_windows(group.index.tokens, group.index.batch, group.index.columns, prepared_batch);
+    const bool all = group.index.columns <= kIndexSelected;
+    for (int begin = 0; begin < group.index.tokens;) {
+        const int width   = std::min(kIndexPreparedQueries, group.index.tokens - begin);
+        group.query_begin = begin;
+        group.query_width = width;
+        if (all)
+            indexer_idle_kernel<<<1, 1, 0, stream>>>();
+        else
+            indexer_query_fp8_kernel<<<width * group.index.batch * 8, 128, 0, stream>>>(group);
+
+        int submitted = 0;
+        for (int b = 0; b < group.index.batch;) {
+            const int take = std::min(windows.group_size, group.index.batch - b);
+            auto f         = group;
+            f.index        = request_group(group.index, b, take);
+            if (!all) {
+                // Prepared Q is shared across all score windows in the chunk.
+                f.query += std::int64_t(b) * width * 4096;
+                f.coefficients += b * width * 32;
+            }
+            const int count = windows.count(width, take);
+            for (int slot = 0; slot < count; ++slot) {
+                const auto window = indexer_window(width, count, slot, windows.tile);
+                f.index.begin     = begin + window.begin;
+                f.index.width     = window.width;
+                if (all)
+                    select_all(f.index, 4 * sms, stream);
+                else
+                    launch_fp8_window(f, select_fp8_indexer(f.index, sms), stream);
+            }
+            submitted += count;
+            b += take;
+        }
+        pad_windows(
+            submitted,
+            indexer_graph_slots(group.index.tokens, width, group.index.batch, prepared_batch),
+            stream);
+        begin += width;
+    }
 }
 } // namespace
 
-void launch_indexer(IndexerArguments a, int windows, int sms, cudaStream_t stream) {
-    const int stride = kIndexGraphRows / a.batch;
-    const auto slots = (std::int64_t(a.tokens) + stride - 1) / stride;
-    int submitted    = 0;
-    if (separate_indexer_requests(a)) {
-        // Reuse the caller's existing score/candidate storage. Each request window
-        // fits the original maximum row count; its final merge finishes before
-        // the next request overwrites scratch. Tensor and selection strides stay T.
-        const int rows            = (a.tokens / windows + (a.tokens % windows != 0)) * a.batch;
-        const int request_windows = a.tokens / rows + (a.tokens % rows != 0);
-        auto request              = a;
-        request.batch             = 1;
-        for (int b = 0; b < a.batch; ++b) {
-            submitted += launch_windows(request, request_windows, sms, stream);
-            request.query += std::int64_t(a.tokens) * 4096;
-            request.coefficients += std::int64_t(a.tokens) * 32;
-            request.positions += a.tokens;
-            ++request.valid;
-            ++request.table_rows;
-            request.ids += std::int64_t(a.tokens) * kIndexSelected;
-            request.counts += a.tokens;
-            request.ends += a.tokens;
-        }
-    } else {
-        submitted = launch_windows(a, windows, sms, stream);
+void launch_indexer(IndexerArguments a, int sms, cudaStream_t stream) {
+    for (int begin = 0; begin < a.batch;) {
+        const int count = indexer_group_size(a.tokens, a.batch - begin);
+        launch_request_group(request_group(a, begin, count), sms, stream);
+        begin += count;
     }
-    // Four nodes per fixed Graph slot, including when envelope growth changes
-    // request grouping. The grouped route has T>=64, B>=3 and at most
-    // B*ceil(windows/B) active slots, which fits this original slot budget.
-    for (int slot = submitted; slot < slots; ++slot)
-        for (int stage = 0; stage < 4; ++stage) indexer_idle_kernel<<<1, 1, 0, stream>>>();
     CUDA_CHECK(cudaGetLastError());
 }
 
 void launch_fp8_indexer(Fp8IndexerArguments f, int sms, cudaStream_t stream) {
-    const int stride = kIndexGraphRows / f.index.batch;
-    for (int begin = 0; begin < f.index.tokens;) {
-        const int width      = std::min(kIndexPreparedQueries, f.index.tokens - begin);
-        f.query_begin        = begin;
-        f.query_width        = width;
-        const int query_jobs = f.index.columns > kIndexSelected ? width * f.index.batch * 8 : 1;
-        indexer_query_fp8_kernel<<<query_jobs, 128, 0, stream>>>(f);
-        const auto windows = fp8_indexer_windows(width, f.index.batch, f.index.columns);
-        int submitted      = 0;
-        auto request       = f;
-        for (int b = 0; b < f.index.batch; b += windows.group_size) {
-            const int take      = std::min(windows.group_size, f.index.batch - b);
-            request.index.batch = take;
-            submitted +=
-                launch_fp8_windows(request, begin, width, windows.count(width, take), sms, stream);
-            if (b + take == f.index.batch) break;
-            // Scratch is reused only after the group's final merge. Prepared Q
-            // survives all groups; its stride is the outer window, not tokens.
-            request.query += std::int64_t(take) * width * 4096;
-            request.coefficients += std::int64_t(take) * width * 32;
-            auto& a = request.index;
-            a.query += std::int64_t(take) * a.tokens * 4096;
-            a.coefficients += std::int64_t(take) * a.tokens * 32;
-            a.positions += take * a.tokens;
-            a.valid += take;
-            a.table_rows += take;
-            a.ids += std::int64_t(take) * a.tokens * kIndexSelected;
-            a.counts += take * a.tokens;
-            a.ends += take * a.tokens;
-        }
-        // Q preparation has one node per fixed outer window. Only the four score /
-        // selection stages occupy the envelope-independent inner Graph slots.
-        const int slots = (width + stride - 1) / stride;
-        for (int slot = submitted; slot < slots; ++slot)
-            for (int stage = 0; stage < 4; ++stage) indexer_idle_kernel<<<1, 1, 0, stream>>>();
-        begin += width;
+    const int prepared_batch = indexer_group_size(f.index.tokens, f.index.batch);
+    for (int begin = 0; begin < f.index.batch;) {
+        const int count = std::min(prepared_batch, f.index.batch - begin);
+        auto group      = f;
+        group.index     = request_group(f.index, begin, count);
+        launch_fp8_request_group(group, prepared_batch, sms, stream);
+        begin += count;
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_indexer_segment(IndexerArguments a, int sms, cudaStream_t stream) {
+    launch_indexer_window(a, select_indexer(a, sms), stream);
+}
+
+void launch_fp8_indexer_segment(Fp8IndexerArguments f, int sms, cudaStream_t stream) {
+    const auto& a = f.index;
+    f.query_begin = a.begin;
+    f.query_width = a.width;
+    indexer_query_fp8_kernel<<<a.width * 8, 128, 0, stream>>>(f);
+    launch_fp8_window(f, select_fp8_indexer(a, sms), stream);
 }
 } // namespace ninfer::ops::detail::kpool

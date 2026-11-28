@@ -87,10 +87,11 @@ std::size_t ResourceLayout::pinned_bytes() const {
     auto mapping = mapping_bytes(decoder.text_kv);
     if (decoder.mtp_kv) mapping += mapping_bytes(*decoder.mtp_kv);
     if (dflash && dflash->full) mapping += mapping_bytes(*dflash->full);
-    const auto counts = token_counts ? std::size_t(frame.spec.public_tokens) *
-                                           frame.spec.batch_capacity * sizeof(std::int32_t)
-                                     : 0;
-    return frame.host.bytes + 2 * mapping + counts;
+    return frame.host.bytes + 2 * mapping + pinned_context_counts_bytes();
+}
+
+std::size_t ResourceLayout::pinned_context_counts_bytes() const {
+    return token_counts ? std::size_t(frame.spec.public_tokens) * sizeof(std::int32_t) : 0;
 }
 
 DFlashPersistentState::DFlashPersistentState(MemorySpan arena, MemorySpan backing,
@@ -132,8 +133,14 @@ Resources::Resources(DeviceContext& device, const ResourceLayout& layout,
     if (workspace.vision) vision.emplace(device, *workspace.vision);
     const auto backing = persistent.span();
     if (layout.replay_records) {
-        replay_records.emplace(backing, *layout.replay_records);
-        replay_fold.emplace(*replay_records, state_images.linear().all_layers_view());
+        const auto& max = *layout.replay_records;
+        replay_widths.reserve(max.spec.width - 1);
+        for (int w = 2; w <= max.spec.width; ++w) {
+            GdnReplayRecords records(backing, max.with_width(w));
+            replay_widths.push_back(
+                {records,
+                 ops::GdnReplayFoldPlan(records, state_images.linear().all_layers_view())});
+        }
     }
     if (layout.dflash) {
         auto* local = state_images.dflash_local();

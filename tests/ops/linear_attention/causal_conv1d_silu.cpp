@@ -1,4 +1,5 @@
 #include "ops/suite.h"
+#include "ops/ragged_fixture.h"
 #include "ops/state_fixture.h"
 #include "ninfer/ops/causal_conv1d_silu.h"
 #include "cuda_fixture.h"
@@ -638,7 +639,7 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
                           const std::vector<std::int32_t>& initial_slots,
                           const std::vector<std::int32_t>& snapshot_bases,
                           const std::vector<std::int32_t>& valid_columns, std::int32_t slots,
-                          std::uint32_t seed) {
+                          std::uint32_t seed, bool captured = false) {
     const std::int32_t batch        = static_cast<std::int32_t>(initial_slots.size());
     const bool masked               = !valid_columns.empty();
     const LogicalInput input        = make_input(C, width * batch, seed);
@@ -656,6 +657,7 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     std::vector<float> expected_states = states;
     for (std::int32_t row = 0; row < batch; ++row) {
         const std::int32_t valid = masked ? valid_columns[static_cast<std::size_t>(row)] : width;
+        if (!valid) continue;
         const std::size_t input_begin = static_cast<std::size_t>(row) * row_elements;
         std::vector<float> row_input(input.x.begin() + input_begin,
                                      input.x.begin() + input_begin +
@@ -701,9 +703,11 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     Tensor tstate(state.span(), DType::BF16, {C, 3, slots});
     RecordStateFixture history(tstate, 2);
     bool source_aliases_snapshots = false;
-    for (int row = 0; row < batch; ++row)
+    for (int row = 0; row < batch; ++row) {
+        if (masked && !valid_columns[row]) continue;
         source_aliases_snapshots |= initial_slots[row] >= snapshot_bases[row] &&
                                     initial_slots[row] < snapshot_bases[row] + width;
+    }
     auto initial_offsets = history.record_offsets(initial_slots);
     if (source_aliases_snapshots)
         for (int row = 0; row < batch; ++row)
@@ -716,8 +720,23 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
         source_aliases_snapshots ? dense_record_field(tstate, 2, tinitial) : history.view(tinitial);
     Tensor tbases(bases.span(), DType::I32, {batch});
     Tensor tout(output.span(), DType::BF16, {C, width, batch});
-    ops::causal_conv1d_silu_snapshot(tx, tw, source, tstate, tvalid, tbases, tout,
-                                     ninfer::test::cuda_environment().default_execution);
+    const auto execution = ninfer::test::cuda_environment().context.execution_view();
+    const auto invoke    = [&] {
+        ops::causal_conv1d_silu_snapshot(tx, tw, source, tstate, tvalid, tbases, tout, execution);
+    };
+    if (captured) {
+        const std::vector<std::int32_t> dense(batch, width);
+        valid->copy_from_host(dense.data(), valid->bytes());
+        DecodeGraphDefinition definition;
+        definition.capture(execution.stream(), invoke);
+        DecodeGraphExecutable graph;
+        graph.instantiate(definition);
+        valid->copy_from_host(valid_columns.data(), valid->bytes());
+        graph.launch(execution.stream());
+        cuda_synchronize();
+    } else {
+        invoke();
+    }
     cuda_synchronize();
 
     const std::string tag = "causal_conv1d_silu batched snapshot C=" + std::to_string(C) +
@@ -726,6 +745,19 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     int failures = 0;
     failures += verify_output(tag + " output", from_device_bf16(output.data(), x_bits.size()),
                               expected_output);
+    if (masked) {
+        const auto words = from_device<std::uint16_t>(output.data(), x_bits.size());
+        for (int row = 0; row < batch; ++row) {
+            const auto first = words.begin() + std::size_t(row) * row_elements +
+                               std::size_t(valid_columns[row]) * C;
+            const auto last = words.begin() + std::size_t(row + 1) * row_elements;
+            if (!std::all_of(first, last, [](auto word) { return word == 0; })) {
+                std::cerr << tag << " invalid output tail is not exact +0\n";
+                ++failures;
+                break;
+            }
+        }
+    }
     failures += history.verify_guards("snapshot history");
     failures += verify_bits(tag + " all state slots", state.data(), expected_bits);
     failures += verify_bits(tag + " x preserved", x.data(), x_bits);
@@ -751,10 +783,203 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
     return failures;
 }
 
+enum class RaggedState { InPlace, Mixed, Permuted, Shared };
+
+int ragged_case(std::vector<int> lengths, int channels, int query_rows, RaggedState form,
+                bool unaligned = false, bool captured = false) {
+    RaggedFixture ragged(std::move(lengths));
+    const int n = ragged.tokens(), s = ragged.segments(), slots = 2 * s + 2;
+    const int value_rows       = channels - 2 * query_rows;
+    const std::size_t words    = channels * 3ULL;
+    const std::size_t stride   = ((words + 7) / 8) * 8 + 8;
+    const std::size_t padding  = unaligned ? 1 : 0;
+    const std::size_t io_guard = 256 + 2 * (unaligned && channels % 2 != 0);
+    const auto input           = make_input(channels, n, 1321);
+    std::vector<std::uint16_t> initial(stride * slots, 0xa5a5);
+    for (int slot = 0; slot < slots; ++slot) {
+        const auto state = bf16_bits(make_state(channels, 1351 + slot));
+        std::copy(state.begin(), state.end(), initial.begin() + slot * stride + padding);
+    }
+    auto expected_states = initial;
+    std::vector<double> expected_output;
+    expected_output.reserve(std::size_t(channels) * n);
+    std::vector<std::int64_t> source(s), destination(s);
+    for (int row = 0; row < s; ++row) {
+        const int src = form == RaggedState::Shared ? slots - 1 : s - row - 1;
+        const bool alias =
+            form == RaggedState::InPlace || (form == RaggedState::Mixed && row % 2 == 0);
+        const int dst       = alias ? src : s + (form == RaggedState::Permuted ? s - row - 1 : row);
+        const auto src_word = src * stride + padding, dst_word = dst * stride + padding;
+        source[row]      = src_word * 2;
+        destination[row] = dst_word * 2;
+        const auto start = input.x.begin() + std::int64_t(ragged.prefix[row]) * channels;
+        std::vector<float> history(words);
+        std::transform(initial.begin() + src_word, initial.begin() + src_word + words,
+                       history.begin(), bf16_to_f32);
+        const auto reference =
+            causal_conv_oracle({start, start + std::int64_t(ragged.lengths[row]) * channels},
+                               input.weight, history, channels, ragged.lengths[row], false);
+        expected_output.insert(expected_output.end(), reference.output.begin(),
+                               reference.output.end());
+        const auto tail = bf16_bits(reference.final_state);
+        std::copy(tail.begin(), tail.end(), expected_states.begin() + dst_word);
+    }
+
+    const auto input_bits = bf16_bits(input.x), weight_bits = bf16_bits(input.weight);
+    GuardedDeviceBuffer dx(input_bits.size() * 2, io_guard);
+    GuardedDeviceBuffer dw(weight_bits.size() * 2, io_guard);
+    dx.copy_from_host(input_bits.data(), dx.bytes());
+    dw.copy_from_host(weight_bits.data(), dw.bytes());
+    GuardedDeviceBuffer states(initial.size() * 2);
+    states.copy_from_host(initial.data(), states.bytes());
+    auto ds = to_device(source), dd = to_device(destination);
+    const auto field = [&](DeviceBuffer& offsets) {
+        return StateFieldView{
+            {states.span(), Tensor(offsets.span(), DType::I64, {s})},
+            {TensorRegion{{0, words * 2, 2}, DType::BF16, {channels, 3, 1, 1}}, 1, 0}};
+    };
+    const auto src = field(ds), dst = field(dd);
+    Tensor x(dx.span(), DType::BF16, {channels, n}), w(dw.span(), DType::BF16, {channels, 4});
+    auto& context = cuda_environment().context;
+    CudaStream stream(context);
+    const auto execution = context.execution_view(stream.stream());
+    const auto run       = [&](auto invoke) {
+        if (captured) {
+            // Capture with different physical slots, then publish the selectors for replay.
+            const auto swap_slots = [&](auto offsets) {
+                for (auto& a : offsets) a = 2 * ((slots - 1) * stride + 2 * padding) - a;
+                return offsets;
+            };
+            ds.copy_from_host(swap_slots(source).data(), ds.size());
+            dd.copy_from_host(swap_slots(destination).data(), dd.size());
+            DecodeGraphDefinition definition;
+            definition.capture(execution.stream(), invoke);
+            DecodeGraphExecutable graph;
+            graph.instantiate(definition);
+            ds.copy_from_host(source.data(), ds.size());
+            dd.copy_from_host(destination.data(), dd.size());
+            graph.launch(execution.stream());
+            cuda_synchronize();
+        } else {
+            invoke();
+            cuda_synchronize();
+        }
+    };
+
+    int failures = 0;
+    if (!query_rows) {
+        GuardedDeviceBuffer buffer(channels * n * 2ULL, io_guard);
+        buffer.fill(kOutputPoison);
+        Tensor out(buffer.span(), DType::BF16, {channels, n});
+        run([&] { ops::causal_conv1d_silu(x, w, ragged.view, src, dst, out, execution); });
+        failures += verify_output("ragged convolution",
+                                  from_device_bf16(buffer.data(), std::size_t(channels) * n),
+                                  expected_output);
+        failures += buffer.verify_guards("ragged convolution");
+    } else {
+        GuardedDeviceBuffer oq(query_rows * n * 2ULL), ok(query_rows * n * 2ULL),
+            ov(value_rows * n * 2ULL);
+        oq.fill(kOutputPoison);
+        ok.fill(kOutputPoison);
+        ov.fill(kOutputPoison);
+        Tensor q(oq.span(), DType::BF16, {query_rows, n}),
+            k(ok.span(), DType::BF16, {query_rows, n}), v(ov.span(), DType::BF16, {value_rows, n});
+        run([&] {
+            ops::causal_conv1d_silu_split(x, w, ragged.view, src, dst, q, k, v, execution);
+        });
+        for (const auto& [buffer, first, width] :
+             {std::tuple{&oq, 0, query_rows}, std::tuple{&ok, query_rows, query_rows},
+              std::tuple{&ov, 2 * query_rows, value_rows}}) {
+            const auto reference = oracle_slice(expected_output, channels, n, first, width);
+            failures +=
+                verify_output("ragged split convolution",
+                              from_device_bf16(buffer->data(), std::size_t(width) * n), reference);
+            failures += buffer->verify_guards("ragged split convolution");
+        }
+    }
+    failures +=
+        verify_bits("ragged final history and untouched slots", states.data(), expected_states);
+    failures += verify_bits("ragged input preserved", dx.data(), input_bits);
+    failures += verify_bits("ragged weight preserved", dw.data(), weight_bits);
+    return failures + states.verify_guards("ragged state") + dx.verify_guards("ragged input") +
+           dw.verify_guards("ragged weight");
+}
+
+int ragged_output_grid_stride_case() {
+    constexpr int channels = 64, boundary = 4 * 65535, window = 8, tokens = boundary + window;
+    RaggedFixture ragged({boundary, window});
+    // Probe the final two groups of the first grid pass and the two groups of the second.
+    const auto input      = make_input(channels, 2 * window, 1411);
+    const auto input_bits = bf16_bits(input.x);
+    constexpr auto bytes  = std::size_t(channels) * tokens * sizeof(std::uint16_t);
+    constexpr auto start  = std::size_t(channels) * (boundary - window);
+    GuardedDeviceBuffer x(bytes), out(bytes);
+    x.fill(0);
+    x.copy_from_host(input_bits.data(), input_bits.size() * sizeof(std::uint16_t),
+                     start * sizeof(std::uint16_t));
+    out.fill(kOutputPoison);
+    auto dw = to_device_bf16(input.weight);
+
+    const std::vector<float> zeros(3 * channels);
+    const auto initial      = make_state(channels, 1413);
+    auto history_bits       = bf16_bits(zeros);
+    const auto initial_bits = bf16_bits(initial);
+    history_bits.insert(history_bits.end(), initial_bits.begin(), initial_bits.end());
+    auto dh      = to_device(history_bits);
+    auto offsets = to_device(std::vector<std::int64_t>{0, 3 * channels * sizeof(std::uint16_t)});
+    Tensor history(dh.span(), DType::BF16, {channels, 3, 2});
+    Tensor selectors(offsets.span(), DType::I64, {2});
+    const auto state = dense_record_field(history, 2, selectors);
+    const Tensor tx(x.span(), DType::BF16, {channels, tokens});
+    const Tensor weight(dw.span(), DType::BF16, {channels, 4});
+    Tensor output(out.span(), DType::BF16, {channels, tokens});
+    ops::causal_conv1d_silu(tx, weight, ragged.view, state, state, output,
+                            cuda_environment().default_execution);
+    cuda_synchronize();
+
+    const auto mid = input.x.begin() + channels * window;
+    auto left =
+        causal_conv_oracle({input.x.begin(), mid}, input.weight, zeros, channels, window, false);
+    const auto right =
+        causal_conv_oracle({mid, input.x.end()}, input.weight, initial, channels, window, false);
+    left.output.insert(left.output.end(), right.output.begin(), right.output.end());
+    left.final_state.insert(left.final_state.end(), right.final_state.begin(),
+                            right.final_state.end());
+    const auto* probe = static_cast<const std::uint16_t*>(out.data()) + start;
+    return verify_output("ragged grid-stride output", from_device_bf16(probe, left.output.size()),
+                         left.output) +
+           verify_bits("ragged grid-stride history", dh.data(), bf16_bits(left.final_state)) +
+           x.verify_guards("ragged grid-stride input") +
+           out.verify_guards("ragged grid-stride output");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     OpSuite suite;
+    const auto ragged = [&](const char* name, std::vector<int> lengths, int channels, int query,
+                            RaggedState state, bool unaligned = false, bool captured = false) {
+        suite.add(std::string("causal_conv/ragged/") + name, [=] {
+            return ragged_case(lengths, channels, query, state, unaligned, captured);
+        });
+    };
+    const std::vector<int> varied{1, 2, 3, 4, 15, 16, 17, 65, 130};
+    ragged("scalar_odd", varied, 19, 0, RaggedState::Mixed, true, true);
+    ragged("scalar_single_unaligned", {65}, 8192, 0, RaggedState::InPlace, true);
+    ragged("scalar_aligned", varied, 8192, 0, RaggedState::Permuted);
+    ragged("scalar_unaligned", {4095, 1}, 8192, 0, RaggedState::InPlace, true);
+    ragged("scalar_unaligned_state_pairs", varied, 8192, 0, RaggedState::Mixed, true);
+    ragged("scalar_short_unaligned_state_pairs", {1, 2}, 8192, 0, RaggedState::Mixed, true);
+    ragged("scalar_all_short", std::vector<int>(32, 1), 19, 0, RaggedState::Shared);
+    suite.add("causal_conv/ragged/scalar_output_grid_stride", ragged_output_grid_stride_case);
+    ragged("scalar_state_grid_stride", std::vector<int>(65536, 1), 1, 0, RaggedState::Mixed);
+    ragged("split5120_single", {130}, 5120, 1024, RaggedState::InPlace);
+    ragged("split5120", varied, 5120, 1024, RaggedState::Mixed, false, true);
+    ragged("split8192_skew", {1, 4095}, 8192, 2048, RaggedState::Shared);
+    ragged("split8192_short", std::vector<int>(8, 3), 8192, 2048, RaggedState::InPlace, false,
+           true);
+    ragged("split10240_single", {257}, 10240, 2048, RaggedState::InPlace);
+    ragged("split10240", varied, 10240, 2048, RaggedState::Permuted);
     const auto ordinary = [&](int channels, int t, StateCall call, unsigned seed) {
         suite.add("causal_conv/ordinary/c" + std::to_string(channels) + "/t" + std::to_string(t) +
                       "/form" + std::to_string(int(call)),
@@ -772,13 +997,18 @@ int main(int argc, char** argv) {
     };
     const auto batched_snapshot = [&](int channels, int width, std::vector<int> initial,
                                       std::vector<int> destinations, std::vector<int> valid,
-                                      int slots, unsigned seed) {
-        suite.add("causal_conv/batched_snapshot/c" + std::to_string(channels) + "/w" +
-                      std::to_string(width),
-                  [=] {
-                      return batched_snapshot_case(channels, width, initial, destinations, valid,
-                                                   slots, seed);
-                  });
+                                      int slots, unsigned seed, bool captured = false) {
+        std::vector<std::pair<std::string, std::string>> tags;
+        if (initial.size() > 8) tags.emplace_back("suite", "concurrency");
+        suite.add(
+            "causal_conv/batched_snapshot/c" + std::to_string(channels) + "/w" +
+                std::to_string(width) + "/b" + std::to_string(initial.size()) +
+                (captured ? "/graph" : ""),
+            [=] {
+                return batched_snapshot_case(channels, width, initial, destinations, valid, slots,
+                                             seed, captured);
+            },
+            std::move(tags));
     };
     const auto split = [&](int channels, int q, int k, int v, int t, bool alias, bool offset,
                            unsigned seed, bool captured = false) {
@@ -834,6 +1064,19 @@ int main(int argc, char** argv) {
     // Row 0 reads slot 15 and overwrites it only after the final valid column. This is the
     // production same-row alias pattern; row 1 remains fully disjoint.
     batched_snapshot(kQwen35Channels, 16, {15, 33}, {0, 16}, {16, 7}, 34, 5016U);
+    for (const auto [channels, width, batch] :
+         {std::array{8192, 1, 9}, std::array{10240, 4, 17}, std::array{256, 16, 64}}) {
+        std::vector<int> initial(batch), destinations(batch), valid(batch);
+        const int slots = batch * (width + 1);
+        for (int row = 0; row < batch; ++row) {
+            valid[row]        = row % 3 == 0 ? 0 : row % 3 == 1 ? 1 : width;
+            initial[row]      = valid[row] ? batch * width + row : -1;
+            destinations[row] = valid[row] ? row * width : -1;
+        }
+        if (batch == 17) initial[1] = destinations[1];
+        batched_snapshot(channels, width, initial, destinations, valid, slots, 5100U + batch,
+                         batch == 17);
+    }
 
     // The split entry: both channel geometries, across the column counts that select each of its
     // two routes and the boundary between them.

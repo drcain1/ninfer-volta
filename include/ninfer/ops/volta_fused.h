@@ -36,10 +36,11 @@ inline bool volta_gdn_control_supported(const ProjectionWeights& control) {
                w.k == 5120;
     }
     const auto& pair = std::get<PairedProjectionWeights>(control);
-    return pair.first.qtype == QType::BF16 && pair.first.layout == QuantLayout::Contiguous &&
-           pair.first.n == 48 && pair.first.k == 5120 && pair.second.qtype == QType::BF16 &&
-           pair.second.layout == QuantLayout::Contiguous && pair.second.n == 48 &&
-           pair.second.k == 5120;
+    return pair.first.weight.qtype == QType::BF16 &&
+           pair.first.weight.layout == QuantLayout::Contiguous && pair.first.weight.n == 48 &&
+           pair.first.weight.k == 5120 && pair.second.weight.qtype == QType::BF16 &&
+           pair.second.weight.layout == QuantLayout::Contiguous && pair.second.weight.n == 48 &&
+           pair.second.weight.k == 5120;
 }
 
 // Fused offset RMSNorm (D=5120, T<=16) emitting GroupMajor FP16 directly.

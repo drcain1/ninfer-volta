@@ -1,15 +1,17 @@
 #pragma once
 
 #include "models/qwen3_5/session/session.h"
+#include "models/common/speculative/round_plan.h"
 #include "models/qwen3_5/state/continuation.h"
 #include "models/common/context/snapshot.h"
+#include "models/common/context/prefix.h"
 #include "models/common/context/work.h"
-#include "models/common/qwen/prefix_identity.h"
-#include "models/common/qwen/recovery_store.h"
+#include "models/common/context/recovery_store.h"
 #include "models/common/qwen/vision/control.h"
 
 #include <array>
 #include <deque>
+#include <unordered_map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -20,15 +22,7 @@ namespace ninfer::models::qwen3_5::detail {
 class SessionImpl;
 struct PendingContext;
 
-struct PreparedCaptureBacking {
-    qwen::PrefixShortlistDigests digests;
-    std::vector<TokenId> ledger;
-    qwen::ResidentPrefixIdentity prefix_identity;
-};
-
 struct CaptureGroup {
-    std::shared_ptr<const PreparedCaptureBacking> identity;
-    PrefixShortlistKey key;
     std::uint32_t frontier = 0;
     std::vector<runtime::CheckpointRole> roles;
     runtime::CheckpointOrigin origin = runtime::CheckpointOrigin::Semantic;
@@ -42,8 +36,14 @@ struct RequestBasePlanImpl {
     ResolvedSamplingParameters sampling;
     std::shared_ptr<const qwen::VisionExecutionInput> vision;
     std::vector<CaptureGroup> capture_groups;
-    std::shared_ptr<const PreparedCaptureBacking> capture_backing;
-    qwen::PrefixShortlistDigests prefix_digests;
+    context::PrefixQuery query;
+    std::vector<context::MediaIdentityView> media;
+    [[nodiscard]] context::InputIdentityView identity_view(context::TokenView tokens) const;
+
+    [[nodiscard]] context::InputIdentityView identity_view() const {
+        return identity_view(context::TokenView(prompt->token_ids));
+    }
+
     std::uint32_t prefix_identity_tag = 0;
     bool allow_prefix_reuse           = false;
 
@@ -97,11 +97,11 @@ struct SequenceState {
     context::StateId pending_write;
     std::uint32_t lane = 0;
 
-    std::vector<TokenId> ledger;
-    qwen::ResidentPrefixIdentity prefix_identity;
-    qwen::PrefixShortlistDigests prefix_digests;
+    context::RequestLedger ledger;
+    context::PrefixBuilder prefix;
     SequenceHandle id;
     runtime::ResidencyId residency;
+    bool computing = false;
 
     [[nodiscard]] context::StateId write_state() const noexcept {
         return pending_write.valid() ? pending_write : continuation.image;
@@ -113,6 +113,7 @@ struct CaptureReservation {
     std::vector<std::pair<CheckpointHandle, runtime::CheckpointRole>> points;
     context::StateId state;
     std::optional<context::RecordReservation> host;
+    context::PrefixRef identity;
     std::uint32_t frontier = 0;
     ~CaptureReservation();
 };
@@ -121,6 +122,7 @@ struct RequestControl {
     Lifecycle lifecycle = Lifecycle::Empty;
     ResolvedSamplingParameters sampling_host;
     SpeculativeStats speculative_stats;
+    speculative::SequenceSpeculativeState speculative_state;
     std::shared_ptr<const RequestBasePlanImpl> base;
     std::optional<UnitDemand> permit;
     std::optional<RecoveryPermit> recovery;
@@ -132,10 +134,10 @@ struct RequestControl {
     std::vector<CaptureGroup> capture_groups;
     std::size_t next_capture = 0;
     std::uint32_t last_saved = 0, last_intermediate_attempt = 0;
+    std::optional<std::uint32_t> retry_frontier;
     bool capture_pending = false;
 
     struct Prefill {
-        qwen::PreparedPromptData prompt;
         std::uint32_t base          = 0;
         std::uint32_t cursor        = 0;
         std::uint32_t prompt_tokens = 0;
@@ -145,14 +147,15 @@ struct RequestControl {
     std::optional<Prefill> prefill;
 };
 
-using Snapshot = context::ContextSnapshot<ContinuationMetadata, PreparedCaptureBacking>;
+using Snapshot = context::ContextSnapshot<ContinuationMetadata>;
 
 struct CheckpointState {
     Snapshot snapshot;
-    runtime::CheckpointRole role = runtime::CheckpointRole::Continuation;
-    PrefixShortlistKey key;
+    runtime::CheckpointRole role     = runtime::CheckpointRole::Continuation;
     runtime::CheckpointOrigin origin = runtime::CheckpointOrigin::Semantic;
     SharedCandidateEvidence evidence = SharedCandidateEvidence::None;
+
+    mutable std::weak_ptr<const runtime::RecoveryWork> recovery_work_cache;
 
     [[nodiscard]] const Continuation& continuation() const noexcept {
         return snapshot.continuation();
@@ -160,13 +163,6 @@ struct CheckpointState {
 
     [[nodiscard]] std::uint32_t frontier() const noexcept {
         return continuation().metadata.execution_frontier;
-    }
-
-    [[nodiscard]] qwen::RecoveryIdentityView recovery_identity() const {
-        const auto& identity = snapshot.identity();
-        return {frontier(),       key.identity_tag,
-                identity.ledger,  identity.prefix_identity,
-                identity.digests, snapshot.identity_owner().get()};
     }
 
     [[nodiscard]] std::uint32_t backend_frontier() const noexcept {
@@ -189,7 +185,7 @@ using Checkpoints = context::CheckpointStore<CheckpointState>;
 
 struct PreparedCheckpoint {
     Checkpoints::Reservation record;
-    std::shared_ptr<const PreparedCaptureBacking> identity;
+    context::PrefixRef identity;
 };
 
 struct ResumeStateImpl {
@@ -197,6 +193,7 @@ struct ResumeStateImpl {
     std::optional<CheckpointHandle> snapshot;
     SequenceState sequence;
     RequestControl control;
+    context::PrefixQuery query;
     std::uint32_t frontier = 0;
     ~ResumeStateImpl();
 };
@@ -220,7 +217,7 @@ struct BindOperation {
     StateBindingAction state_action = StateBindingAction::Root;
     bool consume_source             = false;
     bool take_private               = false;
-    bool resume_snapshot            = false;
+    bool resume_without_replay      = false;
     bool source_tail_hidden         = false;
 };
 
@@ -237,6 +234,7 @@ struct CaptureOperation {
     std::uint32_t frontier         = 0;
     std::uint32_t backend_frontier = 0;
     std::vector<std::pair<CheckpointHandle, runtime::CheckpointRole>> points;
+    context::PrefixRef identity;
 };
 
 struct MaintenanceOperation {
@@ -296,7 +294,8 @@ struct PendingContext {
 
 class SessionImpl {
 public:
-    SessionImpl(std::shared_ptr<const ModelDefinition>, SessionPlan);
+    explicit SessionImpl(SessionPlan);
+    std::uint64_t next_lane_mark();
     ~SessionImpl();
     [[nodiscard]] RequestBasePlan plan_request(qwen::PreparedPromptData&& prompt,
                                                const runtime::ResolvedExecutionOptions& options);
@@ -306,7 +305,6 @@ public:
                    std::span<const CheckpointHandle> private_points = {},
                    std::span<const CheckpointHandle> retired_points = {},
                    runtime::PlacementId target = {}, const ResumeState* resume = nullptr) const;
-    [[nodiscard]] PrefixShortlistKey checkpoint_key(CheckpointHandle, std::uint32_t frontier) const;
     [[nodiscard]] CheckpointSummary checkpoint_summary(CheckpointHandle checkpoint) const;
     [[nodiscard]] CheckpointMetadata checkpoint_metadata(CheckpointHandle checkpoint) const;
     [[nodiscard]] bool checkpoint_matches(CheckpointHandle checkpoint,
@@ -346,10 +344,14 @@ public:
                   ResumeState* resume           = nullptr,
                   ExecutionUnitKind resume_kind = ExecutionUnitKind::Decode,
                   std::uint32_t resume_tokens   = 1);
-    [[nodiscard]] bool start_capture(SequenceHandle sequence);
+    [[nodiscard]] runtime::ContextStart start_capture(SequenceHandle sequence);
+    [[nodiscard]] bool retry_capture(SequenceHandle sequence);
+    [[nodiscard]] std::vector<CheckpointHandle> share_capture(SequenceHandle sequence,
+                                                              CheckpointHandle source);
     [[nodiscard]] bool capture_is_input(SequenceHandle sequence) const;
     [[nodiscard]] std::optional<CapturePreparation>
-    prepare_capture(SequenceHandle sequence, std::span<const CheckpointHandle> host_victims = {});
+    prepare_capture(SequenceHandle sequence, std::span<const CheckpointHandle> victims = {},
+                    runtime::CaptureStorage storage = runtime::CaptureStorage::Automatic);
     void skip_capture(SequenceHandle sequence,
                       runtime::CaptureSkip reason = runtime::CaptureSkip::Unavailable);
     // Finite physical actions, each including every optional holder needed for its release.
@@ -374,15 +376,32 @@ public:
     [[nodiscard]] bool execution_pending(SequenceHandle sequence) const noexcept;
     // A resumed binding retains its complete recovery capacity until committed new progress.
     [[nodiscard]] bool recovery_pending(SequenceHandle sequence) const noexcept;
+    [[nodiscard]] runtime::PrefillCandidateInfo prefill_candidate(SequenceHandle) const;
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_prefill(SequenceHandle,
                                                                         bool constrained = false);
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+        start_prefill(std::span<const SequenceHandle>, std::span<const runtime::PrefillGrant>);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_replay(SequenceHandle);
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
-    start_decode(std::span<const SequenceHandle>, std::span<const runtime::RoundBudget>,
-                 std::span<const bool> constrained = {});
+    start_decode_round(std::span<const SequenceHandle>, speculative::DecodeRoundRequest,
+                       std::span<const std::uint8_t> constrained = {});
+
     [[nodiscard]] std::optional<runtime::ExecutionTicket>
-    start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride,
-                  std::span<const std::optional<std::uint32_t>> splits);
+    start_decode(std::span<const SequenceHandle> members,
+                 std::span<const runtime::RoundBudget> budgets,
+                 std::span<const std::uint8_t> constrained = {}) {
+        return start_decode_round(members, {.budgets = budgets}, constrained);
+    }
+
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_decode_extents(std::span<const SequenceHandle> members,
+                         std::span<const std::uint32_t> verify_drafts,
+                         std::span<const std::uint8_t> constrained = {}) {
+        return start_decode_round(members, {.extents = verify_drafts}, constrained);
+    }
+
+    [[nodiscard]] std::optional<runtime::ExecutionTicket>
+    start_control(std::span<const SequenceHandle>, std::span<const TokenId>, std::uint32_t stride);
     [[nodiscard]] std::optional<runtime::ExecutionTicket> start_score(qwen::PreparedPromptData&&,
                                                                       std::uint32_t first_target);
     [[nodiscard]] std::optional<SessionEvent> poll();
@@ -395,7 +414,6 @@ public:
     void fail_all_cleanup() noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
 
-    std::shared_ptr<const ModelDefinition> definition;
     SessionPlan plan;
     vision::Window vision_window;
     [[nodiscard]] std::optional<qwen::VisionWork>
@@ -405,6 +423,7 @@ public:
     [[nodiscard]] runtime::Executor<ExecutionTypes>& executor() const { return *executor_; }
 
     context::ContextDirectory directory;
+    context::PrefixStore prefixes{directory.metadata_budget()};
     context::StateDirectory* state_store;
     context::HistoryDirectory* text_kv_histories;
     context::HistoryDirectory* backend_kv_histories;
@@ -416,19 +435,24 @@ public:
     const std::uint32_t prefill_chunk;
     const std::uint32_t draft_window;
     const SpeculativeBackend speculative_backend;
+    speculative::SpeculativeCostModel cost_model;
     const ContextCacheOptions context_cache;
     const bool vision_enabled;
     const bool causal_scoring;
-    std::array<SequenceState, kMaximumConcurrency> sequences;
-    std::array<RequestControl, kMaximumConcurrency> requests;
-    std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
-    std::uint64_t next_sequence = 1;
-    mutable context::RecoveryIndex<> recovery_index{directory.metadata_budget()};
+    std::vector<SequenceState> sequences;
+    std::vector<RequestControl> requests;
+    std::vector<std::uint64_t> lane_epochs;
+    std::vector<std::uint64_t> lane_marks;
+    std::unordered_map<std::uint64_t, std::uint32_t> resident_sequences;
+    std::uint64_t lane_mark_generation = 0;
+    std::uint64_t next_sequence        = 1;
+    context::RecoveryMetadata recovery_metadata;
+    mutable context::RecoveryIndex<> recovery_index{directory.metadata_budget(),
+                                                    &recovery_metadata};
     Checkpoints checkpoints;
     context::MetadataAccount count_storage{directory.metadata_budget()};
     TokenCountBuilder count_builder;
     std::unique_ptr<PendingContext> context_operation_;
-    std::optional<ContextAssessment> pending_maintenance_;
     std::optional<SequenceHandle> normalizing_pause_;
 
     struct PauseReservation {
@@ -463,10 +487,14 @@ public:
         std::vector<Continuation> bases;
         std::vector<ContinuationMetadata> completed;
         std::vector<std::uint32_t> columns;
+        std::vector<std::uint8_t> sampled;
         std::vector<std::vector<TokenId>> inputs;
-        std::vector<std::optional<std::uint32_t>> splits;
         std::unique_ptr<context::ContextTransaction> preparation;
         std::unique_ptr<context::ContextTransaction> settlement;
+        std::shared_ptr<const speculative::DecodeRoundPlan> round;
+        std::vector<std::uint8_t> could_speculate;
+        std::optional<speculative::CostQuery> cost_query;
+        bool record_online_cost = true;
         std::optional<GeneratedResult> generated;
         ExecutionSample observed_result;
         std::optional<SessionEvent> completion;
@@ -541,9 +569,9 @@ public:
     void initialize_prefill(RequestControl&, std::uint32_t base);
     void initialize_captures(RequestControl&, std::uint32_t from, std::uint32_t through);
     enum class CaptureReservationStatus { Ready, NeedsContext, Unavailable };
-    [[nodiscard]] CaptureReservationStatus
-    reserve_capture_destination(std::uint32_t, std::uint32_t,
-                                std::span<const CheckpointHandle> host_victims = {});
+    [[nodiscard]] CaptureReservationStatus reserve_capture_destination(
+        std::uint32_t, std::uint32_t, std::span<const CheckpointHandle> victims = {},
+        runtime::CaptureStorage storage = runtime::CaptureStorage::Automatic);
     void prepare_capture_boundary(std::uint32_t);
     void abort_context() noexcept;
     void cancel_context() noexcept;
