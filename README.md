@@ -2,7 +2,7 @@
 
 Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `5aaa6486`, Volta inference commit `5ed940b0`).
 
-Built to push both **DFlash2 speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill (`0 → 230K`)** close to the V100's compute and HBM2 ceilings—while keeping **232,000-token context**, INT8 KV cache, BF16 linear state, prefix reuse, vision, and 2-lane concurrency inside a single 32 GB card with no Python inference runtime.
+Built to push both **DFlash2 / DSpark speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting both **Qwen3.5/3.8 27B (GDN + NVFP4)** at 232K context and **Inkling-2-Mini (48-layer looped Block-AttnRes MoE + PE-Lang ViT Vision + DSpark K=7)** with **441K FP8 KV tokens** and 4-lane concurrency inside a single 32 GB card with no Python inference runtime.
 
 ## Highlights
 
@@ -84,6 +84,30 @@ Incremental prefill across a single growing conversation (`prefill-chunk 2048`, 
 
 - **2-stream concurrency** (`--max-concurrency 2`, 2×256 tokens): **156.67 tok/s** aggregate (`78.03 + 78.82 tok/s`, peak VRAM `31,982 MiB`).
 
+### Inkling-2-Mini (48-layer looped MoE + PE-Lang Vision + DSpark K=7)
+
+Native Volta (`sm_70`) port and `HMMA.884` tensor-core optimization of **Inkling-2-Mini** (`Inkling2ForCausalLM`, `NVFP4_MUL` layers 0–19 + `MXFP8` layers 20–23, 128 routed experts top-8, BF16 dense/Vision/DSpark projections, relative-position SWA + FP8 global attention, 23-layer PE-Lang ViT Vision, and 3-layer DSpark `K=7` + Markov RNN speculative decoder). Works directly with the upstream `inkling2_mini.ninfer` artifact (**18.89 GiB**, no repacking).
+
+**Volta `sm_70` optimizations:**
+- **Softcap MoE (`NVFP4_MUL` + `MXFP8`, `h=2304, i=1152, e=128, k=8`)**: branchless FP16 bit-shift decode (`T <= 2`) plus expert-grouped Volta `HMMA.884` (`T >= 3`) with per-row power-of-two dynamic scaling, FP32 UE8M0 group-32 accumulation for MXFP8, and exact FP32 dynamic-range fallback.
+- **Zero-workspace BF16 Volta `HMMA.884` (`bf16_a16_volta_hmma.cuh`)**: covers all 18 Inkling-2-Mini / DSpark / Vision BF16 shapes across `linear`, `linear_split`, `linear_pair`, `linear_bias`, `linear_swiglu`, and `topk_sigmoid_route` (`128`-K SMEM-staged 4-warp split-K QPN for `T=2..16`; register-prefetched 2D `HMMA.884` GEMM for `T >= 17`).
+- **Relative softmax attention (`v100/hmma_tiled.cuh`)**: native `HMMA.884` (`Q·K^T`, `R·Proj^T`, and `P·V`) for both BF16 SWA and FP8 (`E4M3FN` + `UE8M0`) global paged caches across decode (`W=2..16`) and ragged prefill.
+- **DSpark `group3` attention (`group3_volta.cuh`), `loop_message`, & `markov_head`**: native `HMMA.884` for DSpark's `24Q/8KV` (`GQA=3`) cyclic SWA and paged context attention, widened `loop_message` decode route (`kDecodeRows=32`), and V100 non-PDL / register-bounded `markov_head` kernels.
+
+**Measured performance on Tesla V100 PCIe 32 GB** (`inkling2_mini.ninfer`, `fp8` global KV, `bf16` SWA KV, CUDA graphs, greedy `temperature=0`, **1053 MHz HBM2**):
+
+| Workload / Mode | Phase 1 (Port) | **Phase 2–3 (Volta HMMA)** | Speedup | Notes |
+| --- | ---: | ---: | ---: | --- |
+| MTP0 Decode (`T=1`, CLI `--spec none`) | 36.8 tok/s | **82.5 tok/s** | **2.24×** | `17.6 GiB` weights, `12.6 GiB` KV (~218K tok) |
+| DSpark K=7 Fixed — Short Prose (CLI) | 12.2 tok/s | **62.3 tok/s** | **5.11×** | `157 → 35.4 ms/round`, 35-tok prefill `52.8 → 435 tok/s` (**8.2×**) |
+| DSpark K=7 Adaptive — Short Prose (`serve`, C=4) | — | **75.6 tok/s** | — | `TTFT 119.8 ms` (`90.4 ms` server), 256 gen |
+| DSpark K=7 Adaptive — Copy-Edit Code (`serve`) | 24.4 tok/s | **144.4 tok/s** | **5.92×** | 66.8% draft acceptance (`125/187`), `TTFT 191.8 ms` |
+| Long Prefill — 3.7K / 5.3K / 10.8K | 58.2 tok/s *(2.7K)* | **1,700 / 1,630 / 1,618 tok/s** | **29.2×** | Decode `98.8 / 116.4 / 94.7 tok/s` at 3.7K / 5.3K / 10.8K |
+| Vision 256×256 PNG + DSpark K=7 (`serve`) | — | **84.5 tok/s** | — | `175.6 ms` client TTFT (`147 ms` server, Vision + 80-tok prefill) |
+| 4-Stream Concurrent (`serve`, `C=4`, 4×200 tok) | — | **176.8 tok/s agg** | — | `46.4–51.1 tok/s` per stream, `42.0 ms/step`, `31,838 MiB` peak VRAM |
+
+See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mini.toml) for the full 4-lane serving config (`18.9 GiB` Text + Vision + DSpark weights, `10.6 GiB` FP8 KV pool ≈ **441,505 tokens / 3.4 × 128K contexts**).
+
 ## Requirements
 
 - **GPU**: NVIDIA Tesla V100 32 GB (`sm_70`)
@@ -133,6 +157,14 @@ Options you may want to adjust:
 - Replace `--spec dflash2 --draft-tokens 7 --spec-length-policy fixed` with `--spec mtp --draft-tokens 4` for models with MTP heads instead of DFlash2.
 - Adjust `--max-context` and `--host-cache-capacity` to fit smaller host RAM budgets.
 
+For **Inkling-2-Mini** (4-lane adaptive **DSpark K=7 + Vision + CUDA graphs**, ~441.5K FP8 KV tokens, direct upstream `.ninfer` artifact with no repacking):
+
+```bash
+./build/v100-release/apps/ninfer-serve \
+  --config examples/configs/v100-inkling2-mini.toml \
+  /path/to/inkling2_mini.ninfer
+```
+
 See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](docs/startup-configuration.md) for the full option set.
 
 ## Verification & Scope
@@ -144,10 +176,11 @@ See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](
   - `wikipedia_en.txt` (`2,835` scored tokens): **PPL 5.8397** (`1,067.5 tok/s`) vs `68f0d17c` **5.8393** (`965.2 tok/s`, `+0.000075` NLL).
   - `ninfer-ppl-1m-v1 / quick` (`261,167` scored tokens across 4 domains): **PPL 4.2388** (`588.1 tok/s`).
 - **End-to-end API qualification**: vision PNG smoke test (**161.5 tok/s**), embedded Qwen3.8 reasoning template (`xhigh`/`medium`/`low` accepted; `high` and `none`+thinking rejected with HTTP 400), 2-concurrent `xhigh` requests, and mid-stream SSE cancellation + slot reuse.
+- **Inkling-2-Mini Volta (`feat/v100-inkling2-mini`)**: `ninfer_moe_softcap_test` (**441/441**), `ninfer_relative_softmax_attention_test` (**110/110**, BF16 + FP8), `ninfer_relative_attention_prepare_test` (**186/186**), `ninfer_relative_attention_chain_test` (**4/4**), `ninfer_loop_message_test` (**72/72**), `ninfer_sigmoid_route_test` (**52/52**), `ninfer_sliding_window_attention_test` (**556/556**, incl. `group3_volta`), `ninfer_softmax_attention_test` (**278/278** BF16 + **298/298** INT8), `ninfer_markov_head_test` (**39/39**), `ninfer_linear_{projection,split,pair,bias,swiglu}_test --format bf16` (**6,549/6,549**), `ninfer_linear_projection_test --format fp8/nvfp4` (**978/978**), `ninfer_gated_delta_net_test` (**400/400**), `ninfer_inkling2_execution_test --gpu`, `ninfer_inkling2_loading_test --gpu`, plus Vision + 4-lane `ninfer-serve` qualification.
 
 **Known limitations / out of scope:**
-- Qualified on **Tesla V100 PCIe 32 GB** with dense/GDN Qwen3.5/3.8 + DFlash2/MTP. V100 16 GB, other Volta GPUs, contexts above 232K, and two simultaneous near-232K conversations are not qualified.
-- Upstream QSA sparse-GQA, `topk_sigmoid_route`, and block-scaled / expert-parallel MoE kernels are not ported to `sm_70` and remain unsupported on V100.
+- Qualified on **Tesla V100 PCIe 32 GB** with Qwen3.5/3.8 27B (GDN + NVFP4 + DFlash2/MTP) and **Inkling-2-Mini** (48-layer looped MoE + PE-Lang Vision + DSpark K=7). V100 16 GB, other Volta GPUs, and contexts above 232K are not qualified.
+- Upstream QSA sparse-GQA and multi-GPU / expert-parallel MoE (`GLM-5.3-Flash`, `Qwen3.6-35B-A3B`) kernels are not ported to `sm_70` and remain unsupported on V100.
 
 ## Credits & License
 

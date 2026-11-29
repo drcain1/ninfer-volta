@@ -12,6 +12,7 @@ in the [weight table](../../README.md#get-weights). Flash Next and GLM require e
 | [Qwen3.8-27B NVFP4](rtx5090-qwen3_8-27b-nvfp4.toml) | RTX 5090 | 240,000 | 2 | MTP3 |
 | [Qwen3.8-27B groupwise](rtx5090-qwen3_8-27b-groupwise.toml) | RTX 5090 | 262,144 | 2 | MTP3 |
 | [Inkling-2-Mini](rtx5090-inkling2-mini.toml) | RTX 5090 | 131,072 | 4 | DSpark (7) |
+| [Inkling-2-Mini (V100)](v100-inkling2-mini.toml) | Tesla V100 32 GB | 131,072 | 4 | DSpark (7) |
 | [Flash Next](spark-qwen3_8-flash-next.toml) | One Spark | 262,144 | 8 | MTP3 |
 | [Flash Next TP2](spark2-qwen3_8-flash-next.toml) | Two Sparks | 262,144 | 8 | MTP3 |
 | [GLM-5.3-Flash TP2/ADP2](spark2-glm5_3-flash.toml) | Two Sparks | 1,048,576 | 8 | MTP3 |
