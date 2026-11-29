@@ -94,19 +94,22 @@ Native Volta (`sm_70`) port and `HMMA.884` tensor-core optimization of **Inkling
 - **Relative softmax attention (`v100/hmma_tiled.cuh`)**: native `HMMA.884` (`Q·K^T`, `R·Proj^T`, and `P·V`) for both BF16 SWA and FP8 (`E4M3FN` + `UE8M0`) global paged caches across decode (`W=2..16`) and ragged prefill.
 - **DSpark `group3` attention (`group3_volta.cuh`), `loop_message`, & `markov_head`**: native `HMMA.884` for DSpark's `24Q/8KV` (`GQA=3`) cyclic SWA and paged context attention, widened `loop_message` decode route (`kDecodeRows=32`), and V100 non-PDL / register-bounded `markov_head` kernels.
 
-**Measured performance on Tesla V100 PCIe 32 GB** (`inkling2_mini.ninfer`, `fp8` global KV, `bf16` SWA KV, CUDA graphs, greedy `temperature=0`, **1053 MHz HBM2**):
+**Measured serving performance on Tesla V100 PCIe 32 GB** (`inkling2_mini.ninfer`, `fp8` global KV, `bf16` SWA KV, CUDA graphs, adaptive DSpark `K=7`, 4 lanes, greedy `temperature=0`, **stock 877.5 MHz HBM2**, `31,838 MiB` peak VRAM):
 
-| Workload / Mode | Phase 1 (Port) | **Phase 2–3 (Volta HMMA)** | Speedup | Notes |
-| --- | ---: | ---: | ---: | --- |
-| MTP0 Decode (`T=1`, CLI `--spec none`) | 36.8 tok/s | **82.5 tok/s** | **2.24×** | `17.6 GiB` weights, `12.6 GiB` KV (~218K tok) |
-| DSpark K=7 Fixed — Short Prose (CLI) | 12.2 tok/s | **62.3 tok/s** | **5.11×** | `157 → 35.4 ms/round`, 35-tok prefill `52.8 → 435 tok/s` (**8.2×**) |
-| DSpark K=7 Adaptive — Short Prose (`serve`, C=4) | — | **75.6 tok/s** | — | `TTFT 119.8 ms` (`90.4 ms` server), 256 gen |
-| DSpark K=7 Adaptive — Copy-Edit Code (`serve`) | 24.4 tok/s | **144.4 tok/s** | **5.92×** | 66.8% draft acceptance (`125/187`), `TTFT 191.8 ms` |
-| Long Prefill — 3.7K / 5.3K / 10.8K | 58.2 tok/s *(2.7K)* | **1,700 / 1,630 / 1,618 tok/s** | **29.2×** | Decode `98.8 / 116.4 / 94.7 tok/s` at 3.7K / 5.3K / 10.8K |
-| Vision 256×256 PNG + DSpark K=7 (`serve`) | — | **84.5 tok/s** | — | `175.6 ms` client TTFT (`147 ms` server, Vision + 80-tok prefill) |
-| 4-Stream Concurrent (`serve`, `C=4`, 4×200 tok) | — | **176.8 tok/s agg** | — | `46.4–51.1 tok/s` per stream, `42.0 ms/step`, `31,838 MiB` peak VRAM |
+| Workload / Mode | Stock 877.5 MHz HBM2 | Notes |
+| --- | ---: | --- |
+| Short Prose (`53` tok, 256 gen) | **64.72 tok/s** | `TTFT 132.7 ms`, adaptive DSpark (`24.7%` acc, `24.1 ms/rnd`) |
+| Code Copy-Edit (`217` tok, 196 gen) | **142.92 tok/s** | `TTFT 229.1 ms`, `73.9%` DSpark acceptance (`37.5 ms/rnd`) |
+| 1.6K × 3 Cold Prompts (`1,589` tok) | **98.45 tok/s** | `1,523 tok/s` prefill (`TTFT 1,043.6 ms`), `38.1 ms/rnd` (`34.4` tgt / `3.8` drf) |
+| Medium Prefill (`9.1K` tok) | **1,598.1 tok/s** | `TTFT 5.69 s`, decode **100.29 tok/s** (`51.9%` acc) |
+| Long Prefill (`16.6K` tok) | **1,545.4 tok/s** | `TTFT 10.75 s`, decode **83.65 tok/s** (`40.6 ms/rnd`) |
+| Vision 256×256 PNG + DSpark `K=7` | **140.4 tok/s** | `TTFT 175.5 ms` (`68.8%` acc, 4/4 quadrants verified) |
+| 2-Stream Concurrent (`C=2`) | **89.58 tok/s wall** | `53.3 + 51.8 tok/s` per stream (`105.2 tok/s` active decode sum) |
+| 4-Stream Concurrent (`C=4`) | **138.73 tok/s wall** | `37.1–38.8 tok/s` × 4 (`151.2 tok/s` active sum, `45.2 ms/rnd`) |
 
-See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mini.toml) for the full 4-lane serving config (`18.9 GiB` Text + Vision + DSpark weights, `10.6 GiB` FP8 KV pool ≈ **441,505 tokens / 3.4 × 128K contexts**).
+*Optimization speedup vs Phase 1 scalar port (measured at 1053 MHz HBM2): MTP0 `T=1` decode `36.8 → 82.5 tok/s` (**2.24×**), DSpark `K=7` short prose `12.2 → 62.3 tok/s` fixed / `75.6 tok/s` adaptive (**5.1×**), copy-edit code `24.4 → 144.4 tok/s` (**5.92×**), multi-K prefill `58.2 → 1,618–1,700 tok/s` (**29.2×**), and `C=4` concurrent `176.8 tok/s` aggregate.*
+
+See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mini.toml) for the full 4-lane serving config (`18.9 GiB` Text + Vision + DSpark weights, `10.6 GiB` FP8 KV pool ≈ **441,505 tokens / 3.4 × 128K contexts**, `0 B` host cache).
 
 ## Requirements
 
