@@ -8,7 +8,7 @@ path = "/mnt/models/ninfer/inkling2_mini.ninfer"
 vision = true
 
 [engine]
-max_context = 131072 # Per-request limit; shared physical KV capacity (~145K tokens at C=1, ~110K+ at C=4) is planned automatically.
+max_context = 327680 # 320K per-request limit; 10.61 GiB shared device KV pool (~511.5K tokens at C=4, zero graph overhead vs 128K).
 max_concurrency = 4
 kv_dtype = "fp8"
 swa_kv_dtype = "bf16" # Use "fp8" if targeting higher concurrency within 32 GiB VRAM.

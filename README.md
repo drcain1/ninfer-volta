@@ -114,7 +114,24 @@ Native Volta (`sm_70`) port and `HMMA.884` tensor-core optimization of **Inkling
 
 *`nsys` kernel-time progression (stock 877.5 MHz HBM2): eager DSpark `K=7` decode **`41.87 → 35.31 ms/rnd`** (**+18.6%**); 13K prefill GPU time **`8,058 ms (1,617 tok/s) → 4,667 ms (2,792 tok/s)`** (**1.73×**, and **~48×** over the initial Phase 1 scalar port).*
 
-See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mini.toml) for the full 4-lane serving config (`18.9 GiB` Text + Vision + DSpark weights, `10.6 GiB` FP8 KV pool ≈ **441,505 tokens / 3.4 × 128K contexts**, `0 B` host cache).
+**Long-context scaling (`0 → 310K` at `max_context = 327,680`, `C=4`, ~511.5K device KV tokens, stock 877.5 MHz HBM2):**
+
+| Context band | Prompt tokens | New tokens | TTFT | Marginal prefill | Cumulative `0 → N` | Decode |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0 → 49K` | 49,137 | 49,137 | **21.61 s** | **2,274.0 tok/s** | `0m 22s` | 80.7 tok/s |
+| `49K → 99K` | 98,786 | 49,616 | **31.55 s** | **1,572.7 tok/s** | `0m 53s` | 90.0 tok/s |
+| `99K → 155K` | 154,646 | 55,826 | **47.07 s** | **1,186.0 tok/s** | `1m 40s` | 68.7 tok/s |
+| `155K → 193K` | 193,496 | 38,816 | **40.17 s** | **966.2 tok/s** | `2m 20s` | 78.8 tok/s |
+| **`193K → 232K`** | **232,380** | 38,850 | **46.10 s** | **842.7 tok/s** | **`3m 06s`** *(2.21× vs Qwen3.8)* | **69.1–80.6 tok/s** |
+| `232K → 271K` | 271,230 | 38,816 | **51.12 s** | **759.2 tok/s** | `3m 58s` | 69.8–79.1 tok/s |
+| **`271K → 310K`** | **310,080** | 38,816 | **57.08 s** | **680.1 tok/s** | **`4m 55s`** *(294.7 s)* | **45.6–65.1 tok/s** |
+
+- **310K warm resumption & competing-request retention**: 100% prefix reuse across all 7 turns; after two concurrent 24.5K competing requests (`2,123–2,144 tok/s` prefill each), resuming the 310K session at `310,212` tokens retained **310,168 / 310,212** cached tokens (`3.01 s` TTFT, 0 cache losses, `31,842 MiB` peak VRAM).
+- **Perplexity (`ninfer-perplexity`, `8K/4K` windows, `prefill-chunk 4096`)**:
+  - `wikipedia_en.txt` (`2,892` scored tokens): `fc1e7eb6` BF16 KV **PPL `5.4509`** (`1.695786` NLL, `2,304.8 tok/s`) vs `9d12ed6f` BF16 KV **PPL `5.4528`** (`1.696121` NLL, `1,485.1 tok/s`, **`-0.000335` NLL**); `fc1e7eb6` FP8 KV **PPL `5.4466`** (`2,306.2 tok/s`).
+  - `ninfer-ppl-1m-v1 / quick` (`291,842` scored tokens across 4 domains, FP8 KV): **PPL `3.9146`** (`1.364719` NLL, **`1,336.6 tok/s`** — `chinese_reference 5.054`, `english_long_form 6.097`, `english_reference 5.829`, `ninfer_code 1.452`).
+
+See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mini.toml) for the full 4-lane serving config (`18.9 GiB` Text + Vision + DSpark weights, `10.61 GiB` FP8 KV pool ≈ **511,500 tokens at `max_context = 327,680`**, `0 B` host cache).
 
 ## Requirements
 
@@ -184,10 +201,10 @@ See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](
   - `wikipedia_en.txt` (`2,835` scored tokens): **PPL 5.8397** (`1,067.5 tok/s`) vs `68f0d17c` **5.8393** (`965.2 tok/s`, `+0.000075` NLL).
   - `ninfer-ppl-1m-v1 / quick` (`261,167` scored tokens across 4 domains): **PPL 4.2388** (`588.1 tok/s`).
 - **End-to-end API qualification**: vision PNG smoke test (**161.5 tok/s**), embedded Qwen3.8 reasoning template (`xhigh`/`medium`/`low` accepted; `high` and `none`+thinking rejected with HTTP 400), 2-concurrent `xhigh` requests, and mid-stream SSE cancellation + slot reuse.
-- **Inkling-2-Mini Volta (`feat/v100-inkling2-mini`)**: `ninfer_moe_softcap_test` (**441/441**), `ninfer_relative_softmax_attention_test` (**110/110**, BF16 + FP8), `ninfer_relative_attention_prepare_test` (**186/186**), `ninfer_relative_attention_chain_test` (**4/4**), `ninfer_loop_message_test` (**72/72**), `ninfer_sigmoid_route_test` (**52/52**), `ninfer_sliding_window_attention_test` (**556/556**, incl. `group3_volta`), `ninfer_softmax_attention_test` (**278/278** BF16 + **298/298** INT8), `ninfer_markov_head_test` (**39/39**), `ninfer_linear_{projection,split,pair,bias,swiglu}_test --format bf16` (**6,549/6,549**), `ninfer_linear_projection_test --format fp8/nvfp4` (**978/978**), `ninfer_gated_delta_net_test` (**400/400**), `ninfer_inkling2_execution_test --gpu`, `ninfer_inkling2_loading_test --gpu`, plus Vision + 4-lane `ninfer-serve` qualification.
+- **Inkling-2-Mini Volta (`fc1e7eb6`, unified branch)**: `ninfer_moe_softcap_test` (**441/441**), `ninfer_relative_softmax_attention_test` (**110/110**, BF16 + FP8), `ninfer_relative_attention_prepare_test` (**186/186**), `ninfer_relative_attention_chain_test` (**4/4**), `ninfer_loop_message_test` (**72/72**), `ninfer_sigmoid_route_test` (**52/52**), `ninfer_sliding_window_attention_test` (**556/556**, incl. `group3_volta`), `ninfer_softmax_attention_test` (**1,326/1,326**), `ninfer_markov_head_test` (**39/39**), `ninfer_linear_{projection,split,pair,bias,swiglu}_test --format bf16` (**6,549/6,549**), `ninfer_linear_projection_test --format fp8/nvfp4` (**978/978**), `ninfer_gated_delta_net_test` (**400/400**), `ninfer_inkling2_execution_test --gpu`, `ninfer_inkling2_loading_test --gpu`, `ninfer-perplexity` (`wikipedia_en.txt` BF16 KV `-0.000335` NLL vs `9d12ed6f`, `ninfer-ppl-1m-v1 / quick` **PPL `3.9146`** at `1,337 tok/s`), `0 → 310K` prefill & warm-resumption qualification (`310,168 / 310,212` reused, 0 cache losses), plus Qwen3.8 27B unified-binary regression verification (`wikipedia_en.txt` **PPL `5.839717`** exact match + DFlash2 `K=7` CUDA-graph generation).
 
 **Known limitations / out of scope:**
-- Qualified on **Tesla V100 PCIe 32 GB** with Qwen3.5/3.8 27B (GDN + NVFP4 + DFlash2/MTP) and **Inkling-2-Mini** (48-layer looped MoE + PE-Lang Vision + DSpark K=7). V100 16 GB, other Volta GPUs, and contexts above 232K are not qualified.
+- Qualified on **Tesla V100 PCIe 32 GB** with Qwen3.5/3.8 27B (GDN + NVFP4 + DFlash2/MTP, up to 232K) and **Inkling-2-Mini** (48-layer looped MoE + PE-Lang Vision + DSpark K=7, up to 320K / `327,680`). V100 16 GB and other Volta GPUs are not qualified.
 - Upstream QSA sparse-GQA and multi-GPU / expert-parallel MoE (`GLM-5.3-Flash`, `Qwen3.6-35B-A3B`) kernels are not ported to `sm_70` and remain unsupported on V100.
 
 ## Credits & License
