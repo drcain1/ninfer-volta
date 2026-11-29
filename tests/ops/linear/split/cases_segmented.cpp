@@ -5,7 +5,7 @@
 
 namespace ninfer::test::linear_split {
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 namespace {
 
 Profile inkling_split_profile(int parent_rows, int suffix_begin, std::vector<int> outputs) {
@@ -54,7 +54,7 @@ void add_inkling_split(Suite& suite, int rows, std::vector<int> outputs,
 #endif
 
 void add_segmented_cases(Suite& suite) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     add_inkling_split(suite, 8576, {1024, 1024, 3072, 3072, 384},
                       {1, 16, 64, 96, 128, 160, 240, 320, 336, 400, 512});
     add_inkling_split(suite, 6528, {3072, 3072, 384},

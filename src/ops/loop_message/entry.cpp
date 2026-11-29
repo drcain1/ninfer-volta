@@ -42,7 +42,11 @@ operand::Range checked_tensor(const Tensor& value, DType dtype, std::initializer
 }
 
 // A separate PDL finish avoids putting normalization on the last blend CTA.
+#if NINFER_TARGET_V100
+constexpr int kDecodeRows = 16;
+#else
 constexpr int kDecodeRows = 6;
+#endif
 constexpr int kMediumRows = 144;
 
 constexpr std::size_t kChunkBudget      = 42ULL << 20;

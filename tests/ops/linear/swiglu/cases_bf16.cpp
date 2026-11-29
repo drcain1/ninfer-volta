@@ -12,7 +12,7 @@
 
 namespace ninfer::test::linear_swiglu {
 namespace {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 constexpr int kGateUpRows = 18432;
 constexpr int kInputRows  = 2304;
 constexpr int kOutputRows = kGateUpRows / 2;
@@ -62,7 +62,7 @@ quantized_weight::PackedWeight clamp_weight(int recipe) {
 } // namespace
 
 void add_bf16_cases(Suite& suite) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     constexpr auto a16 = ops::LinearPolicy::A16Only;
     std::set<int> points{1, 4, 8, 2048, 4096, 4097};
     for (int end : {1, 16, 32, 64, 96, 128, 144, 192, 256, 384, 640, 768, 960, 1024, 1056, 1152}) {

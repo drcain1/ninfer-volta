@@ -1,30 +1,23 @@
 #include "ops/linear/bias/bf16_launch.cuh"
 #include "ops/linear/bias/dispatch.h"
+#include "ops/linear/kernels/bf16/bf16_a16_volta_hmma.cuh"
 #include "ops/linear/projection/bf16/v100/inkling2_schedules.cuh"
 
 namespace ninfer::ops::detail::linear_bias {
 namespace {
 
-struct V100Bf16BiasRoutes {
-    template <class S>
-    static Launch gemv() {
-        return linear_bias::gemv<S>;
-    }
-
-    template <class S>
-    static Launch sliced() {
-        return linear_bias::sliced<S>;
-    }
-
-    template <class S>
-    static Launch mma() {
-        return linear_bias::mma<S>;
-    }
-};
+void launch_v100_bias_hmma(const Tensor& x, const Weight& w, const Tensor& bias, Tensor& out,
+                           cudaStream_t stream) {
+    launch_bf16_volta_hmma(bf16_a16_operands(x, w),
+                           LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), w.n},
+                           LinearBiasEpilogue{static_cast<const __nv_bfloat16*>(bias.data)},
+                           stream);
+}
 
 template <int K>
 Launch select_v100_bias(int columns) {
-    return v100_bf16::Schedules<K>::select(columns, V100Bf16BiasRoutes{});
+    if (columns == 1) return linear_bias::gemv<typename v100_bf16::Schedules<K>::Gemv>;
+    return launch_v100_bias_hmma;
 }
 
 } // namespace

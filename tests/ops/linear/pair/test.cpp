@@ -434,7 +434,7 @@ int bf16_pair(int n, int t) {
     return failures;
 }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 constexpr int kBf16PairHidden = 2304;
 constexpr int kBf16ParentRows = 8576;
 constexpr ops::LinearProfile kBf16PairProfile{QType::BF16, kOutputRows, kBf16PairHidden};
@@ -716,7 +716,7 @@ int main(int argc, char** argv) {
                                               linear_suite::Execution::Graph, "independent-inputs"),
                       [=] { return bf16_pair(n, t); });
     }
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     add_bf16_1024_pair_cases(suite);
     add_bf16_32_pair_cases(suite);
 #endif

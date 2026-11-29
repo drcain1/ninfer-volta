@@ -1,12 +1,20 @@
+#include "ops/linear/kernels/bf16/bf16_a16_volta_hmma.cuh"
 #include "ops/linear/projection/bf16/bf16_shapes.h"
 #include "ops/linear/projection/bf16/shapes/contiguous_routes.cuh"
 #include "ops/linear/projection/bf16/v100/inkling2_schedules.cuh"
 
 namespace ninfer::ops::detail {
 namespace {
+void launch_v100_bf16_hmma(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    launch_bf16_volta_hmma(bf16_a16_operands(x, w),
+                           LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), w.n},
+                           LinearIdentityEpilogue{}, stream);
+}
+
 template <int K, bool SmallN = false>
 Bf16Launch select_v100_bf16(std::int32_t tokens) {
-    return v100_bf16::Schedules<K, SmallN>::select(tokens, Bf16ContiguousRoutes{});
+    if (tokens == 1) return launch_bf16_gemv<typename v100_bf16::Schedules<K, SmallN>::Gemv>;
+    return launch_v100_bf16_hmma;
 }
 } // namespace
 

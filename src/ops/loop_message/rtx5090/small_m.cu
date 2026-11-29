@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/loop_message/rtx5090/kernel.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "core/pdl.cuh"
@@ -279,7 +280,11 @@ __global__ void decode_blend(Chunk a) {
 
 void launch_generic(Arguments a, cudaStream_t stream) {
     const auto rows = std::int64_t(a.tokens) * a.streams;
+#if NINFER_TARGET_V100
+    constexpr int kRowsForSharedPair = 2 * 80;
+#else
     constexpr int kRowsForSharedPair = 2 * 170;
+#endif
     if (rows >= kRowsForSharedPair && a.hidden <= 8192) {
         down_vector_prefill<<<grid_size(rows), kThreads, 2 * a.hidden * sizeof(Bf16), stream>>>(a);
     } else {

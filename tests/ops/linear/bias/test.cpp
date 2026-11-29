@@ -316,7 +316,7 @@ int validate(Kind kind, int n, int k) {
 int main(int argc, char** argv) {
     linear_suite::Suite suite;
     linear_bias::add_native_cases(suite);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     constexpr int n = 768, k = 2304;
     suite.add(linear_suite::make_case("bf16", n, k, 1, ops::LinearPolicy::A16Only,
                                       linear_suite::Execution::Eager, "bias-operands"),

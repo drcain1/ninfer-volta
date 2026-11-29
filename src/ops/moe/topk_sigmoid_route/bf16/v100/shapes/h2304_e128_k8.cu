@@ -1,7 +1,7 @@
 #include "ops/common/cuda/memory.cuh"
 #include "ops/common/cuda/reduce.cuh"
 #include "ops/common/numeric/convert.cuh"
-#include "ops/linear/kernels/bf16/bf16_template_launch.cuh"
+#include "ops/linear/kernels/bf16/bf16_a16_volta_hmma.cuh"
 #include "ops/moe/topk_sigmoid_route/dispatch.h"
 
 #include <climits>
@@ -135,11 +135,6 @@ struct LogitsOutput {
     }
 };
 
-using MmaSchedule = Bf16ScheduleInstance<
-    Bf16A16MmaSchedule<64, 32, 64, 32, 16, 2, 2, Cache::cg, Cache::cg,
-                       Bf16MmaFragmentPipeline::PingPong, Bf16MmaRaster::TokenFast>,
-    H>;
-
 template <int Warps>
 __global__ __launch_bounds__(Warps * 32) void route_logits(const float* __restrict__ logits,
                                                            RouteOutput out) {
@@ -175,7 +170,7 @@ void moe_sigmoid::launch(const Tensor& x, const Weight& w, const Tensor& bias, E
             <<<grid, kExpertsPerBlock * 32, 0, stream>>>(p.x, p.weight, logits, p.tokens);
         CUDA_CHECK(cudaGetLastError());
     } else {
-        launch_bf16_a16_mma<MmaSchedule>(p, LogitsOutput{logits}, LinearIdentityEpilogue{}, stream);
+        launch_bf16_volta_hmma(p, LogitsOutput{logits}, LinearIdentityEpilogue{}, stream);
     }
     constexpr int kRouteWarps = 4;
     route_logits<kRouteWarps>

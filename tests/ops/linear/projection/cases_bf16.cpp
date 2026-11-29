@@ -343,7 +343,7 @@ void run_new_bf16_geometry(Suite& suite, const Geometry& shape) {
     }
 }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 void run_inkling_patch_tail(Suite& suite, std::initializer_list<int> boundaries) {
     using namespace ninfer::test::linear;
     namespace linear_suite = ninfer::test::linear_suite;
@@ -648,7 +648,7 @@ void run_bf16(Suite& suite) {
     }
     { run_selector_linear(suite); }
     for (const auto& shape : kNewGeometries) { run_new_bf16_geometry(suite, shape); }
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     run_inkling_bf16_projection(suite, 3072, 1024,
                                 {2, 17, 49, 81, 145, 193, 337, 449, 561, 673, 785, 897, 1121, 1345,
                                  1569, 1793, 1921, 2017, 2241});
