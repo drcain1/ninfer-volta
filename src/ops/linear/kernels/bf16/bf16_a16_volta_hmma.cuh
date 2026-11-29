@@ -51,19 +51,21 @@ __device__ __forceinline__ float dot_bf16_row_fp32(const __nv_bfloat16* x_row,
     return sum;
 }
 
-// ---------- Small-T (T = 2..16) 4-warp Split-K Volta HMMA.884 Kernel ----------
-// Cooperatively stages 128-K slices of X (BF16 -> FP16) into SMEM (1 uint4/thread for Tiles=1)
-// while prefetching each warp's 32-K weight slice from HBM, saturating V100 HBM2 bandwidth.
+// ---------- Small-T (T = 2..16) 4/8-warp Split-K Volta HMMA.884 Kernel ----------
+// Cooperatively stages (Warps*32)-K slices of X (BF16 -> FP16) into SMEM (Tiles uint4/thread)
+// while prefetching each warp's 32-K weight slice via __ldcs from HBM, saturating V100 HBM2.
 
-template <int Tiles, bool Paired, class Output, class Epilogue>
-__global__ __launch_bounds__(128, 4) void bf16_volta_qpn_kernel(
+template <int Tiles, int Warps, bool Paired, class Output, class Epilogue>
+__device__ __forceinline__ void bf16_volta_qpn_body(
     Bf16A16Operands p, Output output, Epilogue epilogue) {
     constexpr int TileCols = Tiles * 8;
-    constexpr int kChunkK  = 128;
-    constexpr int kXStride = kChunkK + 8; // 136 halves = 272 bytes (16B aligned)
+    constexpr int kThreads = Warps * 32;
+    constexpr int kChunkK  = Warps * 32;
+    constexpr int kVecK    = kChunkK / 8; // 16 for Warps=4, 32 for Warps=8
+    constexpr int kXStride = kChunkK + 8; // 16B aligned
 
     __shared__ __align__(16) half x_s[TileCols * kXStride];
-    __shared__ float partial[4][TileCols * 32];
+    __shared__ float partial[Warps][TileCols * 32];
     __shared__ unsigned row_w_max[32];
 
     const int tid    = int(threadIdx.x);
@@ -89,7 +91,7 @@ __global__ __launch_bounds__(128, 4) void bf16_volta_qpn_kernel(
     unsigned w_max    = 0u;
 
     const auto load_w8 = [&](int k_off) -> uint4 {
-        return k_off < p.k ? __ldg(reinterpret_cast<const uint4*>(w_base + k_off))
+        return k_off < p.k ? __ldcs(reinterpret_cast<const uint4*>(w_base + k_off))
                            : uint4{0u, 0u, 0u, 0u};
     };
 
@@ -103,12 +105,12 @@ __global__ __launch_bounds__(128, 4) void bf16_volta_qpn_kernel(
         const uint4 w2 = load_w8(wk + 16);
         const uint4 w3 = load_w8(wk + 24);
 
-        // Stage TileCols x 128 BF16 -> FP16 in SMEM (exactly Tiles uint4 loads per thread).
+        // Stage TileCols x kChunkK BF16 -> FP16 in SMEM (exactly Tiles uint4 loads per thread).
 #pragma unroll
         for (int s = 0; s < Tiles; ++s) {
-            const int item = tid + s * 128;
-            const int tok  = item / 16;
-            const int kk   = (item & 15) * 8;
+            const int item = tid + s * kThreads;
+            const int tok  = item / kVecK;
+            const int kk   = (item & (kVecK - 1)) * 8;
             uint4 raw{0u, 0u, 0u, 0u};
             if (tok < tokens && k0 + kk < p.k) {
                 raw = __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(tok) * p.k + k0 + kk));
@@ -175,10 +177,10 @@ __global__ __launch_bounds__(128, 4) void bf16_volta_qpn_kernel(
     const bool x_has_nz     = __syncthreads_or(max_x_u != 0u) != 0;
     const bool all_fp32     = any_overflow || (x_has_nz && !x_has_normal);
 
-    for (int e = tid; e < tokens * 32; e += 128) {
-        const int local  = e & 31;
-        const int tok    = e >> 5;
-        const int row    = qpn_row<Paired>(int(blockIdx.x), local, p.rows);
+    for (int e = tid; e < tokens * 32; e += kThreads) {
+        const int local   = e & 31;
+        const int tok     = e >> 5;
+        const int row     = qpn_row<Paired>(int(blockIdx.x), local, p.rows);
         const unsigned wm = row_w_max[local];
         const bool row_fb = all_fp32 || (wm != 0u && wm < 0x3a80u);
         if (row >= p.rows) {
@@ -189,13 +191,13 @@ __global__ __launch_bounds__(128, 4) void bf16_volta_qpn_kernel(
         } else {
             float val = 0.0f;
 #pragma unroll
-            for (int w = 0; w < 4; ++w) val += partial[w][e];
+            for (int w = 0; w < Warps; ++w) val += partial[w][e];
             partial[0][e] = val;
         }
     }
     __syncthreads();
 
-    for (int e = tid; e < tokens * 32; e += 128) {
+    for (int e = tid; e < tokens * 32; e += kThreads) {
         const int local = e & 31;
         const int token = token0 + (e >> 5);
         const int row   = qpn_row<Paired>(int(blockIdx.x), local, p.rows);
@@ -209,6 +211,21 @@ __global__ __launch_bounds__(128, 4) void bf16_volta_qpn_kernel(
             }
         }
     }
+}
+
+template <int Tiles, int Warps, bool Paired, class Output, class Epilogue>
+__global__ __launch_bounds__(Warps * 32, Warps == 16 ? 1 : (Warps == 8 ? 2 : 4)) void bf16_volta_qpn_kernel(
+    Bf16A16Operands p, Output output, Epilogue epilogue) {
+    bf16_volta_qpn_body<Tiles, Warps, Paired>(p, output, epilogue);
+}
+
+template <int Tiles, int Warps, class Output, class Epilogue>
+__global__ __launch_bounds__(Warps * 32, Warps == 16 ? 1 : (Warps == 8 ? 2 : 4)) void bf16_volta_qpn_pair_kernel(
+    Bf16A16Operands a, Bf16A16Operands b, Output out_a, Output out_b, Epilogue epilogue) {
+    if (blockIdx.z == 0)
+        bf16_volta_qpn_body<Tiles, Warps, false>(a, out_a, epilogue);
+    else
+        bf16_volta_qpn_body<Tiles, Warps, false>(b, out_b, epilogue);
 }
 
 // ---------- Prefill (T >= 17) 2D Shared-Memory Volta HMMA.884 GEMM ----------
@@ -307,7 +324,7 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
         *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
     };
 
-    // Prefetch first K-tile into registers.
+    // Prefetch first K-tile into registers; 15 KiB SMEM keeps 2 blocks/SM + 96 KiB L1 cache.
     uint4 rw0 = load_w(w_ptr0, w_k0);
     uint4 rw1 = load_w(w_ptr1, w_k1);
     uint4 rx0 = load_x(x_ptr, x_k);
@@ -448,11 +465,25 @@ void launch_bf16_volta_hmma(const Bf16A16Operands& p, Output output, Epilogue ep
     if (p.k % 8 != 0) throw std::invalid_argument("BF16 Volta HMMA requires K divisible by 8");
     if (p.tokens <= 8) {
         const dim3 grid((p.rows + 31) / 32, (p.tokens + 7) / 8);
-        v100_bf16_hmma::bf16_volta_qpn_kernel<1, Paired>
+        if constexpr (!Paired) {
+            if (p.rows <= 2560 && p.k >= 1024) {
+                v100_bf16_hmma::bf16_volta_qpn_kernel<1, 16, false>
+                    <<<grid, 512, 0, stream>>>(p, output, epilogue);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            if (p.rows <= 5120 && p.k >= 512) {
+                v100_bf16_hmma::bf16_volta_qpn_kernel<1, 8, false>
+                    <<<grid, 256, 0, stream>>>(p, output, epilogue);
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+        }
+        v100_bf16_hmma::bf16_volta_qpn_kernel<1, 4, Paired>
             <<<grid, 128, 0, stream>>>(p, output, epilogue);
     } else if (p.tokens <= 16) {
         const dim3 grid((p.rows + 31) / 32, (p.tokens + 15) / 16);
-        v100_bf16_hmma::bf16_volta_qpn_kernel<2, Paired>
+        v100_bf16_hmma::bf16_volta_qpn_kernel<2, 4, Paired>
             <<<grid, 128, 0, stream>>>(p, output, epilogue);
     } else if (p.tokens <= 64 || p.rows < 128) {
         const dim3 grid((p.rows + 63) / 64, (p.tokens + 31) / 32);
@@ -464,6 +495,34 @@ void launch_bf16_volta_hmma(const Bf16A16Operands& p, Output output, Epilogue ep
             <<<grid, 256, 0, stream>>>(p, output, epilogue);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+template <class Output, class Epilogue>
+void launch_bf16_volta_hmma_pair(const Bf16A16Operands& a, const Bf16A16Operands& b, Output out_a,
+                                 Output out_b, Epilogue epilogue, cudaStream_t stream) {
+    if (a.rows == b.rows && a.tokens == b.tokens && a.k == b.k && a.k % 8 == 0 && a.tokens <= 16) {
+        if (a.tokens <= 8) {
+            const dim3 grid((a.rows + 31) / 32, (a.tokens + 7) / 8, 2);
+            if (a.rows <= 1280 && a.k >= 1024) {
+                v100_bf16_hmma::bf16_volta_qpn_pair_kernel<1, 16>
+                    <<<grid, 512, 0, stream>>>(a, b, out_a, out_b, epilogue);
+            } else if (a.rows <= 2560 && a.k >= 512) {
+                v100_bf16_hmma::bf16_volta_qpn_pair_kernel<1, 8>
+                    <<<grid, 256, 0, stream>>>(a, b, out_a, out_b, epilogue);
+            } else {
+                v100_bf16_hmma::bf16_volta_qpn_pair_kernel<1, 4>
+                    <<<grid, 128, 0, stream>>>(a, b, out_a, out_b, epilogue);
+            }
+        } else {
+            const dim3 grid((a.rows + 31) / 32, (a.tokens + 15) / 16, 2);
+            v100_bf16_hmma::bf16_volta_qpn_pair_kernel<2, 4>
+                <<<grid, 128, 0, stream>>>(a, b, out_a, out_b, epilogue);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    launch_bf16_volta_hmma(a, out_a, epilogue, stream);
+    launch_bf16_volta_hmma(b, out_b, epilogue, stream);
 }
 
 } // namespace ninfer::ops::detail

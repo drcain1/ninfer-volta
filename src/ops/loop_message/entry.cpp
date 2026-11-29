@@ -82,11 +82,12 @@ constexpr std::int64_t kL2Bytes = 96LL << 20;
 
 Schedule select(int hidden, int rank, int tokens, int streams) {
     if (hidden != kHidden || rank != kRank) return {Route::Vector, tokens, streams};
+#if NINFER_TARGET_V100
+    if (tokens <= kDecodeRows) return {Route::Decode, tokens, streams};
+    return {Route::Medium, std::min(tokens, kV100PrefillChunk), 1};
+#else
     const auto rows = std::int64_t(tokens) * streams;
     if (rows <= kDecodeRows) return {Route::Decode, tokens, streams};
-#if NINFER_TARGET_V100
-    return {Route::Vector, tokens, streams};
-#else
     if (rows <= kMediumRows) return {Route::Medium, tokens, chunk_streams(streams)};
 
     const auto tiles     = std::int64_t((tokens - 1) / kTileTokens + 1) * streams;
@@ -115,9 +116,13 @@ ScratchLayout scratch_layout(Schedule plan, int rank) {
     }
     const bool decode  = plan.route == Route::Decode;
     const bool prefill = plan.route == Route::PrefillShort;
-    const int splits   = decode                        ? kDecodeSplits
-                         : plan.route == Route::Medium ? kMediumSplits
-                                                       : kShortSplits;
+#if NINFER_TARGET_V100
+    const int splits = decode ? kV100DecodeSplits : kMediumSplits;
+#else
+    const int splits = decode                        ? kDecodeSplits
+                       : plan.route == Route::Medium ? kMediumSplits
+                                                     : kShortSplits;
+#endif
 
     auto append = [&](std::size_t width) {
         const auto offset = layout.bytes;
@@ -131,6 +136,9 @@ ScratchLayout scratch_layout(Schedule plan, int rank) {
     if (!prefill) layout.projection = append(kRank * splits * sizeof(float));
     layout.blended = append(kHidden * sizeof(float));
     layout.sums    = append(layout.sum_tiles * sizeof(float2));
+#if NINFER_TARGET_V100
+    layout.inv = append(sizeof(float2));
+#endif
     if (prefill) {
         // Down finishes consuming the split partials before up writes the
         // blend. Up waits on down and reads only the rounded latent.
@@ -165,10 +173,16 @@ std::size_t loop_message_blend_rmsnorm_workspace_capacity_bytes(std::int32_t hid
     if (hidden == kHidden && rank == kRank) {
         // Each schedule segment has a monotone or capped layout. Include the
         // last extent of each segment whose layout can shrink at the boundary.
+#if NINFER_TARGET_V100
+        for (const int last : {kDecodeRows, kV100PrefillChunk}) {
+            if (last >= min_tokens && last < max_tokens) peak = std::max(peak, size_at(last));
+        }
+#else
         for (const int last : {kDecodeRows / streams, kMediumRows / streams,
                                kShortSecondWave / streams * kTileTokens}) {
             if (last >= min_tokens && last < max_tokens) peak = std::max(peak, size_at(last));
         }
+#endif
     }
     return peak;
 #else

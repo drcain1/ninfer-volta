@@ -55,6 +55,25 @@ void relative_ragged_v100_hmma(Query q, CacheView cache, int tokens, int tile_co
         q, cache, tile.sequence, tile.sequence_first, start, count, count, head, 0, 1, {}, 0,
         storage);
 }
+
+template <bool Swa, bool Fp8>
+__global__ __launch_bounds__(v100_prefill::kThreads, 1) void relative_ragged_v100_fast96x64(
+    Query q, CacheView cache, int tokens, int tile_count, const RaggedTile* tiles) {
+    extern __shared__ __align__(16) unsigned char raw_smem[];
+    auto& storage   = *reinterpret_cast<v100_prefill::Storage96x64*>(raw_smem);
+    const int index = tile_count - 1 - int(blockIdx.x);
+    const int first = index * kRaggedRows;
+    const auto tile =
+        tiles ? tiles[index] : RaggedTile{first, min(kRaggedRows, tokens - first), 0, 0};
+    constexpr int HeadTiles = kKvHeads;
+    const int offset        = (int(blockIdx.y) / HeadTiles) * v100_prefill::kQRows;
+    const int kvhead        = int(blockIdx.y) % HeadTiles;
+    const int count         = min(v100_prefill::kQRows, tile.count - offset);
+    if (count <= 0) return;
+    const auto start = std::int64_t(tile.first) + offset;
+    volta_prefill_relative_96x64<Fp8, Swa>(q, cache, tile.sequence, tile.sequence_first, start,
+                                           count, count, kvhead, storage);
+}
 #endif
 
 template <bool Swa, bool Fp8, int Rows, int Keys, int Heads, bool RegisterBias = false>
@@ -120,8 +139,23 @@ void launch_ragged(Query q, CacheView cache, bool swa, KvCacheStorage storage, c
                 <<<grid, QWarps * 32, 0, stream>>>(q, cache, tokens, tiles, descriptors);
         };
         // Small prefill uses 1 head per CTA (2 warps, 96 CTAs per 64-tok tile -> full 80-SM fill);
-        // larger prefill shares KV across all 3 heads in the GQA group (6 warps, 3x KV reuse).
-        if (std::int64_t(tiles) * kKvHeads * (kRaggedRows / 16) < sms) {
+        // medium-to-long prefill uses 12-warp 96x64 (Rows=32, Heads=3, Bc=64, 73 KiB dynamic SMEM).
+        if (std::int64_t(tiles) * kKvHeads * (kRaggedRows / v100_prefill::kQRows) >= sms) {
+            constexpr int kSmemBytes     = int(sizeof(v100_prefill::Storage96x64));
+            static const bool configured = []() {
+                cudaFuncSetAttribute(relative_ragged_v100_fast96x64<Swa, Fp8>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+                cudaFuncSetAttribute(relative_ragged_v100_fast96x64<Swa, Fp8>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                return true;
+            }();
+            (void)configured;
+            const dim3 grid(tiles, kKvHeads * (kRaggedRows / v100_prefill::kQRows));
+            relative_ragged_v100_fast96x64<Swa, Fp8>
+                <<<grid, v100_prefill::kThreads, kSmemBytes, stream>>>(q, cache, tokens, tiles,
+                                                                       descriptors);
+        } else if (std::int64_t(tiles) * kKvHeads * (kRaggedRows / 16) < sms) {
             submit_v100.template operator()<16, 1>();
         } else {
             submit_v100.template operator()<16, kGroup>();

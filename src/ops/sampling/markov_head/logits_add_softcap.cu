@@ -1,11 +1,15 @@
 #include "launch.h"
 
+#include "core/platform.h"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/reduce.cuh"
+#include "ops/common/cuda/volta_quadpair.cuh"
+#include "ops/common/numeric/convert.cuh"
 
 #include <algorithm>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace ninfer::ops::markov {
 namespace {
@@ -46,6 +50,7 @@ __device__ __forceinline__ Bf16 finish(float dot, Bf16 bias, Bf16 base, float ca
     return __float2bfloat16_rn(softcap(__bfloat162float(sum), cap));
 }
 
+#if !NINFER_TARGET_V100
 __device__ __forceinline__ unsigned finish_pair(float lo, float hi, unsigned bias, unsigned base,
                                                 float cap) {
     const auto delta = __floats2bfloat162_rn(lo + __uint_as_float(bias << 16),
@@ -123,6 +128,7 @@ __device__ __forceinline__ LogitPartial reduce_quad(const Problem& p, float4 dot
     id = min(id, __shfl_xor_sync(0xffffffff, id, 16));
     return {maximum, mass, id};
 }
+#endif
 
 __device__ __forceinline__ void merge(LogitPartial& a, LogitPartial b) {
     if (b.mass == 0.0f) return;
@@ -133,6 +139,426 @@ __device__ __forceinline__ void merge(LogitPartial& a, LogitPartial b) {
         if (a.maximum == b.maximum) a.id = min(a.id, b.id);
     }
 }
+
+#if NINFER_TARGET_V100
+
+constexpr unsigned kFp16OverflowBf16  = 0x4780u;
+constexpr unsigned kFp16NormalMinBf16 = 0x3880u;
+
+__device__ __forceinline__ half2 bf16x2_to_half2(unsigned bits) {
+    const float2 f = common::bf16x2_bits_to_float2(bits);
+    return __floats2half2_rn(f.x, f.y);
+}
+
+__device__ __forceinline__ unsigned warp_max_u_width8(unsigned v) {
+    v = max(v, __shfl_xor_sync(0xffffffffu, v, 4));
+    v = max(v, __shfl_xor_sync(0xffffffffu, v, 2));
+    v = max(v, __shfl_xor_sync(0xffffffffu, v, 1));
+    return v;
+}
+
+__device__ __forceinline__ float warp_max_f32(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    return v;
+}
+
+__device__ __forceinline__ float dot_bf16_row_fp32(const Bf16* x_row, const Bf16* w_row, int rank) {
+    float sum      = 0.0f;
+    const auto* x4 = reinterpret_cast<const uint4*>(x_row);
+    const auto* w4 = reinterpret_cast<const uint4*>(w_row);
+    const int n8   = rank / 8;
+    for (int i = 0; i < n8; ++i) {
+        const uint4 xv = __ldg(x4 + i);
+        const uint4 wv = __ldcs(w4 + i);
+        const unsigned a[4]{xv.x, xv.y, xv.z, xv.w};
+        const unsigned b[4]{wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 af = common::bf16x2_bits_to_float2(a[j]);
+            const float2 bf = common::bf16x2_bits_to_float2(b[j]);
+            sum             = fmaf(af.x, bf.x, sum);
+            sum             = fmaf(af.y, bf.y, sum);
+        }
+    }
+    return sum;
+}
+
+// Native V100 batch==1 GEMV: 8 consecutive lanes/row issuing coalesced 128B __ldcs loads.
+// Zero weight SMEM staging; latent pre-converted to FP32 in SMEM when rank <= 1024.
+template <bool Masked, bool Reduce>
+__global__ __launch_bounds__(kThreads, 4) void v100_logits_gemv(const __grid_constant__ Problem p) {
+    __shared__ __align__(16) float lat_f[1024];
+    __shared__ float tile_vals[kRows];
+
+    const int tid  = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int v0   = int(blockIdx.x) * kRows;
+
+    if constexpr (Masked) {
+        if (p.live[0] == 0) {
+            if constexpr (!Reduce) {
+                for (int i = tid; i < kRows; i += kThreads) {
+                    if (v0 + i < p.vocab) p.out[v0 + i] = __float2bfloat16_rn(0.0f);
+                }
+            }
+            return;
+        }
+    }
+    if (v0 >= p.domain) {
+        if constexpr (!Reduce) {
+            for (int i = tid; i < kRows; i += kThreads) {
+                if (v0 + i < p.vocab) p.out[v0 + i] = __float2bfloat16_rn(0.0f);
+            }
+        }
+        return;
+    }
+
+    const int rank      = p.rank;
+    const bool use_smem = rank <= 1024;
+    if (use_smem) {
+        for (int i = tid * 8; i < rank; i += kThreads * 8) {
+            const uint4 lv  = __ldg(reinterpret_cast<const uint4*>(p.latent + i));
+            const float2 f0 = common::bf16x2_bits_to_float2(lv.x);
+            const float2 f1 = common::bf16x2_bits_to_float2(lv.y);
+            const float2 f2 = common::bf16x2_bits_to_float2(lv.z);
+            const float2 f3 = common::bf16x2_bits_to_float2(lv.w);
+            *reinterpret_cast<float4*>(lat_f + i)     = make_float4(f0.x, f0.y, f1.x, f1.y);
+            *reinterpret_cast<float4*>(lat_f + i + 4) = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+        __syncthreads();
+    }
+
+    const int group = tid >> 3; // 0..15 (16 rows per pass x 4 passes = 64 rows)
+    const int lane8 = tid & 7;  // 0..7  (8 lanes = 128B coalesced __ldcs per step)
+
+#pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+        const int r = pass * 16 + group;
+        const int v = v0 + r;
+        float sum   = 0.0f;
+        if (v < p.domain) {
+            const Bf16* w_row = p.weights + std::int64_t(v) * rank;
+            if (use_smem) {
+                for (int k = lane8 * 8; k < rank; k += 64) {
+                    const uint4 wv  = __ldcs(reinterpret_cast<const uint4*>(w_row + k));
+                    const float4 x0 = *reinterpret_cast<const float4*>(lat_f + k);
+                    const float4 x1 = *reinterpret_cast<const float4*>(lat_f + k + 4);
+                    const float2 w0 = common::bf16x2_bits_to_float2(wv.x);
+                    const float2 w1 = common::bf16x2_bits_to_float2(wv.y);
+                    const float2 w2 = common::bf16x2_bits_to_float2(wv.z);
+                    const float2 w3 = common::bf16x2_bits_to_float2(wv.w);
+                    sum             = fmaf(x0.x, w0.x, sum);
+                    sum             = fmaf(x0.y, w0.y, sum);
+                    sum             = fmaf(x0.z, w1.x, sum);
+                    sum             = fmaf(x0.w, w1.y, sum);
+                    sum             = fmaf(x1.x, w2.x, sum);
+                    sum             = fmaf(x1.y, w2.y, sum);
+                    sum             = fmaf(x1.z, w3.x, sum);
+                    sum             = fmaf(x1.w, w3.y, sum);
+                }
+            } else {
+                for (int k = lane8 * 8; k < rank; k += 64) {
+                    const uint4 wv = __ldcs(reinterpret_cast<const uint4*>(w_row + k));
+                    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(p.latent + k));
+                    const unsigned a[4]{xv.x, xv.y, xv.z, xv.w};
+                    const unsigned b[4]{wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 af = common::bf16x2_bits_to_float2(a[j]);
+                        const float2 bf = common::bf16x2_bits_to_float2(b[j]);
+                        sum             = fmaf(af.x, bf.x, sum);
+                        sum             = fmaf(af.y, bf.y, sum);
+                    }
+                }
+            }
+        }
+        sum = common::warp_reduce_sum<8>(sum);
+        if (lane8 == 0) {
+            if constexpr (Reduce) {
+                tile_vals[r] = v < p.domain
+                                   ? __bfloat162float(finish(sum, p.bias[v], p.base[v], p.softcap))
+                                   : -CUDART_INF_F;
+            } else if (v < p.vocab) {
+                p.out[v] = v < p.domain ? finish(sum, p.bias[v], p.base[v], p.softcap)
+                                        : __float2bfloat16_rn(0.0f);
+            }
+        }
+    }
+
+    if constexpr (Reduce) {
+        __syncthreads();
+        if (tid < 32) {
+            const float val0    = tile_vals[lane];
+            const float val1    = tile_vals[lane + 32];
+            const float maximum = warp_max_f32(fmaxf(val0, val1));
+            float mass          = 0.0f;
+            int id              = INT_MAX;
+            if (val0 != -CUDART_INF_F) {
+                mass += __expf(val0 - maximum);
+                if (val0 == maximum) id = min(id, v0 + lane);
+            }
+            if (val1 != -CUDART_INF_F) {
+                mass += __expf(val1 - maximum);
+                if (val1 == maximum) id = min(id, v0 + lane + 32);
+            }
+            mass = common::warp_reduce_sum(mass);
+            id   = common::masked_warp_min(0xffffffffu, id);
+            if (lane == 0) {
+                const auto packed =
+                    __float_as_uint(maximum) | static_cast<unsigned>(id - v0);
+                p.partials[blockIdx.x] = {packed, mass};
+            }
+        }
+    }
+}
+
+// Native V100 batch>=2 Volta HMMA.884 kernel:
+// 4 warps = 2 row-halves (32+32=64 rows) x 2 K-splits (32+32=64 K), zero weight SMEM staging.
+template <int Tiles, bool Masked, bool Reduce>
+__global__ __launch_bounds__(kThreads, 4) void v100_logits_hmma(const __grid_constant__ Problem p) {
+    constexpr int Columns  = Tiles * 8;
+    constexpr int kChunkK  = 64;
+    constexpr int kXStride = kChunkK + 8; // 72 halves = 144 bytes (16B aligned)
+
+    __shared__ __align__(16) half act_s[Columns * kXStride];
+    __shared__ float partial[2][Columns * kRows];
+    __shared__ unsigned row_w_max[kRows];
+    __shared__ unsigned live_mask_s;
+
+    const int tid    = int(threadIdx.x);
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int qp     = (lane >> 2) & 3;
+    const int r      = (lane & 3) + ((lane >> 4) << 2);
+    const int warp_m = warp & 1; // 0: rows 0..31, 1: rows 32..63
+    const int warp_k = warp >> 1; // 0: K+0..31, 1: K+32..63
+    const int v0     = int(blockIdx.x) * kRows;
+    const int rank   = p.rank;
+
+    const int local_row = warp_m * 32 + qp * 8 + r;
+    const int safe_v    = min(v0 + local_row, p.domain - 1);
+    const Bf16* w_base  = p.weights + std::int64_t(safe_v) * rank;
+
+    const auto load_w8 = [&](int k_off) -> uint4 {
+        return k_off < rank ? __ldcs(reinterpret_cast<const uint4*>(w_base + k_off))
+                            : uint4{0u, 0u, 0u, 0u};
+    };
+
+    for (std::int64_t start = std::int64_t(blockIdx.y) * Columns; start < p.batch;
+         start += std::int64_t(gridDim.y) * Columns) {
+        const int b0    = int(start);
+        const int count = min(Columns, p.batch - b0);
+        unsigned mask   = (1u << count) - 1u;
+        if constexpr (Masked) {
+            if (warp == 0) {
+                const unsigned m = __ballot_sync(0xffffffffu, lane < count && p.live[b0 + lane]);
+                if (lane == 0) live_mask_s = m;
+            }
+            __syncthreads();
+            mask = live_mask_s;
+        }
+
+        if (mask == 0u || v0 >= p.domain) {
+            if constexpr (!Reduce) {
+                for (int i = tid; i < kRows * count; i += kThreads) {
+                    const int v = v0 + (i & (kRows - 1));
+                    if (v < p.vocab)
+                        p.out[std::int64_t(b0 + (i >> 6)) * p.vocab + v] =
+                            __float2bfloat16_rn(0.0f);
+                }
+            }
+        } else {
+            if (tid < kRows) row_w_max[tid] = 0u;
+            float c[Tiles][8]{};
+            unsigned bad_flag  = 0u;
+            unsigned w_max     = 0u;
+            unsigned b_max_reg = 0u;
+
+            for (int k0 = 0; k0 < rank; k0 += kChunkK) {
+                // Issue weight loads first so HBM latency overlaps latent staging.
+                const int wk   = k0 + warp_k * 32;
+                const uint4 w0 = load_w8(wk);
+                const uint4 w1 = load_w8(wk + 8);
+                const uint4 w2 = load_w8(wk + 16);
+                const uint4 w3 = load_w8(wk + 24);
+
+                // Stage Columns x 64 latent BF16 -> FP16 (Columns * 8 uint4s <= 128 threads).
+                if (tid < Columns * 8) {
+                    const int b  = tid >> 3;
+                    const int kk = (tid & 7) * 8;
+                    uint4 raw{0u, 0u, 0u, 0u};
+                    const bool active_b = (mask & (1u << b)) != 0u;
+                    if (active_b && k0 + kk < rank) {
+                        raw = __ldg(reinterpret_cast<const uint4*>(
+                            p.latent + std::int64_t(b0 + b) * rank + k0 + kk));
+                    }
+                    const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
+                    __align__(16) half2 h[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const unsigned lo = words[j] & 0x7fffu;
+                        const unsigned hi = (words[j] >> 16) & 0x7fffu;
+                        const unsigned mx = max(lo, hi);
+                        if (active_b) {
+                            b_max_reg = max(b_max_reg, mx);
+                            if (mx >= kFp16OverflowBf16) bad_flag = 1u;
+                        }
+                        h[j] = bf16x2_to_half2(words[j]);
+                    }
+                    *reinterpret_cast<uint4*>(act_s + b * kXStride + kk) =
+                        *reinterpret_cast<const uint4*>(h);
+                }
+                __syncthreads();
+
+                const auto run_k16 = [&](uint4 wa, uint4 wb, int x_off) {
+                    const unsigned ww[8]{wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+                    half2 bv_h[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const unsigned lo = ww[j] & 0x7fffu;
+                        const unsigned hi = (ww[j] >> 16) & 0x7fffu;
+                        const unsigned mx = max(lo, hi);
+                        w_max             = max(w_max, mx);
+                        if (mx >= kFp16OverflowBf16) bad_flag = 1u;
+                        bv_h[j] = bf16x2_to_half2(ww[j]);
+                    }
+                    const auto* bv = reinterpret_cast<const unsigned*>(bv_h);
+#pragma unroll
+                    for (int t = 0; t < Tiles; ++t) {
+                        const int tok    = t * 8 + r;
+                        const half* xsrc = act_s + tok * kXStride + x_off;
+                        const uint4 a0   = *reinterpret_cast<const uint4*>(xsrc);
+                        const uint4 a1   = *reinterpret_cast<const uint4*>(xsrc + 8);
+                        detail::volta_qpn_mma(c[t], a0.x, a0.y, bv[0], bv[1]);
+                        detail::volta_qpn_mma(c[t], a0.z, a0.w, bv[2], bv[3]);
+                        detail::volta_qpn_mma(c[t], a1.x, a1.y, bv[4], bv[5]);
+                        detail::volta_qpn_mma(c[t], a1.z, a1.w, bv[6], bv[7]);
+                    }
+                };
+
+                run_k16(w0, w1, warp_k * 32);
+                run_k16(w2, w3, warp_k * 32 + 16);
+                if (k0 + kChunkK < rank) __syncthreads();
+            }
+
+            if (w_max != 0u) atomicMax(&row_w_max[local_row], w_max);
+            const unsigned b_mx = warp_max_u_width8(b_max_reg);
+            if (tid < Columns * 8) {
+                const int b = tid >> 3;
+                if ((mask & (1u << b)) && b_mx != 0u && b_mx < kFp16NormalMinBf16) bad_flag = 1u;
+            }
+
+#pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                    const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                    partial[warp_k][(t * 8 + tok_idx) * kRows + warp_m * 32 + qp * 8 + col_idx] =
+                        c[t][i];
+                }
+            }
+
+            const bool any_bad = __syncthreads_or(bad_flag != 0u) != 0;
+
+            if constexpr (!Reduce) {
+                for (int e = tid; e < count * kRows; e += kThreads) {
+                    const int row_l = e & (kRows - 1);
+                    const int b     = e >> 6;
+                    const int v     = v0 + row_l;
+                    if (v < p.vocab) {
+                        const auto idx = std::int64_t(b0 + b) * p.vocab + v;
+                        if ((mask & (1u << b)) && v < p.domain) {
+                            const unsigned wm = row_w_max[row_l];
+                            const bool use_fb = any_bad || (wm != 0u && wm < kFp16NormalMinBf16);
+                            const float dot =
+                                __builtin_expect(use_fb, false)
+                                    ? dot_bf16_row_fp32(p.latent + std::int64_t(b0 + b) * rank,
+                                                        p.weights + std::int64_t(v) * rank, rank)
+                                    : (partial[0][e] + partial[1][e]);
+                            p.out[idx] = finish(dot, p.bias[v], p.base[idx], p.softcap);
+                        } else {
+                            p.out[idx] = __float2bfloat16_rn(0.0f);
+                        }
+                    }
+                }
+            } else {
+                for (int e = tid; e < count * kRows; e += kThreads) {
+                    const int row_l = e & (kRows - 1);
+                    const int b     = e >> 6;
+                    const int v     = v0 + row_l;
+                    if ((mask & (1u << b)) && v < p.domain) {
+                        const unsigned wm = row_w_max[row_l];
+                        const bool use_fb = any_bad || (wm != 0u && wm < kFp16NormalMinBf16);
+                        const float dot =
+                            __builtin_expect(use_fb, false)
+                                ? dot_bf16_row_fp32(p.latent + std::int64_t(b0 + b) * rank,
+                                                    p.weights + std::int64_t(v) * rank, rank)
+                                : (partial[0][e] + partial[1][e]);
+                        const auto idx = std::int64_t(b0 + b) * p.vocab + v;
+                        partial[0][e] =
+                            __bfloat162float(finish(dot, p.bias[v], p.base[idx], p.softcap));
+                    } else {
+                        partial[0][e] = -CUDART_INF_F;
+                    }
+                }
+                __syncthreads();
+
+                for (int b = warp; b < count; b += kWarps) {
+                    if (!(mask & (1u << b))) continue;
+                    const float val0    = partial[0][b * kRows + lane];
+                    const float val1    = partial[0][b * kRows + lane + 32];
+                    const float maximum = warp_max_f32(fmaxf(val0, val1));
+                    float mass          = 0.0f;
+                    int id              = INT_MAX;
+                    if (val0 != -CUDART_INF_F) {
+                        mass += __expf(val0 - maximum);
+                        if (val0 == maximum) id = min(id, v0 + lane);
+                    }
+                    if (val1 != -CUDART_INF_F) {
+                        mass += __expf(val1 - maximum);
+                        if (val1 == maximum) id = min(id, v0 + lane + 32);
+                    }
+                    mass = common::warp_reduce_sum(mass);
+                    id   = common::masked_warp_min(0xffffffffu, id);
+                    if (lane == 0) {
+                        const auto packed =
+                            __float_as_uint(maximum) | static_cast<unsigned>(id - v0);
+                        p.partials[std::int64_t(b0 + b) * p.tiles() + blockIdx.x] = {packed, mass};
+                    }
+                }
+            }
+        }
+        if (start + std::int64_t(gridDim.y) * Columns < p.batch) __syncthreads();
+    }
+}
+
+template <bool Reduce>
+void launch(Problem p, cudaStream_t stream) {
+    const unsigned grid_x = unsigned(Reduce ? p.tiles() : 1 + (p.vocab - 1) / kRows);
+    if (p.batch == 1) {
+        if (p.live)
+            v100_logits_gemv<true, Reduce><<<grid_x, kThreads, 0, stream>>>(p);
+        else
+            v100_logits_gemv<false, Reduce><<<grid_x, kThreads, 0, stream>>>(p);
+    } else if (p.batch <= 8) {
+        const dim3 grid(grid_x, 1u);
+        if (p.live)
+            v100_logits_hmma<1, true, Reduce><<<grid, kThreads, 0, stream>>>(p);
+        else
+            v100_logits_hmma<1, false, Reduce><<<grid, kThreads, 0, stream>>>(p);
+    } else {
+        const dim3 grid(grid_x, unsigned(std::min(65535, 1 + (p.batch - 1) / 16)));
+        if (p.live)
+            v100_logits_hmma<2, true, Reduce><<<grid, kThreads, 0, stream>>>(p);
+        else
+            v100_logits_hmma<2, false, Reduce><<<grid, kThreads, 0, stream>>>(p);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+#else
 
 template <int Columns, int KTile, int FixedRank, bool Masked, bool Resident, bool Reduce>
 __global__ void logits(const __grid_constant__ Problem p) {
@@ -320,6 +746,7 @@ void launch(Problem p, cudaStream_t stream) {
         launch_columns.template operator()<64>();
     CUDA_CHECK(cudaGetLastError());
 }
+#endif
 
 constexpr int kFinishThreads = 256;
 

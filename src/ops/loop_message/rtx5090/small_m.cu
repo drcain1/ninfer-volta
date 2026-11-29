@@ -22,6 +22,7 @@ __device__ __forceinline__ float dot8(uint4 lhs, uint4 rhs, float sum) {
     return sum;
 }
 
+#if !NINFER_TARGET_V100
 __device__ __forceinline__ float dot_pair4(float4 x, float scale, const Bf16* w, float sum) {
     const auto first  = __bfloat1622float2(__floats2bfloat162_rn(x.x * scale, x.y * scale));
     const auto second = __bfloat1622float2(__floats2bfloat162_rn(x.z * scale, x.w * scale));
@@ -32,6 +33,7 @@ __device__ __forceinline__ float dot_pair4(float4 x, float scale, const Bf16* w,
     sum = fmaf(second.x, hi.x, sum);
     return fmaf(second.y, hi.y, sum);
 }
+#endif
 
 __global__ __launch_bounds__(kThreads, 4) void down_vector(Arguments a) {
     __shared__ RmsStats stats[2][kWarps];
@@ -171,6 +173,7 @@ __global__ void up_vector(Arguments a) {
     }
 }
 
+#if !NINFER_TARGET_V100
 constexpr int kDecodeThreads = 128;
 
 __global__ void decode_down(Chunk a) {
@@ -276,6 +279,7 @@ __global__ void decode_blend(Chunk a) {
         a.sums[row * Tiles + tile] = total.pack();
     }
 }
+#endif
 } // namespace
 
 void launch_generic(Arguments a, cudaStream_t stream) {
@@ -298,6 +302,7 @@ void launch_generic(Arguments a, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+#if !NINFER_TARGET_V100
 void launch_decode(Chunk a, cudaStream_t stream) {
     const int rows = a.tokens * a.streams;
     decode_down<<<rows * kRank * kDecodeSplits, kDecodeThreads, 0, stream>>>(a);
@@ -306,4 +311,5 @@ void launch_decode(Chunk a, cudaStream_t stream) {
                                      decode_blend, a));
     launch_normalize(a, stream);
 }
+#endif
 } // namespace ninfer::ops::detail::loop_message

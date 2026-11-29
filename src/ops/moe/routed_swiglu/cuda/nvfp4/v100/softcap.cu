@@ -308,15 +308,50 @@ __global__ void pack_routes(const int* ids, ExpertSubsetKind subset, const int* 
     }
 }
 
-// ---------- Grouped Volta HMMA.884 Gate+Up+Softcap ----------
+// ---------- Fast FP16-activation NVFP4 dot (matches x_fp16 K-permuted half2 order) ----------
 
-template <int Tiles>
-__global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_gate_up_hmma(
+__device__ __forceinline__ void dot_fp16_k16_nvfp4_x2(float& s0, float& s1, bool has_second,
+                                                      unsigned word0, unsigned word1,
+                                                      std::uint8_t scale_code, uint4 a0, uint4 a1,
+                                                      uint4 b0, uint4 b1) {
+    const half2 sc = fp8_pair_to_half2(scale_code, scale_code);
+    half2 w0[4], w1[4];
+    nvfp4_word_to_half2x4(word0, sc, w0);
+    nvfp4_word_to_half2x4(word1, sc, w1);
+    const auto* x0 = reinterpret_cast<const half2*>(&a0);
+    const auto* x1 = reinterpret_cast<const half2*>(&a1);
+    const auto* y0 = reinterpret_cast<const half2*>(&b0);
+    const auto* y1 = reinterpret_cast<const half2*>(&b1);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 wf = __half22float2(w0[j]);
+        const float2 xf = __half22float2(x0[j]);
+        s0              = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, s0));
+        if (has_second) {
+            const float2 yf = __half22float2(y0[j]);
+            s1              = fmaf(wf.x, yf.x, fmaf(wf.y, yf.y, s1));
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 wf = __half22float2(w1[j]);
+        const float2 xf = __half22float2(x1[j]);
+        s0              = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, s0));
+        if (has_second) {
+            const float2 yf = __half22float2(y1[j]);
+            s1              = fmaf(wf.x, yf.x, fmaf(wf.y, yf.y, s1));
+        }
+    }
+}
+
+// ---------- Decode/Small-T Grouped Gate+Up+Softcap (count<=2 coalesced + count>=3 SMEM HMMA) ----------
+
+__global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
     const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
     const float* __restrict__ x_scale, const std::uint8_t* __restrict__ x_fallback,
     ExpertMatrixDeviceView bank, Groups groups, SoftcappedActivation swiglu,
     float* __restrict__ product_fp32) {
-    constexpr int TileCols = Tiles * 8;
+    constexpr int TileCols = 8;
     constexpr int RowTiles = intermediate / 16; // 72 tiles of 16 (gate+up = 32 rows/CTA)
     const int total_jobs   = *groups.jobs;
     const int total_work   = total_jobs * RowTiles;
@@ -326,7 +361,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_gate_up_hmma(
     const int qp           = (lane >> 2) & 3;
     const int r            = (lane & 3) + ((lane >> 4) << 2);
 
-    __shared__ float partial[4][TileCols * 32];
+    __shared__ float partial[4][TileCols * 32]; // 4,096 B (also used for gate/up pairing when count<=2)
     __shared__ int s_tokens[TileCols];
     __shared__ int s_packed[TileCols];
     __shared__ float s_inv_scale[TileCols];
@@ -343,12 +378,12 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_gate_up_hmma(
 
         if (tid < TileCols) {
             if (tid < count) {
-                const int packed   = base_off + tid;
-                const int tok      = groups.assignments[packed] / top_k;
-                s_packed[tid]      = packed;
-                s_tokens[tid]      = tok;
-                s_inv_scale[tid]   = inverse_pow2(x_scale[tok]);
-                s_fb[tid]          = x_fallback[tok];
+                const int packed = base_off + tid;
+                const int tok    = groups.assignments[packed] / top_k;
+                s_packed[tid]    = packed;
+                s_tokens[tid]    = tok;
+                s_inv_scale[tid] = inverse_pow2(x_scale[tok]);
+                s_fb[tid]        = x_fallback[tok];
             } else {
                 s_packed[tid]    = -1;
                 s_tokens[tid]    = 0;
@@ -358,55 +393,129 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_gate_up_hmma(
         }
         __syncthreads();
 
-        const int local_row  = qp * 8 + r; // 0..15 gate, 16..31 up
-        const int weight_row = row_tile * 16 + (local_row & 15) + ((local_row >> 4) * intermediate);
+        // Fast 100%-coalesced 128B (4x32B sector) path for count <= 2:
+        // 8 threads/pair x 16 pairs (gate + up share L1-cached __ldg x_fp16, zero SMEM staging/sync).
+        if (count <= 2 && s_fb[0] == 0u && (count == 1 || s_fb[1] == 0u)) {
+            const bool has2  = (count == 2);
+            const int row_in = tid >> 3; // 0..15 gate+up pairs
+            const int sub    = tid & 7;  // 8 consecutive lanes = 128B coalesced __ldcs
+            const int out_r  = row_tile * 16 + row_in;
+            const auto* x0   = reinterpret_cast<const uint4*>(
+                x_fp16 + std::int64_t(s_tokens[0]) * hidden);
+            const auto* x1 = has2 ? reinterpret_cast<const uint4*>(
+                                        x_fp16 + std::int64_t(s_tokens[1]) * hidden)
+                                  : nullptr;
+            const auto* g_code_row = weight.codes + std::int64_t(out_r) * (hidden / 2);
+            const auto* u_code_row =
+                weight.codes + std::int64_t(out_r + intermediate) * (hidden / 2);
+            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
 
-        float c[Tiles][8]{};
-        constexpr int groups_k = hidden / 16; // 144
-        constexpr int per_warp = groups_k / 4; // 36
-        const int begin        = warp * per_warp;
-        const int end          = begin + per_warp;
-        const auto* x_h2       = reinterpret_cast<const uint4*>(x_fp16);
-        constexpr int x_stride = hidden / 8; // uint4s per token
+#pragma unroll 3
+            for (int iter = 0; iter < (hidden / 32) / 8; ++iter) { // 9 exact 128B iterations
+                const int g2           = iter * 8 + sub;
+                const uint4 gw         = __ldcs(reinterpret_cast<const uint4*>(g_code_row + g2 * 16));
+                const std::uint16_t gs = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                    weight.scales + common::nvfp4_scale_byte_offset(out_r, g2 * 2, hidden)));
+                const uint4 uw         = __ldcs(reinterpret_cast<const uint4*>(u_code_row + g2 * 16));
+                const std::uint16_t us = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                    weight.scales +
+                    common::nvfp4_scale_byte_offset(out_r + intermediate, g2 * 2, hidden)));
 
-#pragma unroll 4
-        for (int g = begin; g < end; ++g) {
-            const uint2 packed_w = __ldg(reinterpret_cast<const uint2*>(
-                weight.codes + std::int64_t(weight_row) * (hidden / 2) + g * 8));
-            const std::uint8_t sc_code =
-                __ldg(weight.scales + common::nvfp4_scale_byte_offset(weight_row, g, hidden));
-            const half2 sc = fp8_pair_to_half2(sc_code, sc_code);
-            half2 b0[4], b1[4];
-            nvfp4_word_to_half2x4(packed_w.x, sc, b0);
-            nvfp4_word_to_half2x4(packed_w.y, sc, b1);
-            const auto* bv0 = reinterpret_cast<const unsigned*>(b0);
-            const auto* bv1 = reinterpret_cast<const unsigned*>(b1);
-
-#pragma unroll
-            for (int t = 0; t < Tiles; ++t) {
-                const int col = t * 8 + r;
-                uint4 a_lo{}, a_hi{};
-                if (col < count) {
-                    const int tok = s_tokens[col];
-                    const auto* src = x_h2 + std::int64_t(tok) * x_stride + g * 2;
-                    a_lo            = __ldg(src);
-                    a_hi            = __ldg(src + 1);
+                const uint4 a0 = __ldg(x0 + g2 * 4 + 0);
+                const uint4 a1 = __ldg(x0 + g2 * 4 + 1);
+                const uint4 a2 = __ldg(x0 + g2 * 4 + 2);
+                const uint4 a3 = __ldg(x0 + g2 * 4 + 3);
+                uint4 b0{}, b1{}, b2{}, b3{};
+                if (has2) {
+                    b0 = __ldg(x1 + g2 * 4 + 0);
+                    b1 = __ldg(x1 + g2 * 4 + 1);
+                    b2 = __ldg(x1 + g2 * 4 + 2);
+                    b3 = __ldg(x1 + g2 * 4 + 3);
                 }
-                volta_qpn_mma(c[t], a_lo.x, a_lo.y, bv0[0], bv0[1]);
-                volta_qpn_mma(c[t], a_lo.z, a_lo.w, bv0[2], bv0[3]);
-                volta_qpn_mma(c[t], a_hi.x, a_hi.y, bv1[0], bv1[1]);
-                volta_qpn_mma(c[t], a_hi.z, a_hi.w, bv1[2], bv1[3]);
+                dot_fp16_k16_nvfp4_x2(g0, g1, has2, gw.x, gw.y, gs & 255u, a0, a1, b0, b1);
+                dot_fp16_k16_nvfp4_x2(g0, g1, has2, gw.z, gw.w, (gs >> 8) & 255u, a2, a3, b2, b3);
+                dot_fp16_k16_nvfp4_x2(u0, u1, has2, uw.x, uw.y, us & 255u, a0, a1, b0, b1);
+                dot_fp16_k16_nvfp4_x2(u0, u1, has2, uw.z, uw.w, (us >> 8) & 255u, a2, a3, b2, b3);
             }
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                g0 += __shfl_xor_sync(0xffffffffu, g0, off, 8);
+                u0 += __shfl_xor_sync(0xffffffffu, u0, off, 8);
+                if (has2) {
+                    g1 += __shfl_xor_sync(0xffffffffu, g1, off, 8);
+                    u1 += __shfl_xor_sync(0xffffffffu, u1, off, 8);
+                }
+            }
+            if (sub == 0) {
+                const float f0 = s_inv_scale[0] * weight.multiplier;
+                if (__builtin_expect(isfinite(f0), true)) {
+                    g0 *= f0;
+                    u0 *= f0;
+                } else {
+                    g0 = scale_accumulator_wide(g0, s_inv_scale[0], weight.multiplier);
+                    u0 = scale_accumulator_wide(u0, s_inv_scale[0], weight.multiplier);
+                }
+                product_fp32[std::int64_t(s_packed[0]) * intermediate + out_r] = swiglu(g0, u0);
+                if (has2) {
+                    const float f1 = s_inv_scale[1] * weight.multiplier;
+                    if (__builtin_expect(isfinite(f1), true)) {
+                        g1 *= f1;
+                        u1 *= f1;
+                    } else {
+                        g1 = scale_accumulator_wide(g1, s_inv_scale[1], weight.multiplier);
+                        u1 = scale_accumulator_wide(u1, s_inv_scale[1], weight.multiplier);
+                    }
+                    product_fp32[std::int64_t(s_packed[1]) * intermediate + out_r] = swiglu(g1, u1);
+                }
+            }
+            __syncthreads();
+            continue;
+        }
+
+        // count >= 3 (or fallback): barrier-free L1-cached X + uint4 __ldcs Volta HMMA.884.
+        const int local_row    = qp * 8 + r; // 0..15 gate, 16..31 up
+        const int weight_row   = row_tile * 16 + (local_row & 15) + ((local_row >> 4) * intermediate);
+        const auto* x_h2       = reinterpret_cast<const uint4*>(x_fp16);
+        constexpr int x_stride = hidden / 8;
+        const auto* w_code_row = weight.codes + std::int64_t(weight_row) * (hidden / 2);
+        const auto* x_tok_ptr  = r < count ? (x_h2 + std::int64_t(s_tokens[r]) * x_stride) : nullptr;
+
+        float c[8]{};
+        constexpr int pairs_k  = hidden / 32; // 72 pairs of 16
+        constexpr int per_warp = pairs_k / 4; // 18
+
+#pragma unroll 2
+        for (int ch = 0; ch < per_warp; ++ch) {
+            const int gp = ch * 4 + warp;
+            const uint4 w4         = __ldcs(reinterpret_cast<const uint4*>(w_code_row + gp * 16));
+            const std::uint16_t sc = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                weight.scales + common::nvfp4_scale_byte_offset(weight_row, gp * 2, hidden)));
+            const auto run_g = [&](unsigned wa, unsigned wb, std::uint8_t sc_code, int g_idx) {
+                const half2 s2 = fp8_pair_to_half2(sc_code, sc_code);
+                half2 b0[4], b1[4];
+                nvfp4_word_to_half2x4(wa, s2, b0);
+                nvfp4_word_to_half2x4(wb, s2, b1);
+                const auto* bv0 = reinterpret_cast<const unsigned*>(b0);
+                const auto* bv1 = reinterpret_cast<const unsigned*>(b1);
+                uint4 a0{}, a1{};
+                if (x_tok_ptr) {
+                    a0 = __ldg(x_tok_ptr + g_idx * 2);
+                    a1 = __ldg(x_tok_ptr + g_idx * 2 + 1);
+                }
+                volta_qpn_mma(c, a0.x, a0.y, bv0[0], bv0[1]);
+                volta_qpn_mma(c, a0.z, a0.w, bv0[2], bv0[3]);
+                volta_qpn_mma(c, a1.x, a1.y, bv1[0], bv1[1]);
+                volta_qpn_mma(c, a1.z, a1.w, bv1[2], bv1[3]);
+            };
+            run_g(w4.x, w4.y, sc & 255u, gp * 2);
+            run_g(w4.z, w4.w, (sc >> 8) & 255u, gp * 2 + 1);
         }
 
 #pragma unroll
-        for (int t = 0; t < Tiles; ++t) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-                const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-                partial[warp][(t * 8 + tok_idx) * 32 + qp * 8 + col_idx] = c[t][i];
-            }
+        for (int i = 0; i < 8; ++i) {
+            const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            partial[warp][tok_idx * 32 + qp * 8 + col_idx] = c[i];
         }
         __syncthreads();
 
@@ -417,7 +526,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_gate_up_hmma(
             float gate_val = 0.0f, up_val = 0.0f;
             if (__builtin_expect(s_fb[col] != 0u, false)) {
                 const auto* xb = x_bf16 + std::int64_t(s_tokens[col]) * hidden;
-                for (int g = 0; g < groups_k; ++g) {
+                for (int g = 0; g < hidden / 16; ++g) {
                     const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16));
                     const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16 + 8));
                     const uint2 gw = __ldg(reinterpret_cast<const uint2*>(
@@ -456,15 +565,14 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_gate_up_hmma(
     }
 }
 
-// ---------- Grouped Volta HMMA.884 Down + Weighted Scatter-Add ----------
+// ---------- Decode/Small-T Grouped Down (count<=2 coalesced + count>=3 barrier-free HMMA) ----------
 
-template <int Tiles>
-__global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_down_hmma(
+__global__ __launch_bounds__(128, 4) void grouped_down_decode_v100(
     const float* __restrict__ prod_fp32, const std::uint16_t* __restrict__ prod_fp16,
     const float* __restrict__ prod_scale, const std::uint8_t* __restrict__ prod_fallback,
     ExpertMatrixDeviceView bank, Groups groups, const float* __restrict__ coefficients,
     float* __restrict__ routed_sum) {
-    constexpr int TileCols = Tiles * 8;
+    constexpr int TileCols = 8;
     constexpr int RowTiles = hidden / 32; // 72 tiles of 32 rows
     const int total_jobs   = *groups.jobs;
     const int total_work   = total_jobs * RowTiles;
@@ -474,7 +582,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_down_hmma(
     const int qp           = (lane >> 2) & 3;
     const int r            = (lane & 3) + ((lane >> 4) << 2);
 
-    __shared__ float partial[4][TileCols * 32];
+    __shared__ float partial[4][TileCols * 32]; // 4,096 B
     __shared__ int s_packed[TileCols];
     __shared__ int s_tokens[TileCols];
     __shared__ float s_coeff[TileCols];
@@ -492,13 +600,13 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_down_hmma(
 
         if (tid < TileCols) {
             if (tid < count) {
-                const int packed   = base_off + tid;
-                const int assign   = groups.assignments[packed];
-                s_packed[tid]      = packed;
-                s_tokens[tid]      = assign / top_k;
-                s_coeff[tid]       = coefficients[assign];
-                s_inv_scale[tid]   = inverse_pow2(prod_scale[packed]);
-                s_fb[tid]          = prod_fallback[packed];
+                const int packed = base_off + tid;
+                const int assign = groups.assignments[packed];
+                s_packed[tid]    = packed;
+                s_tokens[tid]    = assign / top_k;
+                s_coeff[tid]     = coefficients[assign];
+                s_inv_scale[tid] = inverse_pow2(prod_scale[packed]);
+                s_fb[tid]        = prod_fallback[packed];
             } else {
                 s_packed[tid]    = -1;
                 s_tokens[tid]    = 0;
@@ -509,53 +617,108 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_down_hmma(
         }
         __syncthreads();
 
-        const int weight_row = row_tile * 32 + qp * 8 + r;
-        float c[Tiles][8]{};
-        constexpr int groups_k = intermediate / 16; // 72
-        constexpr int per_warp = groups_k / 4;      // 18
-        const int begin        = warp * per_warp;
-        const int end          = begin + per_warp;
+        // Fast 100%-coalesced 64B (2x32B sector) path for count <= 2, direct L1-cached __ldg.
+        if (count <= 2 && s_fb[0] == 0u && (count == 1 || s_fb[1] == 0u)) {
+            const bool has2  = (count == 2);
+            const int row_in = tid >> 2; // 0..31 (32 rows per CTA)
+            const int sub    = tid & 3;  // 4 consecutive lanes = 64B (two full 32B sectors)
+            const int out_r  = row_tile * 32 + row_in;
+            const auto* x0   = reinterpret_cast<const uint4*>(
+                prod_fp16 + std::int64_t(s_packed[0]) * intermediate);
+            const auto* x1 = has2 ? reinterpret_cast<const uint4*>(
+                                        prod_fp16 + std::int64_t(s_packed[1]) * intermediate)
+                                  : nullptr;
+            const auto* w_code_row = weight.codes + std::int64_t(out_r) * (intermediate / 2);
+            float v0 = 0.0f, v1 = 0.0f;
+
+#pragma unroll 3
+            for (int iter = 0; iter < (intermediate / 32) / 4; ++iter) { // 9 exact 64B iterations
+                const int g2           = iter * 4 + sub;
+                const uint4 dw         = __ldcs(reinterpret_cast<const uint4*>(w_code_row + g2 * 16));
+                const std::uint16_t ds = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                    weight.scales + common::nvfp4_scale_byte_offset(out_r, g2 * 2, intermediate)));
+
+                const uint4 a0 = __ldg(x0 + g2 * 4 + 0);
+                const uint4 a1 = __ldg(x0 + g2 * 4 + 1);
+                const uint4 a2 = __ldg(x0 + g2 * 4 + 2);
+                const uint4 a3 = __ldg(x0 + g2 * 4 + 3);
+                uint4 b0{}, b1{}, b2{}, b3{};
+                if (has2) {
+                    b0 = __ldg(x1 + g2 * 4 + 0);
+                    b1 = __ldg(x1 + g2 * 4 + 1);
+                    b2 = __ldg(x1 + g2 * 4 + 2);
+                    b3 = __ldg(x1 + g2 * 4 + 3);
+                }
+                dot_fp16_k16_nvfp4_x2(v0, v1, has2, dw.x, dw.y, ds & 255u, a0, a1, b0, b1);
+                dot_fp16_k16_nvfp4_x2(v0, v1, has2, dw.z, dw.w, (ds >> 8) & 255u, a2, a3, b2, b3);
+            }
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 2, 4);
+            v0 += __shfl_xor_sync(0xffffffffu, v0, 1, 4);
+            if (has2) {
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 2, 4);
+                v1 += __shfl_xor_sync(0xffffffffu, v1, 1, 4);
+            }
+            if (sub == 0) {
+                const auto finish_col = [&](int col, float val) {
+                    const float f0 = s_inv_scale[col] * weight.multiplier;
+                    const float f1 = f0 * s_coeff[col];
+                    if (__builtin_expect(isfinite(f1) && f1 != 0.0f, true)) {
+                        val *= f1;
+                    } else {
+                        val = scale_accumulator_wide(val, s_inv_scale[col], weight.multiplier,
+                                                     s_coeff[col]);
+                    }
+                    atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * hidden + out_r, val);
+                };
+                finish_col(0, v0);
+                if (has2) finish_col(1, v1);
+            }
+            __syncthreads();
+            continue;
+        }
+
+        const int weight_row   = row_tile * 32 + qp * 8 + r;
         const auto* a_h2       = reinterpret_cast<const uint4*>(prod_fp16);
         constexpr int a_stride = intermediate / 8;
+        const auto* w_code_row = weight.codes + std::int64_t(weight_row) * (intermediate / 2);
+        const auto* a_tok_ptr  = r < count ? (a_h2 + std::int64_t(s_packed[r]) * a_stride) : nullptr;
 
-#pragma unroll 4
-        for (int g = begin; g < end; ++g) {
-            const uint2 packed_w = __ldg(reinterpret_cast<const uint2*>(
-                weight.codes + std::int64_t(weight_row) * (intermediate / 2) + g * 8));
-            const std::uint8_t sc_code =
-                __ldg(weight.scales + common::nvfp4_scale_byte_offset(weight_row, g, intermediate));
-            const half2 sc = fp8_pair_to_half2(sc_code, sc_code);
-            half2 b0[4], b1[4];
-            nvfp4_word_to_half2x4(packed_w.x, sc, b0);
-            nvfp4_word_to_half2x4(packed_w.y, sc, b1);
-            const auto* bv0 = reinterpret_cast<const unsigned*>(b0);
-            const auto* bv1 = reinterpret_cast<const unsigned*>(b1);
+        float c[8]{};
+        constexpr int pairs_k  = intermediate / 32; // 36 pairs of 16
+        constexpr int per_warp = pairs_k / 4;       // 9
 
-#pragma unroll
-            for (int t = 0; t < Tiles; ++t) {
-                const int col = t * 8 + r;
-                uint4 a_lo{}, a_hi{};
-                if (col < count) {
-                    const int packed = s_packed[col];
-                    const auto* src  = a_h2 + std::int64_t(packed) * a_stride + g * 2;
-                    a_lo             = __ldg(src);
-                    a_hi             = __ldg(src + 1);
+#pragma unroll 3
+        for (int ch = 0; ch < per_warp; ++ch) {
+            const int gp = ch * 4 + warp;
+            const uint4 w4         = __ldcs(reinterpret_cast<const uint4*>(w_code_row + gp * 16));
+            const std::uint16_t sc = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                weight.scales + common::nvfp4_scale_byte_offset(weight_row, gp * 2, intermediate)));
+            const auto run_g = [&](unsigned wa, unsigned wb, std::uint8_t sc_code, int g_idx) {
+                const half2 s2 = fp8_pair_to_half2(sc_code, sc_code);
+                half2 b0[4], b1[4];
+                nvfp4_word_to_half2x4(wa, s2, b0);
+                nvfp4_word_to_half2x4(wb, s2, b1);
+                const auto* bv0 = reinterpret_cast<const unsigned*>(b0);
+                const auto* bv1 = reinterpret_cast<const unsigned*>(b1);
+                uint4 a0{}, a1{};
+                if (a_tok_ptr) {
+                    a0 = __ldg(a_tok_ptr + g_idx * 2);
+                    a1 = __ldg(a_tok_ptr + g_idx * 2 + 1);
                 }
-                volta_qpn_mma(c[t], a_lo.x, a_lo.y, bv0[0], bv0[1]);
-                volta_qpn_mma(c[t], a_lo.z, a_lo.w, bv0[2], bv0[3]);
-                volta_qpn_mma(c[t], a_hi.x, a_hi.y, bv1[0], bv1[1]);
-                volta_qpn_mma(c[t], a_hi.z, a_hi.w, bv1[2], bv1[3]);
-            }
+                volta_qpn_mma(c, a0.x, a0.y, bv0[0], bv0[1]);
+                volta_qpn_mma(c, a0.z, a0.w, bv0[2], bv0[3]);
+                volta_qpn_mma(c, a1.x, a1.y, bv1[0], bv1[1]);
+                volta_qpn_mma(c, a1.z, a1.w, bv1[2], bv1[3]);
+            };
+            run_g(w4.x, w4.y, sc & 255u, gp * 2);
+            run_g(w4.z, w4.w, (sc >> 8) & 255u, gp * 2 + 1);
         }
 
 #pragma unroll
-        for (int t = 0; t < Tiles; ++t) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-                const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-                partial[warp][(t * 8 + tok_idx) * 32 + qp * 8 + col_idx] = c[t][i];
-            }
+        for (int i = 0; i < 8; ++i) {
+            const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            partial[warp][tok_idx * 32 + qp * 8 + col_idx] = c[i];
         }
         __syncthreads();
 
@@ -566,7 +729,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_down_hmma(
             float val        = 0.0f;
             if (__builtin_expect(s_fb[col] != 0u, false)) {
                 const float* xp = prod_fp32 + std::int64_t(s_packed[col]) * intermediate;
-                for (int g = 0; g < groups_k; ++g) {
+                for (int g = 0; g < intermediate / 16; ++g) {
                     const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp + g * 16)),
                                         __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 4)),
                                         __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 8)),
@@ -593,6 +756,383 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void grouped_down_hmma(
                 }
             }
             atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * hidden + out_r, val);
+        }
+        __syncthreads();
+    }
+}
+
+// ---------- Prefill 2D SMEM-Staged Volta HMMA.884 (BM=128, BN=64, BK=64, 256 threads) ----------
+
+__device__ __forceinline__ void decode_nvfp4_k32_to_smem(half* dst, uint4 w4, std::uint16_t sc16) {
+    const half2 sc0 = fp8_pair_to_half2(sc16 & 255u, sc16 & 255u);
+    const half2 sc1 = fp8_pair_to_half2((sc16 >> 8) & 255u, (sc16 >> 8) & 255u);
+    __align__(16) half2 h0[4], h1[4], h2[4], h3[4];
+    nvfp4_word_to_half2x4(w4.x, sc0, h0);
+    nvfp4_word_to_half2x4(w4.y, sc0, h1);
+    nvfp4_word_to_half2x4(w4.z, sc1, h2);
+    nvfp4_word_to_half2x4(w4.w, sc1, h3);
+    *reinterpret_cast<uint4*>(dst)      = *reinterpret_cast<const uint4*>(h0);
+    *reinterpret_cast<uint4*>(dst + 8)  = *reinterpret_cast<const uint4*>(h1);
+    *reinterpret_cast<uint4*>(dst + 16) = *reinterpret_cast<const uint4*>(h2);
+    *reinterpret_cast<uint4*>(dst + 24) = *reinterpret_cast<const uint4*>(h3);
+}
+
+__global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_v100(
+    const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
+    const float* __restrict__ x_scale, const std::uint8_t* __restrict__ x_fallback,
+    ExpertMatrixDeviceView bank, Groups groups, SoftcappedActivation swiglu,
+    float* __restrict__ product_fp32) {
+    constexpr int kBM      = 128; // 64 gate + 64 up rows
+    constexpr int kBN      = 64;  // 64 tokens per job
+    constexpr int kBK      = 64;
+    constexpr int kStride  = kBK + 8;            // 72 halves (16B aligned)
+    constexpr int RowTiles = intermediate / 64;  // 18 tiles
+    constexpr int kTiles   = hidden / kBK;       // 36 exact K-tiles
+    constexpr int x_stride = hidden / 8;
+
+    union alignas(16) {
+        struct {
+            half w_s[kBM * kStride]; // 18,432 B
+            half x_s[kBN * kStride]; //  9,216 B
+        } stage;
+        float out_s[kBN * kBM];      // 32,768 B (reused for paired SwiGLU epilogue)
+    } __shared__ smem;
+    __shared__ int s_tokens[kBN];
+    __shared__ int s_packed[kBN];
+    __shared__ float s_inv_scale[kBN];
+    __shared__ std::uint8_t s_fb[kBN];
+
+    const int total_jobs = *groups.jobs;
+    const int total_work = total_jobs * RowTiles;
+    const int tid        = int(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int qp         = (lane >> 2) & 3;
+    const int r          = (lane & 3) + ((lane >> 4) << 2);
+    const int warp_m     = warp & 1; // 0: gate (0..63), 1: up (64..127)
+    const int warp_n     = warp >> 1;
+
+    const int w_row  = tid >> 1; // 0..127
+    const int w_half = tid & 1;  // 0..1 (2 consecutive threads = 32B sector per row)
+    const int xt0 = tid >> 3, xk0 = tid & 7;
+    const int xt1 = (tid + 256) >> 3, xk1 = (tid + 256) & 7;
+    const auto* x_h2 = reinterpret_cast<const uint4*>(x_fp16);
+
+    for (int work = int(blockIdx.x); work < total_work; work += int(gridDim.x)) {
+        const int job      = work / RowTiles;
+        const int row_tile = work % RowTiles;
+        const int expert   = groups.job_experts[job];
+        const int col0     = groups.job_columns[job];
+        const int base_off = groups.offsets[expert] + col0;
+        const int count    = min(kBN, groups.counts[expert] - col0);
+        const auto weight  = common::nvfp4_mul_expert_matrix(bank, expert);
+
+        if (tid < kBN) {
+            if (tid < count) {
+                const int packed = base_off + tid;
+                const int tok    = groups.assignments[packed] / top_k;
+                s_packed[tid]    = packed;
+                s_tokens[tid]    = tok;
+                s_inv_scale[tid] = inverse_pow2(x_scale[tok]);
+                s_fb[tid]        = x_fallback[tok];
+            } else {
+                s_packed[tid]    = -1;
+                s_tokens[tid]    = 0;
+                s_inv_scale[tid] = 0.0f;
+                s_fb[tid]        = 0u;
+            }
+        }
+        __syncthreads();
+
+        const int g_w_row =
+            w_row < 64 ? (row_tile * 64 + w_row) : (row_tile * 64 + (w_row - 64) + intermediate);
+        const auto* w_code_row = weight.codes + std::int64_t(g_w_row) * (hidden / 2);
+        const auto* x_ptr0     = xt0 < count ? (x_h2 + std::int64_t(s_tokens[xt0]) * x_stride) : nullptr;
+        const auto* x_ptr1     = xt1 < count ? (x_h2 + std::int64_t(s_tokens[xt1]) * x_stride) : nullptr;
+
+        auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
+            const int g0 = kt * 4 + w_half * 2;
+            rw           = __ldg(reinterpret_cast<const uint4*>(w_code_row + g0 * 8));
+            rs           = __ldg(reinterpret_cast<const std::uint16_t*>(
+                weight.scales + common::nvfp4_scale_byte_offset(g_w_row, g0, hidden)));
+        };
+
+        uint4 rw;
+        std::uint16_t rs;
+        load_w(0, rw, rs);
+        uint4 rx0 = x_ptr0 ? __ldg(x_ptr0 + xk0) : uint4{};
+        uint4 rx1 = x_ptr1 ? __ldg(x_ptr1 + xk1) : uint4{};
+
+        float c[2][2][8]{};
+        for (int kt = 0; kt < kTiles; ++kt) {
+            decode_nvfp4_k32_to_smem(smem.stage.w_s + w_row * kStride + w_half * 32, rw, rs);
+            *reinterpret_cast<uint4*>(smem.stage.x_s + xt0 * kStride + xk0 * 8) = rx0;
+            *reinterpret_cast<uint4*>(smem.stage.x_s + xt1 * kStride + xk1 * 8) = rx1;
+            __syncthreads();
+
+            if (kt + 1 < kTiles) {
+                load_w(kt + 1, rw, rs);
+                const int nk = (kt + 1) * 8;
+                rx0          = x_ptr0 ? __ldg(x_ptr0 + nk + xk0) : uint4{};
+                rx1          = x_ptr1 ? __ldg(x_ptr1 + nk + xk1) : uint4{};
+            }
+
+#pragma unroll
+            for (int k8 = 0; k8 < kBK; k8 += 8) {
+                uint4 bv[2], av[2];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int wr = warp_m * 64 + mi * 32 + qp * 8 + r;
+                    bv[mi]       = *reinterpret_cast<const uint4*>(smem.stage.w_s + wr * kStride + k8);
+                }
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const int xr = warp_n * 16 + ni * 8 + r;
+                    av[ni]       = *reinterpret_cast<const uint4*>(smem.stage.x_s + xr * kStride + k8);
+                }
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int ni = 0; ni < 2; ++ni) {
+                        volta_qpn_mma(c[mi][ni], av[ni].x, av[ni].y, bv[mi].x, bv[mi].y);
+                        volta_qpn_mma(c[mi][ni], av[ni].z, av[ni].w, bv[mi].z, bv[mi].w);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                    const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                    const int local_t = warp_n * 16 + ni * 8 + tok_idx;
+                    const int local_r = warp_m * 64 + mi * 32 + qp * 8 + col_idx;
+                    smem.out_s[local_t * kBM + local_r] = c[mi][ni][i];
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int e = tid; e < count * 64; e += 256) {
+            const int col    = e >> 6;
+            const int row_in = e & 63;
+            const int out_r  = row_tile * 64 + row_in;
+            float gate_val = 0.0f, up_val = 0.0f;
+            if (__builtin_expect(s_fb[col] != 0u, false)) {
+                const auto* xb = x_bf16 + std::int64_t(s_tokens[col]) * hidden;
+                for (int g = 0; g < hidden / 16; ++g) {
+                    const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16));
+                    const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16 + 8));
+                    const uint2 gw = __ldg(reinterpret_cast<const uint2*>(
+                        weight.codes + std::int64_t(out_r) * (hidden / 2) + g * 8));
+                    const auto gs =
+                        __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r, g, hidden));
+                    gate_val = dot_bf16_k16_fast(gate_val, gw.x, gw.y, gs, x0, x1);
+                    const uint2 uw = __ldg(reinterpret_cast<const uint2*>(
+                        weight.codes + std::int64_t(out_r + intermediate) * (hidden / 2) + g * 8));
+                    const auto us = __ldg(weight.scales + common::nvfp4_scale_byte_offset(
+                                                              out_r + intermediate, g, hidden));
+                    up_val = dot_bf16_k16_fast(up_val, uw.x, uw.y, us, x0, x1);
+                }
+                gate_val *= weight.multiplier;
+                up_val *= weight.multiplier;
+            } else {
+                gate_val           = smem.out_s[col * kBM + row_in];
+                up_val             = smem.out_s[col * kBM + row_in + 64];
+                const float factor = s_inv_scale[col] * weight.multiplier;
+                if (__builtin_expect(isfinite(factor), true)) {
+                    gate_val *= factor;
+                    up_val *= factor;
+                } else {
+                    gate_val = scale_accumulator_wide(gate_val, s_inv_scale[col], weight.multiplier);
+                    up_val   = scale_accumulator_wide(up_val, s_inv_scale[col], weight.multiplier);
+                }
+            }
+            product_fp32[std::int64_t(s_packed[col]) * intermediate + out_r] =
+                swiglu(gate_val, up_val);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ __launch_bounds__(256, 2) void grouped_down_prefill_v100(
+    const float* __restrict__ prod_fp32, const std::uint16_t* __restrict__ prod_fp16,
+    const float* __restrict__ prod_scale, const std::uint8_t* __restrict__ prod_fallback,
+    ExpertMatrixDeviceView bank, Groups groups, const float* __restrict__ coefficients,
+    float* __restrict__ routed_sum) {
+    constexpr int kBM      = 128;
+    constexpr int kBN      = 64;
+    constexpr int kBK      = 64;
+    constexpr int kStride  = kBK + 8;
+    constexpr int RowTiles = hidden / kBM;       // 18 tiles
+    constexpr int kTiles   = intermediate / kBK; // 18 exact K-tiles
+    constexpr int a_stride = intermediate / 8;
+
+    __shared__ __align__(16) half w_s[kBM * kStride]; // 18,432 B
+    __shared__ __align__(16) half x_s[kBN * kStride]; //  9,216 B
+    __shared__ int s_packed[kBN];
+    __shared__ int s_tokens[kBN];
+    __shared__ float s_coeff[kBN];
+    __shared__ float s_inv_scale[kBN];
+    __shared__ std::uint8_t s_fb[kBN];
+
+    const int total_jobs = *groups.jobs;
+    const int total_work = total_jobs * RowTiles;
+    const int tid        = int(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int qp         = (lane >> 2) & 3;
+    const int r          = (lane & 3) + ((lane >> 4) << 2);
+    const int warp_m     = warp & 1;
+    const int warp_n     = warp >> 1;
+
+    const int w_row  = tid >> 1;
+    const int w_half = tid & 1;
+    const int xt0 = tid >> 3, xk0 = tid & 7;
+    const int xt1 = (tid + 256) >> 3, xk1 = (tid + 256) & 7;
+    const auto* a_h2 = reinterpret_cast<const uint4*>(prod_fp16);
+
+    for (int work = int(blockIdx.x); work < total_work; work += int(gridDim.x)) {
+        const int job      = work / RowTiles;
+        const int row_tile = work % RowTiles;
+        const int expert   = groups.job_experts[job];
+        const int col0     = groups.job_columns[job];
+        const int base_off = groups.offsets[expert] + col0;
+        const int count    = min(kBN, groups.counts[expert] - col0);
+        const auto weight  = common::nvfp4_mul_expert_matrix(bank, expert);
+
+        if (tid < kBN) {
+            if (tid < count) {
+                const int packed = base_off + tid;
+                const int assign = groups.assignments[packed];
+                s_packed[tid]    = packed;
+                s_tokens[tid]    = assign / top_k;
+                s_coeff[tid]     = coefficients[assign];
+                s_inv_scale[tid] = inverse_pow2(prod_scale[packed]);
+                s_fb[tid]        = prod_fallback[packed];
+            } else {
+                s_packed[tid]    = -1;
+                s_tokens[tid]    = 0;
+                s_coeff[tid]     = 0.0f;
+                s_inv_scale[tid] = 0.0f;
+                s_fb[tid]        = 0u;
+            }
+        }
+        const bool any_fb = __syncthreads_or(tid < count && s_fb[tid] != 0u) != 0;
+
+        const int g_w_row      = row_tile * kBM + w_row;
+        const auto* w_code_row = weight.codes + std::int64_t(g_w_row) * (intermediate / 2);
+        const auto* x_ptr0     = xt0 < count ? (a_h2 + std::int64_t(s_packed[xt0]) * a_stride) : nullptr;
+        const auto* x_ptr1     = xt1 < count ? (a_h2 + std::int64_t(s_packed[xt1]) * a_stride) : nullptr;
+
+        auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
+            const int g0 = kt * 4 + w_half * 2;
+            rw           = __ldg(reinterpret_cast<const uint4*>(w_code_row + g0 * 8));
+            rs           = __ldg(reinterpret_cast<const std::uint16_t*>(
+                weight.scales + common::nvfp4_scale_byte_offset(g_w_row, g0, intermediate)));
+        };
+
+        uint4 rw;
+        std::uint16_t rs;
+        load_w(0, rw, rs);
+        uint4 rx0 = x_ptr0 ? __ldg(x_ptr0 + xk0) : uint4{};
+        uint4 rx1 = x_ptr1 ? __ldg(x_ptr1 + xk1) : uint4{};
+
+        float c[2][2][8]{};
+        for (int kt = 0; kt < kTiles; ++kt) {
+            decode_nvfp4_k32_to_smem(w_s + w_row * kStride + w_half * 32, rw, rs);
+            *reinterpret_cast<uint4*>(x_s + xt0 * kStride + xk0 * 8) = rx0;
+            *reinterpret_cast<uint4*>(x_s + xt1 * kStride + xk1 * 8) = rx1;
+            __syncthreads();
+
+            if (kt + 1 < kTiles) {
+                load_w(kt + 1, rw, rs);
+                const int nk = (kt + 1) * 8;
+                rx0          = x_ptr0 ? __ldg(x_ptr0 + nk + xk0) : uint4{};
+                rx1          = x_ptr1 ? __ldg(x_ptr1 + nk + xk1) : uint4{};
+            }
+
+#pragma unroll
+            for (int k8 = 0; k8 < kBK; k8 += 8) {
+                uint4 bv[2], av[2];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    const int wr = warp_m * 64 + mi * 32 + qp * 8 + r;
+                    bv[mi]       = *reinterpret_cast<const uint4*>(w_s + wr * kStride + k8);
+                }
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const int xr = warp_n * 16 + ni * 8 + r;
+                    av[ni]       = *reinterpret_cast<const uint4*>(x_s + xr * kStride + k8);
+                }
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int ni = 0; ni < 2; ++ni) {
+                        volta_qpn_mma(c[mi][ni], av[ni].x, av[ni].y, bv[mi].x, bv[mi].y);
+                        volta_qpn_mma(c[mi][ni], av[ni].z, av[ni].w, bv[mi].z, bv[mi].w);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                    const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                    const int local_t = warp_n * 16 + ni * 8 + tok_idx;
+                    const int local_r = warp_m * 64 + mi * 32 + qp * 8 + col_idx;
+                    if (local_t < count && s_fb[local_t] == 0u) {
+                        float val      = c[mi][ni][i];
+                        const float f0 = s_inv_scale[local_t] * weight.multiplier;
+                        const float f1 = f0 * s_coeff[local_t];
+                        if (__builtin_expect(isfinite(f1) && f1 != 0.0f, true)) {
+                            val *= f1;
+                        } else {
+                            val = scale_accumulator_wide(val, s_inv_scale[local_t],
+                                                         weight.multiplier, s_coeff[local_t]);
+                        }
+                        atomicAdd(routed_sum + std::int64_t(s_tokens[local_t]) * hidden +
+                                      row_tile * kBM + local_r,
+                                  val);
+                    }
+                }
+            }
+        }
+
+        if (__builtin_expect(any_fb, false)) {
+            for (int e = tid; e < count * kBM; e += 256) {
+                const int col = e / kBM;
+                if (s_fb[col] == 0u) continue;
+                const int out_r = row_tile * kBM + (e % kBM);
+                const float* xp = prod_fp32 + std::int64_t(s_packed[col]) * intermediate;
+                float val       = 0.0f;
+                for (int g = 0; g < intermediate / 16; ++g) {
+                    const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp + g * 16)),
+                                        __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 4)),
+                                        __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 8)),
+                                        __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 12))};
+                    const uint2 dw = __ldg(reinterpret_cast<const uint2*>(
+                        weight.codes + std::int64_t(out_r) * (intermediate / 2) + g * 8));
+                    const auto ds = __ldg(
+                        weight.scales + common::nvfp4_scale_byte_offset(out_r, g, intermediate));
+                    val = dot_fp32_k16_fast(val, dw, ds, src);
+                }
+                const float factor = weight.multiplier * s_coeff[col];
+                val = isfinite(factor) ? val * factor
+                                       : scale_accumulator_wide(val, weight.multiplier, s_coeff[col]);
+                atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * hidden + out_r, val);
+            }
         }
         __syncthreads();
     }
@@ -655,13 +1195,14 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
         input, storage.x_fp16, storage.x_scale, storage.x_fallback, tokens);
 
     const int max_jobs = assignments / plan.columns + std::min(experts, assignments);
-    const int blocks   = std::min(max_jobs * (hidden / 32), execution.multiprocessor_count() * 6);
     if (plan.columns == 8) {
-        grouped_gate_up_hmma<1><<<blocks, 128, 0, stream>>>(
+        const int blocks = std::min(max_jobs * (hidden / 32), execution.multiprocessor_count() * 4);
+        grouped_gate_up_decode_v100<<<blocks, 128, 0, stream>>>(
             input, storage.x_fp16, storage.x_scale, storage.x_fallback, w.bank.gate_up, g,
             activation, storage.product_fp32);
     } else {
-        grouped_gate_up_hmma<4><<<blocks, 128, 0, stream>>>(
+        const int blocks = std::min(max_jobs * (hidden / 128), execution.multiprocessor_count() * 4);
+        grouped_gate_up_prefill_v100<<<blocks, 256, 0, stream>>>(
             input, storage.x_fp16, storage.x_scale, storage.x_fallback, w.bank.gate_up, g,
             activation, storage.product_fp32);
     }
@@ -673,11 +1214,13 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     CUDA_CHECK(cudaMemsetAsync(s.routed_sum, 0, std::size_t(tokens) * hidden * sizeof(float),
                                stream));
     if (plan.columns == 8) {
-        grouped_down_hmma<1><<<blocks, 128, 0, stream>>>(
+        const int blocks = std::min(max_jobs * (hidden / 32), execution.multiprocessor_count() * 4);
+        grouped_down_decode_v100<<<blocks, 128, 0, stream>>>(
             storage.product_fp32, storage.product_fp16, storage.product_scale,
             storage.product_fallback, w.bank.down, g, coefficients, s.routed_sum);
     } else {
-        grouped_down_hmma<4><<<blocks, 128, 0, stream>>>(
+        const int blocks = std::min(max_jobs * (hidden / 128), execution.multiprocessor_count() * 4);
+        grouped_down_prefill_v100<<<blocks, 256, 0, stream>>>(
             storage.product_fp32, storage.product_fp16, storage.product_scale,
             storage.product_fallback, w.bank.down, g, coefficients, s.routed_sum);
     }

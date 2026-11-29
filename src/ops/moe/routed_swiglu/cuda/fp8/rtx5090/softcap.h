@@ -14,6 +14,7 @@ inline constexpr int slice_tokens = 4096, single_block_tokens = 64;
 
 enum class Schedule {
     Vector,
+    Grouped8,
     Grouped16,
     Grouped32,
     Grouped64,
@@ -39,6 +40,8 @@ struct Plan {
             return 64;
         case Schedule::Grouped32:
             return 32;
+        case Schedule::Grouped8:
+            return 8;
         default:
             return 16;
         }

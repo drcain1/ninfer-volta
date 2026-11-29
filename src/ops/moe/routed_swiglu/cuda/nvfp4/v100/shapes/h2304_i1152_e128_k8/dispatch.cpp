@@ -6,8 +6,8 @@ namespace ninfer::ops::detail::moe_routed {
 namespace {
 using softcap::Schedule;
 
-constexpr int kV100SliceTokens = 1024;
-constexpr std::array<int, 3> kAllocationBoundaries{2, 3, 65};
+constexpr int kV100SliceTokens = 2048;
+constexpr std::array<int, 4> kAllocationBoundaries{2, 3, 65, 129};
 
 Plan select_plan(const SwiGLUProfile&, int tokens, int) {
     Plan plan;
@@ -21,7 +21,7 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int) {
                         .columns               = 0,
                         .single_block_grouping = true};
     } else {
-        const int columns = tokens <= 64 ? 8 : 32;
+        const int columns = tokens <= 128 ? 8 : 64;
         plan.softcap      = {.schedule              = Schedule::Bf16Mma,
                              .columns               = columns,
                              .single_block_grouping = tokens <= softcap::single_block_tokens};
