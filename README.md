@@ -88,26 +88,31 @@ Incremental prefill across a single growing conversation (`prefill-chunk 2048`, 
 
 Native Volta (`sm_70`) port and `HMMA.884` tensor-core optimization of **Inkling-2-Mini** (`Inkling2ForCausalLM`, `NVFP4_MUL` layers 0–19 + `MXFP8` layers 20–23, 128 routed experts top-8, BF16 dense/Vision/DSpark projections, relative-position SWA + FP8 global attention, 23-layer PE-Lang ViT Vision, and 3-layer DSpark `K=7` + Markov RNN speculative decoder). Works directly with the upstream `inkling2_mini.ninfer` artifact (**18.89 GiB**, no repacking).
 
-**Volta `sm_70` optimizations:**
-- **Softcap MoE (`NVFP4_MUL` + `MXFP8`, `h=2304, i=1152, e=128, k=8`)**: branchless FP16 bit-shift decode (`T <= 2`) plus expert-grouped Volta `HMMA.884` (`T >= 3`) with per-row power-of-two dynamic scaling, FP32 UE8M0 group-32 accumulation for MXFP8, and exact FP32 dynamic-range fallback.
-- **Zero-workspace BF16 Volta `HMMA.884` (`bf16_a16_volta_hmma.cuh`)**: covers all 18 Inkling-2-Mini / DSpark / Vision BF16 shapes across `linear`, `linear_split`, `linear_pair`, `linear_bias`, `linear_swiglu`, and `topk_sigmoid_route` (`128`-K SMEM-staged 4-warp split-K QPN for `T=2..16`; register-prefetched 2D `HMMA.884` GEMM for `T >= 17`).
-- **Relative softmax attention (`v100/hmma_tiled.cuh`)**: native `HMMA.884` (`Q·K^T`, `R·Proj^T`, and `P·V`) for both BF16 SWA and FP8 (`E4M3FN` + `UE8M0`) global paged caches across decode (`W=2..16`) and ragged prefill.
-- **DSpark `group3` attention (`group3_volta.cuh`), `loop_message`, & `markov_head`**: native `HMMA.884` for DSpark's `24Q/8KV` (`GQA=3`) cyclic SWA and paged context attention, widened `loop_message` decode route (`kDecodeRows=32`), and V100 non-PDL / register-bounded `markov_head` kernels.
+**Volta `sm_70` optimizations (`fc1e7eb6`):**
+- **Softcap MoE (`NVFP4_MUL` + `MXFP8`, `h=2304, i=1152, e=128, k=8`)**:
+  - Decode (`T <= 128`, `columns=8`): 100%-coalesced 128B `__ldcs` 8-thread/pair `gate_up` and 64B 4-thread/row `down` fast paths (`count <= 2`) plus warp-interleaved `K=128` L2-aligned Volta `HMMA.884` (`count >= 3`) — cutting NVFP4 `gate_up` `247 → 230 µs`, NVFP4 `down` `152.5 → 123.5 µs` (`-19%`), and MXFP8 `gate_up` `401 → 310 µs` (`-23%`).
+  - Prefill (`T > 128`, `columns=64`, `kV100SliceTokens=2048`): 2D SMEM-staged `BM=128, BN=64` Volta `HMMA.884` (`BK=64` NVFP4 / `BK=32` MXFP8) with `__ldg` L2 weight reuse and exact FP32 dynamic-range fallback — cutting 13K NVFP4 MoE prefill **2.14×** (`4,384 → 2,051 ms`) and MXFP8 prefill **1.70×** (`490 → 288 ms`).
+- **Native Volta `HMMA.884` `loop_message` (`loop_message/v100/normalize.cu`)**: fuses `inv_rms`, `down_hmma` (`decode`/`prefill`), deterministic split reduction (`v100_reduce_latent_kernel<36|18>`, eliminating 72×/36× redundant reductions), and `up_blend` (`REG:19–116 STACK:0`) — **2.87×** faster prefill (`863 → 301 ms`) and **~3×** faster decode (`down` `23.7 → 6.2 µs`, `up_blend` `20.0 → 8.1 µs`).
+- **Native Volta `markov::logits` (`logits_add_softcap.cu`)**: coalesced 128B `__ldcs` GEMV (`batch=1`, `REG:48–56 STACK:0`, **804 GB/s** sustained HBM2) and Volta `HMMA.884` (`batch>=2`, `REG:86–99 STACK:0`) — **-40.2%** (`213 → 127 µs`, cutting DSpark `K=7` draft latency `3.71 → 3.18 ms/rnd`).
+- **Zero-workspace BF16 Volta `HMMA.884` (`bf16_a16_volta_hmma.cuh`)**: covers all 18 Inkling-2-Mini / DSpark / Vision BF16 shapes across `linear`, `linear_split`, `linear_pair`, `linear_bias`, `linear_swiglu`, and `topk_sigmoid_route`, with `Warps=16` (`N<=2560`), `Warps=8` (`N<=5120`), and `Warps=4` (`N>5120`, `lm_head` **796 GB/s** HBM2) split-K `__ldcs` QPN decode, fused `grid.z=2` `bf16_volta_qpn_pair_kernel` (**2.18×** on K/V pairs), and single-buffered 15 KB `__ldg` 2D `HMMA.884` prefill GEMM.
+- **12-warp `96×64` Volta Relative Attention (`v100/hmma_tiled.cuh`) + DSpark `group3` (`group3_volta.cuh`)**: doubles SM occupancy (`12 warps/SM`, `REG:165–168 STACK:0 LOCAL:0`) with register-prefetched XOR-swizzled K/V, register-shuffled `P` (zero `p_s` SMEM), and dedicated `bias_s` in 73 KB dynamic SMEM (**1.48×** faster on both FP8 Full and BF16 SWA prefill, `1,091 → 736 ms` at 13K), plus empty-split fast-exit on idle decode splits.
 
-**Measured serving performance on Tesla V100 PCIe 32 GB** (`inkling2_mini.ninfer`, `fp8` global KV, `bf16` SWA KV, CUDA graphs, adaptive DSpark `K=7`, 4 lanes, greedy `temperature=0`, **stock 877.5 MHz HBM2**, `31,838 MiB` peak VRAM):
+**Measured serving performance on Tesla V100 PCIe 32 GB** (`inkling2_mini.ninfer`, `fp8` global KV, `bf16` SWA KV, CUDA graphs, adaptive DSpark `K=7`, 4 lanes, greedy `temperature=0`, **stock 877.5 MHz HBM2**, `31,842 MiB` peak VRAM):
 
-| Workload / Mode | Stock 877.5 MHz HBM2 | Notes |
-| --- | ---: | --- |
-| Short Prose (`53` tok, 256 gen) | **64.72 tok/s** | `TTFT 132.7 ms`, adaptive DSpark (`24.7%` acc, `24.1 ms/rnd`) |
-| Code Copy-Edit (`217` tok, 196 gen) | **142.92 tok/s** | `TTFT 229.1 ms`, `73.9%` DSpark acceptance (`37.5 ms/rnd`) |
-| 1.6K × 3 Cold Prompts (`1,589` tok) | **98.45 tok/s** | `1,523 tok/s` prefill (`TTFT 1,043.6 ms`), `38.1 ms/rnd` (`34.4` tgt / `3.8` drf) |
-| Medium Prefill (`9.1K` tok) | **1,598.1 tok/s** | `TTFT 5.69 s`, decode **100.29 tok/s** (`51.9%` acc) |
-| Long Prefill (`16.6K` tok) | **1,545.4 tok/s** | `TTFT 10.75 s`, decode **83.65 tok/s** (`40.6 ms/rnd`) |
-| Vision 256×256 PNG + DSpark `K=7` | **140.4 tok/s** | `TTFT 175.5 ms` (`68.8%` acc, 4/4 quadrants verified) |
-| 2-Stream Concurrent (`C=2`) | **89.58 tok/s wall** | `53.3 + 51.8 tok/s` per stream (`105.2 tok/s` active decode sum) |
-| 4-Stream Concurrent (`C=4`) | **138.73 tok/s wall** | `37.1–38.8 tok/s` × 4 (`151.2 tok/s` active sum, `45.2 ms/rnd`) |
+| Workload / Mode | Prior (`9d12ed6f`) | **Optimized (`fc1e7eb6`)** | Gain / Notes |
+| --- | ---: | ---: | --- |
+| Short Prose (`53` tok, ~235 gen) | 64.72 tok/s | **73.36 tok/s** | **+13.4%**, `TTFT 132.7 → 120.1 ms` |
+| Code Copy-Edit (`217` tok, ~200 gen) | 142.92 tok/s | **151.03 tok/s** | **+5.7%**, `37.8 → 32.9 ms/rnd` (`29.5` tgt / `2.9` drf) |
+| 1.6K × 3 Cold Decode (`1,589` tok) | 98.45 tok/s | **106.29 tok/s** | **+8.0%**, `38.5 → 35.8 ms/rnd` (`32.2` tgt / `3.2` drf) |
+| 1.6K × 3 Cold Prefill (`1,589` tok) | 1,522.6 tok/s | **2,437.9 tok/s** | **1.60×** (`TTFT 1,043.6 → 651.8 ms`) |
+| Medium Prefill (`9.1K` tok) | 1,598.1 tok/s | **2,689.9 tok/s** | **1.68×** (`TTFT 5.69 → 3.38 s`), decode **106.17 tok/s** |
+| Long Prefill (`16.6K` tok) | 1,545.4 tok/s | **2,609.6 tok/s** | **1.69×** (`TTFT 10.75 → 6.37 s`), decode **96.00 tok/s** (`+14.8%`) |
+| 33.3K Cold Prefill (`33,293` tok) | — | **2,439.4 tok/s** | `TTFT 13.65 s`, decode **99.73 tok/s** (`40.7 ms/rnd`) |
+| Vision 256×256 PNG + DSpark `K=7` | 140.40 tok/s | **159.17 tok/s** | **+13.4%**, `TTFT 175.5 → 168.8 ms` (4/4 quadrants) |
+| 2-Stream Concurrent (`C=2`) | 89.58 tok/s wall | **107.43 tok/s wall** | **+19.9%**, `61.4 + 61.0 tok/s` (`122.4` active sum) |
+| 4-Stream Concurrent (`C=4`) | 138.73 tok/s wall | **157.16 tok/s wall** | **+13.3%**, `42.5–46.3` × 4 (**180.4 tok/s** active sum) |
 
-*Optimization speedup vs Phase 1 scalar port (measured at 1053 MHz HBM2): MTP0 `T=1` decode `36.8 → 82.5 tok/s` (**2.24×**), DSpark `K=7` short prose `12.2 → 62.3 tok/s` fixed / `75.6 tok/s` adaptive (**5.1×**), copy-edit code `24.4 → 144.4 tok/s` (**5.92×**), multi-K prefill `58.2 → 1,618–1,700 tok/s` (**29.2×**), and `C=4` concurrent `176.8 tok/s` aggregate.*
+*`nsys` kernel-time progression (stock 877.5 MHz HBM2): eager DSpark `K=7` decode **`41.87 → 35.31 ms/rnd`** (**+18.6%**); 13K prefill GPU time **`8,058 ms (1,617 tok/s) → 4,667 ms (2,792 tok/s)`** (**1.73×**, and **~48×** over the initial Phase 1 scalar port).*
 
 See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mini.toml) for the full 4-lane serving config (`18.9 GiB` Text + Vision + DSpark weights, `10.6 GiB` FP8 KV pool ≈ **441,505 tokens / 3.4 × 128K contexts**, `0 B` host cache).
 
