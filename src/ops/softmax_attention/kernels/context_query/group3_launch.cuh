@@ -1,8 +1,12 @@
 #pragma once
 
 #include "core/device.h"
+#include "core/platform.h"
 #include "ops/softmax_attention/kernels/context_query/group3.cuh"
 #include "ops/softmax_attention/kernels/context_query/group3_schedule.h"
+#if NINFER_TARGET_V100
+#    include "ops/softmax_attention/kernels/context_query/group3_volta.cuh"
+#endif
 
 namespace ninfer::ops::detail {
 
@@ -63,6 +67,20 @@ void launch_group3(const Group3Arguments& args, int batch, Group3Schedule schedu
                               reinterpret_cast<std::uintptr_t>(args.query_v) |
                               reinterpret_cast<std::uintptr_t>(args.output);
     const bool aligned = (address_bits & 15) == 0;
+#if NINFER_TARGET_V100
+    if (args.splits == 1) {
+        if (aligned)
+            launch_group3_volta_hmma<Paged, true, true>(args, batch, reduce_warps, stream);
+        else
+            launch_group3_volta_hmma<Paged, false, true>(args, batch, reduce_warps, stream);
+    } else {
+        if (aligned)
+            launch_group3_volta_hmma<Paged, true, false>(args, batch, reduce_warps, stream);
+        else
+            launch_group3_volta_hmma<Paged, false, false>(args, batch, reduce_warps, stream);
+    }
+    return;
+#endif
     if (args.splits == 1) {
         if (aligned)
             launch_group3_standard<Paged, true, true>(args, batch, reduce_warps, stream);

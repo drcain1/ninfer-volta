@@ -1,0 +1,35 @@
+# v100-inkling2-mini: Tesla V100 32 GB CLI/Serve deployment example.
+# Set model.path to your Inkling-2-Mini .ninfer artifact before use.
+# Works directly with the standard upstream inkling2_mini.ninfer artifact (no repacking required).
+# Requires an artifact containing Text, Vision, and DSpark.
+
+[model]
+path = "/mnt/models/ninfer/inkling2_mini.ninfer"
+vision = true
+
+[engine]
+max_context = 131072 # Per-request limit; shared physical KV capacity (~145K tokens at C=1, ~110K+ at C=4) is planned automatically.
+max_concurrency = 4
+kv_dtype = "fp8"
+swa_kv_dtype = "bf16" # Use "fp8" if targeting higher concurrency within 32 GiB VRAM.
+context_capacity = "auto"
+memory_headroom = "512MiB"
+prefill_chunk = 4096
+cuda_graph = true
+
+[context_cache]
+host_capacity = "0B"
+
+[speculative]
+backend = "dspark"
+draft_tokens = 7
+proposal_head = "full"
+
+[vision]
+memory_budget = "1GiB"
+
+[server]
+host = "127.0.0.1" # Use 0.0.0.0 for LAN access.
+port = 8080
+model_id = "inkling2-mini"
+# api_key = "replace-with-your-key"

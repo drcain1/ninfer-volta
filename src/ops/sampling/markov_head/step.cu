@@ -112,7 +112,7 @@ __global__ void step_256(const __grid_constant__ Problem p) {
 }
 
 template <int Threads, int Group, int FixedRank, bool InPlace, bool Masked, int Cluster = 1>
-__global__ void step_grouped(const __grid_constant__ Problem p) {
+__global__ __launch_bounds__(Threads) void step_grouped(const __grid_constant__ Problem p) {
     extern __shared__ __align__(16) Bf16 staged[];
     constexpr int kChannels = Threads / Group;
     const int rank          = FixedRank ? FixedRank : p.rank;
@@ -350,9 +350,13 @@ void launch_step(const Tensor& state, const Tensor& tokens, const Tensor& contex
                 step_in_place_256<4, Masked>(p, batch, stream);
             else
 #endif
-            if (p.rank <= kSharedRank)
+            if (p.rank <= kSharedRank) {
+#if NINFER_TARGET_V100
+                step_grouped<512, 4, 0, true, Masked><<<grid, 512, 4 * p.rank, stream>>>(p);
+#else
                 step_grouped<1024, 4, 0, true, Masked><<<grid, 1024, 4 * p.rank, stream>>>(p);
-            else {
+#endif
+            } else {
                 const auto shared = 2 * std::min(p.rank, kSharedSnapshotRank);
                 step_large_in_place<Masked><<<grid, kLargeStepThreads, shared, stream>>>(p);
             }

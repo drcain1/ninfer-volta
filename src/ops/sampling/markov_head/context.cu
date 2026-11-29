@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "launch.h"
 
 #include "core/pdl.cuh"
@@ -290,6 +291,13 @@ void submit(Problem p, cudaStream_t stream) {
 
     const dim3 finish(p.rows / 8, std::min(p.batch, 65535),
                       std::min(65535, 1 + (p.steps - 1) / kFinishStepTile));
+#if NINFER_TARGET_V100
+    if (p.h == 2304)
+        context_finish<1 + (2304 - 1) / kContextKTile><<<finish, 32, 0, stream>>>(p);
+    else
+        context_finish<0><<<finish, 32, 0, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+#else
     cudaLaunchAttribute dependency{};
     dependency.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     dependency.val.programmaticStreamSerializationAllowed = 1;
@@ -303,6 +311,7 @@ void submit(Problem p, cudaStream_t stream) {
         CUDA_CHECK(cudaLaunchKernelEx(&config, context_finish<1 + (2304 - 1) / kContextKTile>, p));
     else
         CUDA_CHECK(cudaLaunchKernelEx(&config, context_finish<0>, p));
+#endif
 }
 } // namespace
 
