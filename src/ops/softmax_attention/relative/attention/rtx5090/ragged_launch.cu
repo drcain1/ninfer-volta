@@ -1,4 +1,8 @@
+#include "core/platform.h"
 #include "ops/softmax_attention/relative/attention/rtx5090/tiled.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/softmax_attention/relative/attention/v100/hmma_tiled.cuh"
+#endif
 
 namespace ninfer::ops::relative {
 namespace {
@@ -28,6 +32,30 @@ __global__ void build_tiles(const int* prefix, int segments, RaggedTile* tiles, 
                 first < static_cast<unsigned>(end) ? min(kRaggedRows, end - int(first)) : 0, lower,
                         prefix[lower]};
 }
+
+#if NINFER_TARGET_V100
+template <bool Swa, bool Fp8, int Rows, int Heads>
+__global__ __launch_bounds__(((Rows * Heads + 7) / 8) * 32,
+                             ((Rows * Heads + 7) / 8) <= 3 ? 2 : 1)
+void relative_ragged_v100_hmma(Query q, CacheView cache, int tokens, int tile_count,
+                               const RaggedTile* tiles) {
+    constexpr int QWarps = (Rows * Heads + 7) / 8;
+    __shared__ v100_hmma::VoltaTileStorage<QWarps> storage;
+    const int index = tile_count - 1 - int(blockIdx.x);
+    const int first = index * kRaggedRows;
+    const auto tile =
+        tiles ? tiles[index] : RaggedTile{first, min(kRaggedRows, tokens - first), 0, 0};
+    constexpr int HeadTiles = kHeads / Heads;
+    const int offset        = Rows == kRaggedRows ? 0 : (int(blockIdx.y) / HeadTiles) * Rows;
+    const int head          = Rows == kRaggedRows ? int(blockIdx.y) : int(blockIdx.y) % HeadTiles;
+    const int count         = min(Rows, tile.count - offset);
+    if (count <= 0) return;
+    const auto start = std::int64_t(tile.first) + offset;
+    volta_tiled_attention<Fp8, Swa, true, QWarps, true, Rows, Heads>(
+        q, cache, tile.sequence, tile.sequence_first, start, count, count, head, 0, 1, {}, 0,
+        storage);
+}
+#endif
 
 template <bool Swa, bool Fp8, int Rows, int Keys, int Heads, bool RegisterBias = false>
 __global__ __launch_bounds__(kRaggedWarps<Rows, Heads> *
@@ -83,6 +111,22 @@ void launch_ragged(Query q, CacheView cache, bool swa, KvCacheStorage storage, c
     }
     const bool fp8    = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
     const auto launch = [&]<bool Swa, bool Fp8>() {
+#if NINFER_TARGET_V100
+        const auto submit_v100 = [&]<int Rows, int Heads>() {
+            static_assert(kRaggedRows % Rows == 0);
+            constexpr int QWarps = (Rows * Heads + 7) / 8;
+            const dim3 grid(tiles, (kHeads / Heads) * (kRaggedRows / Rows));
+            relative_ragged_v100_hmma<Swa, Fp8, Rows, Heads>
+                <<<grid, QWarps * 32, 0, stream>>>(q, cache, tokens, tiles, descriptors);
+        };
+        // Small prefill uses 1 head per CTA (2 warps, 96 CTAs per 64-tok tile -> full 80-SM fill);
+        // larger prefill shares KV across all 3 heads in the GQA group (6 warps, 3x KV reuse).
+        if (std::int64_t(tiles) * kKvHeads * (kRaggedRows / 16) < sms) {
+            submit_v100.template operator()<16, 1>();
+        } else {
+            submit_v100.template operator()<16, kGroup>();
+        }
+#else
         const auto submit = [&]<int Rows, int Keys, int Heads, bool RegisterBias = false>() {
             static_assert(kRaggedRows % Rows == 0);
             constexpr int bytes  = sizeof(RaggedStorage<Fp8, Rows, Keys, Heads, RegisterBias>);
@@ -118,6 +162,7 @@ void launch_ragged(Query q, CacheView cache, bool swa, KvCacheStorage storage, c
                 submit.template operator()<kRaggedRows, kKeyTile, 1>();
             }
         }
+#endif
     };
     if (swa) {
         if (fp8)

@@ -17,97 +17,6 @@ namespace ninfer::ops::detail {
 
 namespace v100_bf16_hmma {
 
-__device__ __forceinline__ float inverse_pow2(float scale) {
-    return __uint_as_float((254u - (__float_as_uint(scale) >> 23)) << 23);
-}
-
-__device__ __forceinline__ float activation_scale(const __nv_bfloat16* x, int count,
-                                                  unsigned (&extrema)[8], bool& exact) {
-    unsigned largest = 0u, smallest = 0x7fffu;
-    for (int i = int(threadIdx.x) * 8; i < count; i += 128 * 8) {
-        const uint4 packed = __ldg(reinterpret_cast<const uint4*>(x + i));
-        const unsigned words[4]{packed.x, packed.y, packed.z, packed.w};
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
-            largest  = max(largest, max(lo, hi));
-            smallest = min(smallest, min(lo ? lo : 0x7fffu, hi ? hi : 0x7fffu));
-        }
-    }
-#pragma unroll
-    for (int delta = 16; delta > 0; delta >>= 1) {
-        largest  = max(largest, __shfl_down_sync(0xffffffffu, largest, delta));
-        smallest = min(smallest, __shfl_down_sync(0xffffffffu, smallest, delta));
-    }
-    if ((threadIdx.x & 31) == 0) {
-        extrema[threadIdx.x >> 5]       = largest;
-        extrema[4 + (threadIdx.x >> 5)] = smallest;
-    }
-    __syncthreads();
-    largest  = max(max(extrema[0], extrema[1]), max(extrema[2], extrema[3]));
-    smallest = min(min(extrema[4], extrema[5]), min(extrema[6], extrema[7]));
-    if (largest == 0u) {
-        exact = true;
-        return 1.0f;
-    }
-    const int exponent = min(120, max(-120, 15 - (int(largest >> 7) - 127)));
-    exact = largest < 0x7f80u && smallest >= 128u && int(smallest >> 7) + exponent >= 110;
-    return __uint_as_float(unsigned(exponent + 127) << 23);
-}
-
-struct ActivationResiduals {
-    static constexpr unsigned kCapacity = 64;
-    unsigned count, nonfinite;
-    int index[kCapacity];
-    float value[kCapacity];
-};
-
-__device__ __forceinline__ bool activation_residuals(const __nv_bfloat16* x, int count, float scale,
-                                                     ActivationResiduals& residuals, bool exact) {
-    if (threadIdx.x == 0) {
-        residuals.count     = 0u;
-        residuals.nonfinite = 0u;
-    }
-    __syncthreads();
-    if (exact) return false;
-    const float inverse = inverse_pow2(scale);
-    for (int i = int(threadIdx.x); i < count; i += 128) {
-        const float original = __bfloat162float(x[i]);
-        if (!isfinite(original)) {
-            atomicOr(&residuals.nonfinite, 1u);
-        } else {
-            const float represented = __half2float(__float2half_rn(original * scale)) * inverse;
-            const float correction  = original - represented;
-            if (correction != 0.0f) {
-                const unsigned slot = atomicAdd(&residuals.count, 1u);
-                if (slot < ActivationResiduals::kCapacity) {
-                    residuals.index[slot] = i;
-                    residuals.value[slot] = correction;
-                }
-            }
-        }
-    }
-    __syncthreads();
-    const bool fallback =
-        residuals.nonfinite != 0u || residuals.count > ActivationResiduals::kCapacity;
-    if (!fallback && threadIdx.x == 0) {
-        for (unsigned i = 1; i < residuals.count; ++i) {
-            const int idx   = residuals.index[i];
-            const float val = residuals.value[i];
-            unsigned j      = i;
-            while (j && residuals.index[j - 1] > idx) {
-                residuals.index[j] = residuals.index[j - 1];
-                residuals.value[j] = residuals.value[j - 1];
-                --j;
-            }
-            residuals.index[j] = idx;
-            residuals.value[j] = val;
-        }
-    }
-    __syncthreads();
-    return fallback;
-}
-
 template <bool Paired>
 __device__ __forceinline__ int qpn_row(int block_row, int local, int rows) {
     if constexpr (Paired)
@@ -119,11 +28,6 @@ __device__ __forceinline__ int qpn_row(int block_row, int local, int rows) {
 __device__ __forceinline__ half2 bf16x2_to_half2(unsigned bits) {
     const float2 f = common::bf16x2_bits_to_float2(bits);
     return __floats2half2_rn(f.x, f.y);
-}
-
-__device__ __forceinline__ half2 bf16x2_scaled_to_half2(unsigned bits, float scale) {
-    const float2 f = common::bf16x2_bits_to_float2(bits);
-    return __floats2half2_rn(f.x * scale, f.y * scale);
 }
 
 __device__ __forceinline__ float dot_bf16_row_fp32(const __nv_bfloat16* x_row,
@@ -148,15 +52,19 @@ __device__ __forceinline__ float dot_bf16_row_fp32(const __nv_bfloat16* x_row,
 }
 
 // ---------- Small-T (T = 2..16) 4-warp Split-K Volta HMMA.884 Kernel ----------
+// Cooperatively stages 128-K slices of X (BF16 -> FP16) into SMEM (1 uint4/thread for Tiles=1)
+// while prefetching each warp's 32-K weight slice from HBM, saturating V100 HBM2 bandwidth.
 
 template <int Tiles, bool Paired, class Output, class Epilogue>
-__global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void bf16_volta_qpn_kernel(
+__global__ __launch_bounds__(128, 4) void bf16_volta_qpn_kernel(
     Bf16A16Operands p, Output output, Epilogue epilogue) {
     constexpr int TileCols = Tiles * 8;
+    constexpr int kChunkK  = 128;
+    constexpr int kXStride = kChunkK + 8; // 136 halves = 272 bytes (16B aligned)
+
+    __shared__ __align__(16) half x_s[TileCols * kXStride];
     __shared__ float partial[4][TileCols * 32];
-    __shared__ unsigned maxima[8];
-    __shared__ ActivationResiduals residuals;
-    __shared__ unsigned bad_row_mask;
+    __shared__ unsigned row_w_max[32];
 
     const int tid    = int(threadIdx.x);
     const int lane   = tid & 31;
@@ -167,115 +75,122 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 2) void bf16_volta_qpn_kernel
     const int tokens = min(TileCols, p.tokens - token0);
     const auto* x    = p.x + std::int64_t(token0) * p.k;
 
-    if (tid == 0) bad_row_mask = 0u;
-    bool exact = false;
-    const float act_scale = activation_scale(x, tokens * p.k, maxima, exact);
-    const bool fallback =
-        (p.k & 15) != 0 || activation_residuals(x, tokens * p.k, act_scale, residuals, exact);
+    if (tid < 32) row_w_max[tid] = 0u;
+    __syncthreads();
 
-    if (fallback) {
-        for (int e = tid; e < tokens * 32; e += 128) {
-            const int row = qpn_row<Paired>(int(blockIdx.x), e & 31, p.rows);
-            float value   = 0.0f;
-            if (row < p.rows) {
-                value = dot_bf16_row_fp32(x + std::int64_t(e >> 5) * p.k,
-                                          p.weight + std::int64_t(row) * p.k, p.k);
+    const int local_row  = qp * 8 + r;
+    const int weight_row = qpn_row<Paired>(int(blockIdx.x), local_row, p.rows);
+    const int safe_row   = min(weight_row, p.rows - 1);
+    const auto* w_base   = p.weight + std::int64_t(safe_row) * p.k;
+
+    float c[Tiles][8]{};
+    unsigned bad_flag = 0u;
+    unsigned max_x_u  = 0u;
+    unsigned w_max    = 0u;
+
+    const auto load_w8 = [&](int k_off) -> uint4 {
+        return k_off < p.k ? __ldg(reinterpret_cast<const uint4*>(w_base + k_off))
+                           : uint4{0u, 0u, 0u, 0u};
+    };
+
+    const int k_chunks = (p.k + kChunkK - 1) / kChunkK;
+    for (int ch = 0; ch < k_chunks; ++ch) {
+        const int k0 = ch * kChunkK;
+        // Issue HBM weight loads before SMEM sync so memory latency overlaps X staging.
+        const int wk   = k0 + warp * 32;
+        const uint4 w0 = load_w8(wk);
+        const uint4 w1 = load_w8(wk + 8);
+        const uint4 w2 = load_w8(wk + 16);
+        const uint4 w3 = load_w8(wk + 24);
+
+        // Stage TileCols x 128 BF16 -> FP16 in SMEM (exactly Tiles uint4 loads per thread).
+#pragma unroll
+        for (int s = 0; s < Tiles; ++s) {
+            const int item = tid + s * 128;
+            const int tok  = item / 16;
+            const int kk   = (item & 15) * 8;
+            uint4 raw{0u, 0u, 0u, 0u};
+            if (tok < tokens && k0 + kk < p.k) {
+                raw = __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(tok) * p.k + k0 + kk));
             }
-            partial[0][e] = value;
+            const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
+            __align__(16) half2 h[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
+                const unsigned mx = max(lo, hi);
+                max_x_u           = max(max_x_u, mx);
+                if (mx >= 0x4780u) bad_flag = 1u;
+                h[j] = bf16x2_to_half2(words[j]);
+            }
+            *reinterpret_cast<uint4*>(x_s + tok * kXStride + kk) =
+                *reinterpret_cast<const uint4*>(h);
         }
-    } else {
-        const int local_row  = qp * 8 + r;
-        const int weight_row = qpn_row<Paired>(int(blockIdx.x), local_row, p.rows);
-        const int safe_row   = min(weight_row, p.rows - 1);
+        __syncthreads();
 
-        float c[Tiles][8]{};
-        const int groups = p.k / 16;
-        const int begin  = warp * (groups / 4);
-        const int end    = warp == 3 ? groups : begin + (groups / 4);
-        const auto* w_v  = reinterpret_cast<const uint4*>(p.weight + std::int64_t(safe_row) * p.k);
-        const auto* x_v  = reinterpret_cast<const uint4*>(x);
-        const int x_step = p.k / 8;
-
-        unsigned w_max = 0u, w_min = 0x7fffu;
-#pragma unroll 4
-        for (int g = begin; g < end; ++g) {
-            const uint4 w0 = __ldg(w_v + g * 2);
-            const uint4 w1 = __ldg(w_v + g * 2 + 1);
-            const unsigned ww[8]{w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+        const auto run_k16 = [&](uint4 wa, uint4 wb, int x_off) {
+            const unsigned ww[8]{wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
             half2 b[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const unsigned lo = ww[j] & 0x7fffu, hi = (ww[j] >> 16) & 0x7fffu;
-                w_max = max(w_max, max(lo, hi));
-                w_min = min(w_min, min(lo ? lo : 0x7fffu, hi ? hi : 0x7fffu));
-                b[j]  = bf16x2_to_half2(ww[j]);
+                const unsigned mx = max(lo, hi);
+                w_max             = max(w_max, mx);
+                if (mx >= 0x4780u) bad_flag = 1u;
+                b[j] = bf16x2_to_half2(ww[j]);
             }
             const auto* bv = reinterpret_cast<const unsigned*>(b);
-
 #pragma unroll
             for (int t = 0; t < Tiles; ++t) {
-                const int tok = t * 8 + r;
-                uint4 x0{}, x1{};
-                if (tok < tokens) {
-                    const auto* src = x_v + std::int64_t(tok) * x_step + g * 2;
-                    x0              = __ldg(src);
-                    x1              = __ldg(src + 1);
-                }
-                const unsigned xw[8]{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-                half2 a[8];
-#pragma unroll
-                for (int j = 0; j < 8; ++j) a[j] = bf16x2_scaled_to_half2(xw[j], act_scale);
-                const auto* av = reinterpret_cast<const unsigned*>(a);
-#pragma unroll
-                for (int j = 0; j < 8; j += 2) {
-                    volta_qpn_mma(c[t], av[j], av[j + 1], bv[j], bv[j + 1]);
-                }
+                const int tok    = t * 8 + r;
+                const half* xsrc = x_s + tok * kXStride + x_off;
+                const uint4 a0   = *reinterpret_cast<const uint4*>(xsrc);
+                const uint4 a1   = *reinterpret_cast<const uint4*>(xsrc + 8);
+                volta_qpn_mma(c[t], a0.x, a0.y, bv[0], bv[1]);
+                volta_qpn_mma(c[t], a0.z, a0.w, bv[2], bv[3]);
+                volta_qpn_mma(c[t], a1.x, a1.y, bv[4], bv[5]);
+                volta_qpn_mma(c[t], a1.z, a1.w, bv[6], bv[7]);
             }
-        }
+        };
 
-        const bool w_bad =
-            (w_max >= 0x4780u) || (w_max != 0u && w_max < 0x3a80u) ||
-            (act_scale < 0x1p-8f && w_min < 0x3380u && w_min != 0x7fffu);
-        if (w_bad) atomicOr(&bad_row_mask, 1u << local_row);
-
-#pragma unroll
-        for (int t = 0; t < Tiles; ++t) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-                const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-                partial[warp][(t * 8 + tok_idx) * 32 + qp * 8 + col_idx] = c[t][i];
-            }
-        }
+        run_k16(w0, w1, warp * 32);
+        run_k16(w2, w3, warp * 32 + 16);
         __syncthreads();
+    }
 
-        const float inv_scale = inverse_pow2(act_scale);
-        const unsigned bad    = bad_row_mask;
-        for (int e = tid; e < tokens * 32; e += 128) {
-            const int local = e & 31;
-            const int tok   = e >> 5;
-            const int row   = qpn_row<Paired>(int(blockIdx.x), local, p.rows);
-            if (row >= p.rows) {
-                partial[0][e] = 0.0f;
-            } else if (__builtin_expect((bad & (1u << local)) != 0u, false)) {
-                partial[0][e] = dot_bf16_row_fp32(x + std::int64_t(tok) * p.k,
-                                                  p.weight + std::int64_t(row) * p.k, p.k);
-            } else {
-                float val = 0.0f;
+    if (w_max != 0u) atomicMax(&row_w_max[local_row], w_max);
+
 #pragma unroll
-                for (int w = 0; w < 4; ++w) val += partial[w][e];
-                val *= inv_scale;
-                if (__builtin_expect(residuals.count != 0u, false)) {
-                    const int tok_begin = tok * p.k;
-                    const auto* w_row   = p.weight + std::int64_t(row) * p.k;
-                    for (unsigned ri = 0; ri < residuals.count; ++ri) {
-                        const int k = residuals.index[ri] - tok_begin;
-                        if (k >= 0 && k < p.k)
-                            val = fmaf(residuals.value[ri], __bfloat162float(w_row[k]), val);
-                    }
-                }
-                partial[0][e] = val;
-            }
+    for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            partial[warp][(t * 8 + tok_idx) * 32 + qp * 8 + col_idx] = c[t][i];
+        }
+    }
+
+    const bool any_overflow = __syncthreads_or(bad_flag != 0u) != 0;
+    const bool x_has_normal = __syncthreads_or(max_x_u >= 0x3a80u) != 0;
+    const bool x_has_nz     = __syncthreads_or(max_x_u != 0u) != 0;
+    const bool all_fp32     = any_overflow || (x_has_nz && !x_has_normal);
+
+    for (int e = tid; e < tokens * 32; e += 128) {
+        const int local  = e & 31;
+        const int tok    = e >> 5;
+        const int row    = qpn_row<Paired>(int(blockIdx.x), local, p.rows);
+        const unsigned wm = row_w_max[local];
+        const bool row_fb = all_fp32 || (wm != 0u && wm < 0x3a80u);
+        if (row >= p.rows) {
+            partial[0][e] = 0.0f;
+        } else if (__builtin_expect(row_fb, false)) {
+            partial[0][e] = dot_bf16_row_fp32(x + std::int64_t(tok) * p.k,
+                                              p.weight + std::int64_t(row) * p.k, p.k);
+        } else {
+            float val = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 4; ++w) val += partial[w][e];
+            partial[0][e] = val;
         }
     }
     __syncthreads();

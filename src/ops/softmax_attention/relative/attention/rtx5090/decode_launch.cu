@@ -1,5 +1,8 @@
 #include "core/platform.h"
 #include "ops/softmax_attention/relative/attention/rtx5090/tiled.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/softmax_attention/relative/attention/v100/hmma_tiled.cuh"
+#endif
 
 #include <algorithm>
 #include <type_traits>
@@ -445,6 +448,24 @@ simt_attention(Query q, CacheView cache, int batch, int live, int kvhead, int sp
     if (!signal) __syncthreads();
 }
 
+#if NINFER_TARGET_V100
+template <bool Swa, bool Fp8, bool Direct, int QWarps>
+__global__ __launch_bounds__(QWarps * 32, QWarps <= 3 ? 2 : 1)
+void relative_decode_v100_hmma(Query q, CacheView cache, const int* valid, int batch, int width,
+                               int splits, Partials partials) {
+    __shared__ v100_hmma::VoltaTileStorage<QWarps> storage;
+    const std::size_t total_rows = std::size_t(batch) * width * kHeads;
+    for (auto b = std::int64_t(blockIdx.z); b < batch; b += gridDim.z) {
+        const int live  = valid ? min(width, max(0, valid[b])) : width;
+        const bool last = b + gridDim.z >= batch;
+        volta_tiled_attention<Fp8, Swa, false, QWarps, Direct, 16, kGroup>(
+            q, cache, int(b), b * width, b * width, live, width, blockIdx.y, blockIdx.x, splits,
+            partials, total_rows, storage);
+        if (!last) __syncthreads();
+    }
+}
+#endif
+
 template <bool Swa, bool Fp8, bool Direct, bool Simt, int TileWarps = 1, bool Adaptive = false>
 __global__ __launch_bounds__((Simt ? kWarps : TileWarps + 1) *
                              32) void relative_decode(Query q, CacheView cache, const int* valid,
@@ -594,6 +615,24 @@ void launch_decode(Query q, CacheView cache, bool swa, KvCacheStorage storage, c
     const dim3 grid(plan.splits, kKvHeads, depth);
     const auto launch = [&]<bool Swa, bool Fp8, bool Direct>() {
         if (!plan.simt) {
+#if NINFER_TARGET_V100
+            const auto tiled_v100 = [&]<int QWarps>() {
+                relative_decode_v100_hmma<Swa, Fp8, Direct, QWarps>
+                    <<<grid, QWarps * 32, 0, stream>>>(q, cache, valid, plan.batch, plan.width,
+                                                       plan.splits, partials);
+            };
+            const int m = kGroup * plan.width;
+            if (m <= 8)
+                tiled_v100.template operator()<1>();
+            else if (m <= 16)
+                tiled_v100.template operator()<2>();
+            else if (m <= 24)
+                tiled_v100.template operator()<3>();
+            else if (m <= 32)
+                tiled_v100.template operator()<4>();
+            else
+                tiled_v100.template operator()<6>();
+#else
             const auto tiled = [&]<int QueryWarps>() {
                 relative_decode<Swa, Fp8, Direct, false, QueryWarps>
                     <<<grid, (QueryWarps + 1) * 32, 0, stream>>>(
@@ -606,6 +645,7 @@ void launch_decode(Query q, CacheView cache, bool swa, KvCacheStorage storage, c
                 tiled.template operator()<2>();
             else
                 tiled.template operator()<3>();
+#endif
         } else {
             if constexpr (!Swa && Fp8 && !Direct) {
                 if (plan.streaming_splits) {
