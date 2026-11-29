@@ -73,7 +73,17 @@ struct RmsStats {
 };
 
 __device__ __forceinline__ float warp_max_abs(float max_abs) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    unsigned bits = __float_as_uint(max_abs);
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const unsigned other = __shfl_xor_sync(common::kFullWarpMask, bits, offset);
+        if (other > bits) bits = other;
+    }
+    return __uint_as_float(bits);
+#else
     return __uint_as_float(__reduce_max_sync(common::kFullWarpMask, __float_as_uint(max_abs)));
+#endif
 }
 
 template <int Width = 32>

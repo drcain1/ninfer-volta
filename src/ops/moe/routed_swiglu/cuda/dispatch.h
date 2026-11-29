@@ -4,7 +4,7 @@
 #include "ops/moe/kernels/cuda/block_scaled/launch.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/launch.h"
 #include "core/platform.h"
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 #    include "ops/moe/routed_swiglu/cuda/nvfp4/rtx5090/softcap.h"
 #    include "ops/moe/routed_swiglu/cuda/fp8/rtx5090/softcap.h"
 #endif
@@ -28,7 +28,7 @@ struct Plan {
     kernel::groupwise_int::Plan integer;
     kernel::block_scaled::Plan block_scaled;
     kernel::block_scaled::clamped::Plan clamped;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     softcap::Plan softcap;
     mxfp8_softcap::Plan mxfp8;
 #endif

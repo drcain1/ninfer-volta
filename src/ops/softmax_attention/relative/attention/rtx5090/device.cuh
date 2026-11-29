@@ -48,6 +48,28 @@ __device__ __forceinline__ float quad_sum(float x, unsigned mask = kWarp) {
     return x + __shfl_xor_sync(mask, x, 2);
 }
 
+__device__ __forceinline__ int warp_min_i32(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v = min(v, __shfl_xor_sync(kWarp, v, offset));
+    return v;
+#else
+    return __reduce_min_sync(kWarp, v);
+#endif
+}
+
+__device__ __forceinline__ int warp_max_i32(int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v = max(v, __shfl_xor_sync(kWarp, v, offset));
+    return v;
+#else
+    return __reduce_max_sync(kWarp, v);
+#endif
+}
+
 struct KeyRange {
     int first, last, low, high;
 };
@@ -76,8 +98,8 @@ __device__ __forceinline__ KeyRange key_range(const int* positions, int count, i
                 local_max = max(local_max, p);
             }
         }
-        lo = __reduce_min_sync(kWarp, local_min);
-        hi = __reduce_max_sync(kWarp, local_max);
+        lo = warp_min_i32(local_min);
+        hi = warp_max_i32(local_max);
         if (hi < 0) return {0, 0, 0, -1};
     }
     const int first     = Swa ? max(0, lo - (kWindow - 1)) / Keys : 0;

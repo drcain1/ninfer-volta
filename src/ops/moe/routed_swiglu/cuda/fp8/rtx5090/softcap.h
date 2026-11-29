@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/launch.h"
 #include "ops/linear/kernels/mxfp8/a8_plan.h"
 
@@ -50,6 +51,15 @@ struct Storage {
     std::uint16_t* bf16_product = nullptr;
     float* vector_product       = nullptr;
     float* sum                  = nullptr;
+#if NINFER_TARGET_V100
+    std::uint16_t* x_fp16           = nullptr;
+    float* x_scale                  = nullptr;
+    std::uint8_t* x_fallback        = nullptr;
+    float* product_fp32             = nullptr;
+    std::uint16_t* product_fp16     = nullptr;
+    float* product_scale            = nullptr;
+    std::uint8_t* product_fallback  = nullptr;
+#endif
 };
 
 inline int job_capacity(Plan plan, int assignments) {
@@ -83,6 +93,18 @@ Storage allocate(Arena& arena, Plan plan, int tokens, bool routed) {
     g.job_experts = integers(job_capacity(plan, assignments));
     g.job_columns = integers(job_capacity(plan, assignments));
     g.jobs        = integers(1);
+#if NINFER_TARGET_V100
+    g.load_range         = integers(3);
+    out.sum              = reinterpret_cast<float*>(sizes(sum_bytes));
+    out.x_fp16           = static_cast<std::uint16_t*>(arena.alloc(DType::BF16, {hidden, tokens}).data);
+    out.x_scale          = static_cast<float*>(arena.alloc(DType::FP32, {tokens}).data);
+    out.x_fallback       = sizes(std::size_t(tokens));
+    out.product_fp32     = static_cast<float*>(arena.alloc(DType::FP32, {intermediate, assignments}).data);
+    out.product_fp16     = static_cast<std::uint16_t*>(arena.alloc(DType::BF16, {intermediate, assignments}).data);
+    out.product_scale    = static_cast<float*>(arena.alloc(DType::FP32, {assignments}).data);
+    out.product_fallback = sizes(std::size_t(assignments));
+    return out;
+#endif
     if (plan.gate_a8 && plan.columns() == 128) g.load_range = integers(3);
     // The input scratch becomes the routed FP32 sum after Gate/Up.
     const int input_rows     = plan.gate_a8 ? tokens : 0;

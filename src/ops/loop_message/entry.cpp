@@ -16,7 +16,7 @@ namespace operand = common::operand;
 using namespace detail::loop_message;
 constexpr const char* kOp = "loop_message_blend_rmsnorm";
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 void require(bool condition, const char* message) {
     if (!condition) throw std::invalid_argument(std::string(kOp) + ": " + message);
 }
@@ -80,6 +80,9 @@ Schedule select(int hidden, int rank, int tokens, int streams) {
     if (hidden != kHidden || rank != kRank) return {Route::Vector, tokens, streams};
     const auto rows = std::int64_t(tokens) * streams;
     if (rows <= kDecodeRows) return {Route::Decode, tokens, streams};
+#if NINFER_TARGET_V100
+    return {Route::Vector, tokens, streams};
+#else
     if (rows <= kMediumRows) return {Route::Medium, tokens, chunk_streams(streams)};
 
     const auto tiles     = std::int64_t((tokens - 1) / kTileTokens + 1) * streams;
@@ -91,6 +94,7 @@ Schedule select(int hidden, int rank, int tokens, int streams) {
     if (outside_l2) return {Route::ClusterWide, tokens, streams};
     const bool narrow = next_wave && tiles <= kCluster4Wave;
     return {narrow ? Route::Cluster4 : Route::Cluster8, tokens, streams};
+#endif
 }
 
 bool is_cluster(Route route) {
@@ -148,7 +152,7 @@ std::size_t loop_message_blend_rmsnorm_workspace_capacity_bytes(std::int32_t hid
                                                                 std::int32_t streams,
                                                                 std::int32_t min_tokens,
                                                                 std::int32_t max_tokens) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     validate_extents(hidden, rank, streams, min_tokens, max_tokens);
     const auto size_at = [=](int m) {
         return scratch_layout(select(hidden, rank, m, streams), rank).bytes;
@@ -177,7 +181,7 @@ void loop_message_blend_rmsnorm(const Tensor& dest, const Tensor& message,
                                 const LoopMessageWeights& weights, const Tensor& norm_weight,
                                 float pair_eps, float norm_eps, MemoryArena& workspace, Tensor& out,
                                 CudaExecutionView execution) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     const int d = message.ne[0], m = message.ne[1], s = message.ne[2], r = weights.down.ne[1];
     const int sd = dest.ne[2], sn = norm_weight.ne[1];
     validate_extents(d, r, s, m, m);

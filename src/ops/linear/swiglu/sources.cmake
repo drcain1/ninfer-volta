@@ -32,6 +32,10 @@ if(NINFER_TARGET STREQUAL "rtx5090")
     "${CMAKE_CURRENT_LIST_DIR}/bf16/rtx5090/shapes/n18432_k2304.cu"
     "${CMAKE_CURRENT_LIST_DIR}/nvfp4/rtx5090/shapes/n28672_k5120/tma.cu")
 endif()
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops_non_rdc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/bf16/v100/n18432_k2304.cu")
+endif()
 
 if(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops_non_rdc PRIVATE

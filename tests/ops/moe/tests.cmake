@@ -7,7 +7,7 @@ ninfer_add_op_test(ninfer_moe_test
           "${CMAKE_CURRENT_LIST_DIR}/test_routed.cpp"
   LIBRARIES ninfer_ops)
 
-if(NINFER_TARGET STREQUAL "rtx5090")
+if(NINFER_TARGET STREQUAL "rtx5090" OR NINFER_TARGET STREQUAL "v100")
   ninfer_add_op_test(ninfer_moe_softcap_test
     PROCESSORS 2 COST 100
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_softcap.cpp"

@@ -47,7 +47,11 @@ private:
     __device__ __forceinline__ static float cap(float raw, float cap, float inverse) {
         const float argument = inverse ? raw * inverse : __fdiv_rn(raw, cap);
         float bounded;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+        bounded = tanhf(argument);
+#else
         asm("tanh.approx.f32 %0, %1;" : "=f"(bounded) : "f"(argument));
+#endif
         return fabsf(argument) < 0x1p-12F ? raw : cap * bounded;
     }
 };

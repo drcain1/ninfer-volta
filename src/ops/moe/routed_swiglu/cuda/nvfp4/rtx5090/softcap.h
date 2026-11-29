@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/launch.h"
 
 #include <algorithm>
@@ -48,6 +49,15 @@ struct Storage {
     moe_cuda::block_scaled::clamped::Storage grouped;
     float* activation = nullptr;
     int* use_grouped  = nullptr;
+#if NINFER_TARGET_V100
+    std::uint16_t* x_fp16           = nullptr;
+    float* x_scale                  = nullptr;
+    std::uint8_t* x_fallback        = nullptr;
+    float* product_fp32             = nullptr;
+    std::uint16_t* product_fp16     = nullptr;
+    float* product_scale            = nullptr;
+    std::uint8_t* product_fallback  = nullptr;
+#endif
 };
 
 template <class Arena>
@@ -112,6 +122,17 @@ Storage allocate(Arena& arena, Plan plan, int tokens, bool routed) {
         return storage;
     }
     s.routed_sum = static_cast<float*>(arena.alloc(DType::FP32, {hidden, tokens}).data);
+#if NINFER_TARGET_V100
+    storage.x_fp16 =
+        static_cast<std::uint16_t*>(arena.alloc(DType::BF16, {hidden, tokens}).data);
+    storage.x_scale          = static_cast<float*>(arena.alloc(DType::FP32, {tokens}).data);
+    storage.x_fallback       = bytes(std::size_t(tokens));
+    storage.product_fp32     = static_cast<float*>(arena.alloc(DType::FP32, {intermediate, assignments}).data);
+    storage.product_fp16     = static_cast<std::uint16_t*>(arena.alloc(DType::BF16, {intermediate, assignments}).data);
+    storage.product_scale    = static_cast<float*>(arena.alloc(DType::FP32, {assignments}).data);
+    storage.product_fallback = bytes(std::size_t(assignments));
+    return storage;
+#endif
     if (plan.schedule == Schedule::A16ScaledProduct) {
         s.a16_product.values =
             static_cast<std::uint16_t*>(arena.alloc(DType::FP32, {intermediate, assignments}).data);

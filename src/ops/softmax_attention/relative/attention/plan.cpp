@@ -11,11 +11,11 @@
 namespace ninfer::ops::relative {
 
 void validate_profile(AttentionHeadGeometry g, KvCacheStorage storage, int sms) {
-#if !NINFER_TARGET_RTX5090
+#if !NINFER_TARGET_RTX5090 && !NINFER_TARGET_V100
     (void)g;
     (void)storage;
     (void)sms;
-    throw std::runtime_error("relative_softmax_attention: requires the RTX 5090 build target");
+    throw std::runtime_error("relative_softmax_attention: requires the RTX 5090 or V100 build target");
 #else
     if (g.head_dim != kDim || g.query_heads != kHeads || g.kv_heads != kKvHeads || sms <= 0 ||
         (storage != KvCacheStorage::BFloat16 && storage != KvCacheStorage::Fp8E4m3fnGroup128Ue8m0))
@@ -40,7 +40,8 @@ DecodePlan select_decode(bool swa, KvCacheStorage storage, ContextBucket bucket,
     // A CTA can cover a whole cyclic window. Use the direct path when all output
     // stripes fit in one wave, without making the graph depend on device positions.
     if (simt && swa && !fp8 &&
-        std::int64_t(batch) * kHeads * (kDim / kDirectSwaDecodeStripe) <= sms)
+        ((NINFER_TARGET_V100 && batch == 1) ||
+         std::int64_t(batch) * kHeads * (kDim / kDirectSwaDecodeStripe) <= sms))
         return {batch, width, 1, simt, true};
     const int query_fragments = (width * kGroup + 15) / 16;
     // Short compressed decode benefits from fewer partials, while larger

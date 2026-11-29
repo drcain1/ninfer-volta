@@ -45,7 +45,7 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
     switch (weights.first.qtype) {
     case QType::BF16: {
         const std::array shapes{
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
             &kBf16SplitN8576K2304,
             &kBf16SplitN6528K2304,
             &kBf16SplitN5120K2304,
@@ -102,7 +102,7 @@ const SplitBiasShape& select_bias(QType type, int n, int k, LinearPolicy policy,
         throw std::invalid_argument("linear_split bias: invalid activation permission");
     const SplitBiasShape* shape = nullptr;
     switch (type) {
-#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090
+#if NINFER_TARGET_SPARK || NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     case QType::BF16:
         shape = &kBf16SplitBiasN3072K1024;
         break;

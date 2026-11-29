@@ -60,7 +60,7 @@ Call validate_queries(const RelativeAttentionQueryInputs& in, Tensor& out, int w
     return call;
 }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 Query query(const Call& call, float scale) {
     const auto words = [](const Tensor& t) { return static_cast<const std::uint16_t*>(t.data); };
     const auto& in   = call.in;
@@ -195,7 +195,7 @@ void batched(const RelativeAttentionQueryInputs& in, const Tensor& valid, const 
         view.chunk = bind_chunk(call, chunk, cache.storage, plan.width, plan.batch);
     auto* values = static_cast<float*>(scratch.data);
     const Partials partials{values, values ? values + plan.rows() * kDim : nullptr};
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     launch_decode(query(call, scale), view, swa, cache.storage, static_cast<const int*>(valid.data),
                   plan, partials, execution.stream());
 #else
@@ -226,7 +226,7 @@ void packed(const RelativeAttentionQueryInputs& in, const RaggedSequenceView& ra
     auto view = bind_cache(call, cache, table_rows, segments);
     if constexpr (std::is_same_v<Cache, ConstCyclicKVCacheLayerView>)
         view.chunk = bind_chunk(call, chunk, cache.storage, n, 1);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     launch_ragged(query(call, scale), view, swa, cache.storage,
                   static_cast<const int*>(ragged.cu_seqlens.data), n, segments,
                   static_cast<RaggedTile*>(scratch.data), tiles, execution.multiprocessor_count(),

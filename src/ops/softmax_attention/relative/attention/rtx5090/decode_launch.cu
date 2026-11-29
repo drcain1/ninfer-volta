@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/softmax_attention/relative/attention/rtx5090/tiled.cuh"
 
 #include <algorithm>
@@ -408,8 +409,10 @@ simt_attention(Query q, CacheView cache, int batch, int live, int kvhead, int sp
     }
     __syncthreads();
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     if constexpr (!Direct)
         if (signal) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     if (warp < kGroup) {
         const auto row         = first_row + warp;
         const float stream_max = lane < Streams ? smem.maximum[warp][lane] : -CUDART_INF_F;
@@ -483,7 +486,9 @@ __global__ __launch_bounds__(128) void relative_combine(Query q, const int* vali
     const int local        = blockIdx.x;
     const int dim          = 4 * lane;
     const std::size_t rows = std::size_t(batch) * width * kHeads;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     cudaGridDependencySynchronize();
+#endif
     for (auto b = std::int64_t(blockIdx.z); b < batch; b += gridDim.z) {
         const auto row = b * width * kHeads + local;
         if (valid && local / kHeads >= valid[b]) {
@@ -543,7 +548,9 @@ __global__ __launch_bounds__(128) void relative_combine_warp(Query q, const int*
     const int local        = blockIdx.x * kMergeWarps + threadIdx.x / 32;
     const int batch_rows   = width * kHeads;
     const std::size_t rows = std::size_t(batch) * batch_rows;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     cudaGridDependencySynchronize();
+#endif
     if (local >= batch_rows) return;
     for (auto b = std::int64_t(blockIdx.z); b < batch; b += gridDim.z) {
         const auto row = b * batch_rows + local;
@@ -631,6 +638,22 @@ void launch_decode(Query q, CacheView cache, bool swa, KvCacheStorage storage, c
         else
             format.template operator()<false, false>();
         CUDA_CHECK(cudaGetLastError());
+#if NINFER_TARGET_V100
+        if (plan.splits <= 16) {
+            const dim3 grid((plan.width * kHeads + kMergeWarps - 1) / kMergeWarps, 1, depth);
+            relative_combine_warp<<<grid, kMergeWarps * 32, 0, stream>>>(
+                q, valid, plan.batch, plan.width, plan.splits, partials);
+        } else if (plan.streaming_splits) {
+            const dim3 grid(plan.width * kHeads, 1, depth);
+            relative_combine<true><<<grid, kMergeWarps * 32, 0, stream>>>(
+                q, valid, plan.batch, plan.width, plan.splits, partials, plan.streaming_splits);
+        } else {
+            const dim3 grid(plan.width * kHeads, 1, depth);
+            relative_combine<false><<<grid, kMergeWarps * 32, 0, stream>>>(
+                q, valid, plan.batch, plan.width, plan.splits, partials, 0);
+        }
+        CUDA_CHECK(cudaGetLastError());
+#else
         cudaLaunchAttribute dependency{};
         dependency.id = cudaLaunchAttributeProgrammaticStreamSerialization;
         dependency.val.programmaticStreamSerializationAllowed = 1;
@@ -652,6 +675,7 @@ void launch_decode(Query q, CacheView cache, bool swa, KvCacheStorage storage, c
             CUDA_CHECK(cudaLaunchKernelEx(&combine, relative_combine<false>, q, valid, plan.batch,
                                           plan.width, plan.splits, partials, 0));
         }
+#endif
     }
 }
 

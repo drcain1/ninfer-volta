@@ -21,7 +21,7 @@ struct CallStorage {
     integer::ExpertStorage integer;
     block_scaled::Storage block_scaled;
     clamped::Storage clamped;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     impl::softcap::Storage softcap;
     impl::mxfp8_softcap::Storage mxfp8;
 #endif
@@ -36,7 +36,7 @@ CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, ExpertSub
                                              subset != ExpertSubsetKind::None, partial_output)};
     if (partial_output)
         throw std::invalid_argument("routed contribution requires a clamped native profile");
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     if (plan.implementation == impl::Implementation::SoftcapNvfp4)
         return {.softcap = impl::softcap::allocate(arena, plan.softcap, tokens,
                                                    subset != ExpertSubsetKind::None)};
@@ -85,7 +85,7 @@ std::size_t capacity(const RoutedSwiGLUProfile& profile, const SwiGLUProfile* sh
     const auto range = [&](int begin, int end) {
         return detail::interval_capacity(begin, end, shape.allocation_boundaries, slice, bytes);
     };
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     if (profile.ffn.softcap && last > slice) {
         // All complete slices share scratch with the final slice. Remainders
         // wrap across consecutive calls and can use a different family.
@@ -154,7 +154,7 @@ void execute(const Tensor& x, const RoutedSwiGLUProfile& profile, const CudaSwiG
             allocate(scratch, plan, count, subset.kind, shared_intermediate,
                      profile.ffn.gate_up_type == QType::Q8_G32_FP16, valid_tokens != nullptr);
         if (valid_tokens) buffers.clamped.active_tokens = valid_tokens + offset;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
         if (plan.implementation == impl::Implementation::SoftcapNvfp4) {
             impl::softcap::launch(input, profile.ffn, experts, selection, subset, mode, output,
                                   plan.softcap, buffers.softcap, execution);

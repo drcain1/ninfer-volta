@@ -254,9 +254,32 @@ __device__ __forceinline__ MxQuery quantize_query(Query q, QueryRow a, QueryRow 
 }
 
 __device__ __forceinline__ void load_transposed_fp8(unsigned (&regs)[4], unsigned address) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const int lane = threadIdx.x & 31;
+    const unsigned col0 = unsigned(lane >> 2);
+    const unsigned col1 = col0 + 8u;
+    __syncwarp();
+#pragma unroll
+    for (int m = 0; m < 2; ++m) {
+        const int base = m * 16 + (lane & 3) * 4;
+        unsigned packed0 = 0u, packed1 = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned row_addr = __shfl_sync(kWarp, address, base + j);
+            unsigned b0 = 0u, b1 = 0u;
+            asm volatile("ld.shared.u8 %0, [%1];" : "=r"(b0) : "r"(row_addr + col0));
+            asm volatile("ld.shared.u8 %0, [%1];" : "=r"(b1) : "r"(row_addr + col1));
+            packed0 |= (b0 & 0xffu) << (8 * j);
+            packed1 |= (b1 & 0xffu) << (8 * j);
+        }
+        regs[m * 2]     = packed0;
+        regs[m * 2 + 1] = packed1;
+    }
+#else
     asm volatile("ldmatrix.sync.aligned.m16n16.x2.trans.shared.b8 {%0,%1,%2,%3}, [%4];"
                  : "=r"(regs[0]), "=r"(regs[1]), "=r"(regs[2]), "=r"(regs[3])
                  : "r"(address));
+#endif
 }
 
 __device__ __forceinline__ unsigned join_probability_pairs(unsigned a, unsigned b, int lane) {
@@ -396,8 +419,8 @@ __device__ __forceinline__ void tiled_attention(
         } else if constexpr (Ragged && QRows > 16) {
             const int t = (warp * 16) % QRows + lane;
             const int p = lane < 16 && t < live ? q.positions[first + t] : -1;
-            warp_low    = __reduce_min_sync(kWarp, p >= 0 && p <= limit ? p : INT_MAX);
-            warp_high   = __reduce_max_sync(kWarp, p <= limit ? p : -1);
+            warp_low    = warp_min_i32(p >= 0 && p <= limit ? p : INT_MAX);
+            warp_high   = warp_max_i32(p <= limit ? p : -1);
         }
         const bool warp_can_shear  = warp_high >= 0 && warp_high - warp_low < 16;
         const int projection_shift = [&] {
@@ -940,8 +963,10 @@ __device__ __forceinline__ void tiled_attention(
         }
     }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     if constexpr (!Direct)
         if (signal) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     auto write = [&](bool owns, QueryRow row, float sum, float reference, int half) {
         if (!owns) return;
         const bool visible       = row.position >= 0 && sum > 0;

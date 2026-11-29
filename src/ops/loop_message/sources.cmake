@@ -5,3 +5,8 @@ if(NINFER_TARGET STREQUAL "rtx5090")
     "${CMAKE_CURRENT_LIST_DIR}/rtx5090/cluster_m.cu"
     "${CMAKE_CURRENT_LIST_DIR}/rtx5090/large_m.cu")
 endif()
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops_non_rdc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/rtx5090/small_m.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/v100/normalize.cu")
+endif()

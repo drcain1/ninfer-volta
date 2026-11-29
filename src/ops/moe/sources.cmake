@@ -49,6 +49,10 @@ if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/topk_sigmoid_route/bf16/rtx5090/shapes/h2304_e128_k8.cu")
 endif()
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/topk_sigmoid_route/bf16/v100/shapes/h2304_e128_k8.cu")
+endif()
 if(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/swiglu/dgx_spark/nvfp4.cu"

@@ -32,7 +32,7 @@ void validate_route_profile(const RouteProfile& p) {
 
 void validate_expert_profile(const RoutedSwiGLUProfile& p) {
     const auto& f = p.ffn;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     if (f.hidden == 2304) {
         const bool nvfp4 = f.gate_up_type == QType::NVFP4_MUL &&
                            f.gate_up_layout == QuantLayout::BlockScaleK16M128x4;

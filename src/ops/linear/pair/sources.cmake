@@ -12,3 +12,8 @@ if(NINFER_TARGET STREQUAL "rtx5090")
     "${CMAKE_CURRENT_LIST_DIR}/bf16/rtx5090/shapes/n1024_k2304.cu"
   )
 endif()
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/bf16/v100/inkling2_shapes.cu"
+  )
+endif()

@@ -11,7 +11,7 @@
 namespace ninfer::test::sigmoid_route {
 namespace {
 constexpr int K = 8;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 constexpr int H = 2304, E = 128;
 
 Reference route_reference(const quantized_weight::PackedWeight& weight,
@@ -361,7 +361,7 @@ int main(int argc, char** argv) {
                       return run(c, recipe);
                   },
                   {{"format", "bf16"}});
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     suite.add("sigmoid-route/finite-normalization-extremes",
               [] {
                   const std::array<Call, 3> c{{{2, false}, {833, true}, {4096, true}}};

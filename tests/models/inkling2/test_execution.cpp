@@ -1002,7 +1002,7 @@ int main(int argc, char** argv) {
             verify_context_edge();
         } else {
             require(std::string_view(argv[1]) == "--gpu", "invalid execution test mode");
-            if constexpr (!NINFER_TARGET_RTX5090) return 77;
+            if constexpr (!NINFER_TARGET_RTX5090 && !NINFER_TARGET_V100) return 77;
             int count = 0;
             if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return 77;
             DeviceContext device;
