@@ -1,8 +1,8 @@
 # NInfer Volta (`sm_70`)
 
-Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `5aaa6486`, Volta inference commit `5ed940b0`).
+Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `5aaa6486`, Volta inference commit `fc1e7eb6`).
 
-Built to push both **DFlash2 / DSpark speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting both **Qwen3.5/3.8 27B (GDN + NVFP4)** at 232K context and **Inkling-2-Mini (48-layer looped Block-AttnRes MoE + PE-Lang ViT Vision + DSpark K=7)** with **441K FP8 KV tokens** and 4-lane concurrency inside a single 32 GB card with no Python inference runtime.
+Built to push both **DFlash2 / DSpark speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting both **Qwen3.5/3.8 27B (GDN + NVFP4)** at 232K context and **Inkling-2-Mini (48-layer looped Block-AttnRes MoE + PE-Lang ViT Vision + DSpark K=7)** at **320K (`327,680`) context** with **~511.5K FP8 KV tokens** and 4-lane concurrency inside a single 32 GB card with no Python inference runtime.
 
 ## Highlights
 
@@ -182,12 +182,26 @@ Options you may want to adjust:
 - Replace `--spec dflash2 --draft-tokens 7 --spec-length-policy fixed` with `--spec mtp --draft-tokens 4` for models with MTP heads instead of DFlash2.
 - Adjust `--max-context` and `--host-cache-capacity` to fit smaller host RAM budgets.
 
-For **Inkling-2-Mini** (4-lane adaptive **DSpark K=7 + Vision + CUDA graphs**, ~441.5K FP8 KV tokens, direct upstream `.ninfer` artifact with no repacking):
+For **Inkling-2-Mini** (4-lane adaptive **DSpark K=7 + Vision + CUDA graphs** at **320K context**, ~511.5K FP8 KV tokens, direct upstream `.ninfer` artifact with **no repacking**):
 
 ```bash
 ./build/v100-release/apps/ninfer-serve \
   --config examples/configs/v100-inkling2-mini.toml \
   /path/to/inkling2_mini.ninfer
+```
+
+Or with explicit CLI flags:
+
+```bash
+./build/v100-release/apps/ninfer-serve /path/to/inkling2_mini.ninfer \
+  --host 127.0.0.1 --port 8080 --model-id inkling2-mini \
+  --max-context 327680 --context-capacity auto \
+  --kv-dtype fp8 --swa-kv-dtype bf16 --memory-headroom 512MiB \
+  --prefill-chunk 4096 --max-concurrency 4 \
+  --host-cache-capacity 0B --prefix-reuse \
+  --cuda-graph --spec dspark --draft-tokens 7 --proposal-head full \
+  --preserve-thinking --vision --vision-memory-budget 1GiB \
+  --pending-timeout 600s --gpu-timing
 ```
 
 See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](docs/startup-configuration.md) for the full option set.

@@ -4,7 +4,7 @@
 # Requires an artifact containing Text, Vision, and DSpark.
 
 [model]
-path = "/mnt/models/ninfer/inkling2_mini.ninfer"
+path = "/path/to/inkling2_mini.ninfer"
 vision = true
 
 [engine]
@@ -16,8 +16,10 @@ context_capacity = "auto"
 memory_headroom = "512MiB"
 prefill_chunk = 4096
 cuda_graph = true
+pending_timeout = "600s"
 
 [context_cache]
+prefix_reuse = true
 host_capacity = "0B"
 
 [speculative]
@@ -27,6 +29,9 @@ proposal_head = "full"
 
 [vision]
 memory_budget = "1GiB"
+
+[generation]
+preserve_thinking = true
 
 [server]
 host = "127.0.0.1" # Use 0.0.0.0 for LAN access.
