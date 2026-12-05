@@ -1,4 +1,4 @@
-#include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
+#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/plan.h"
 #include "ops/common/host/launch.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/prefill.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/compact.cuh"
@@ -7,12 +7,38 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
-template <KvCacheStorage Storage, bool VectorCache, int KvHeads, bool Ragged>
+template <KvCacheStorage Storage, class Geometry, bool Ragged>
+void launch_merge(SparseGqaKernelArguments<Geometry, Ragged> a, SparseGqaMerge merge, int queries,
+                  cudaStream_t stream) {
+    switch (merge) {
+    case SparseGqaMerge::None:
+    case SparseGqaMerge::DimensionPdl:
+        return;
+    case SparseGqaMerge::Empty:
+        sparse_gqa_merge_kernel<Storage><<<1, 1, 0, stream>>>(a);
+        return;
+    case SparseGqaMerge::Block:
+        sparse_gqa_merge_kernel<Storage><<<queries * a.query_heads, 128, 0, stream>>>(a);
+        return;
+    case SparseGqaMerge::Warp4:
+        sparse_gqa_merge_warp_kernel<Storage, 4>
+            <<<queries*((a.query_heads + 3) / 4), 128, 0, stream>>>(a);
+        return;
+    case SparseGqaMerge::Warp8:
+        sparse_gqa_merge_warp_kernel<Storage, 8>
+            <<<queries*((a.query_heads + 7) / 8), 256, 0, stream>>>(a);
+        return;
+    }
+}
+
+template <KvCacheStorage Storage, bool VectorCache, class Geometry, bool Ragged>
 void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
             SparseGqaLaunchPlan launch_plan, int queries, CudaExecutionView execution) {
-    SparseGqaKernelArguments<KvHeads, Ragged> a{arguments};
-    a.splits             = launch_plan.splits;
-    const auto grid      = [&](int groups) {
+    SparseGqaKernelArguments<Geometry, Ragged> a{arguments};
+    constexpr int KvHeads = Geometry::kv_heads;
+    a.splits              = launch_plan.splits;
+    if constexpr (Ragged) a.adjacent_splits = launch_plan.adjacent_splits;
+    const auto grid = [&](int groups) {
         if constexpr (Ragged) {
             if (a.adjacent_splits) return dim3(groups * a.kv_heads * a.splits);
         }
@@ -21,42 +47,67 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
     constexpr bool Async = kSparseQuantized<Storage> && VectorCache;
     const auto compact = [&]<int N, int Warps, SparseGqaLoad Load, bool Prefix, bool Delay = false,
                              bool WarpAddresses = false>() {
-        constexpr int resident = compact_launch_min_blocks(Storage, KvHeads, N, Prefix,
+        constexpr int resident = compact_launch_min_blocks(Storage, Geometry::counts, N, Prefix,
                                                            Load == SparseGqaLoad::Reused, Delay);
         constexpr auto kernel =
-            sparse_gqa_compact_kernel<Storage, N, Warps, VectorCache, Load, Prefix, Delay, KvHeads,
-                                        resident, WarpAddresses, Ragged>;
+            sparse_gqa_compact_kernel<Storage, N, Warps, VectorCache, Load, Prefix, Delay, Geometry,
+                                      resident, WarpAddresses, Ragged>;
         constexpr int bytes =
             sizeof(SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Sequence, 8>);
         const int shared     = common::prepare_shared<bytes, kernel, true>();
-        constexpr int packet = Warps / (HeadGeometry<KvHeads>::ratio / 6);
+        constexpr int packet = SparseGqaCompactHeads<Geometry>::template queries<Warps>;
         const int groups     = Prefix ? (queries + packet - 1) / packet : queries;
         kernel<<<grid(groups), Warps * 32, shared, execution.stream()>>>(a, queries);
     };
-    const auto submit = [&]<int N, int Warps, bool Prefix, bool Delay = false>() {
-        if constexpr (KvHeads == 4 && Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
-                      VectorCache && N == 16 && Warps == 1 && !Prefix) {
-            if (queries >= 16 && queries <= 128 && launch_plan.load == SparseGqaLoad::Aliased) {
-                compact.template operator()<N, Warps, SparseGqaLoad::Aliased, false, Delay, true>();
+    constexpr bool native = Storage == KvCacheStorage::BFloat16;
+    constexpr bool fp8    = Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+    const auto submit     = [&]<int N, int Warps, bool Prefix, bool Delay = false>() {
+        if constexpr (KvHeads == 4 && fp8 && VectorCache && N == 16 && !Prefix) {
+            if (launch_plan.kernel == SparseGqaKernel::CompactWarpAddresses) {
+                compact
+                    .template operator()<N, Warps, SparseGqaLoad::Aliased, Prefix, Delay, true>();
                 return;
             }
         }
-        if constexpr (Storage == KvCacheStorage::BFloat16) {
-            if (launch_plan.load == SparseGqaLoad::Reused)
-                compact.template operator()<N, Warps, SparseGqaLoad::Reused, Prefix, Delay>();
-            else
-                compact.template operator()<N, Warps, SparseGqaLoad::Direct, Prefix, Delay>();
+        if constexpr (native) {
+            if constexpr (KvHeads == 4 && Prefix) {
+                if (launch_plan.load == SparseGqaLoad::Direct) {
+                    compact.template operator()<N, Warps, SparseGqaLoad::Direct, Prefix, Delay>();
+                    return;
+                }
+            }
+            constexpr auto load =
+                Geometry::ratio == 8 && N == 16 ? SparseGqaLoad::Direct : SparseGqaLoad::Reused;
+            compact.template operator()<N, Warps, load, Prefix, Delay>();
         } else {
-            if (launch_plan.load == SparseGqaLoad::Reused)
-                compact.template operator()<N, Warps, SparseGqaLoad::Reused, Prefix, Delay>();
-            else
-                compact.template operator()<N, Warps, SparseGqaLoad::Aliased, Prefix, Delay>();
+            if constexpr (!Prefix &&
+                          ((KvHeads == 4 && N == 16) ||
+                           (Geometry::ratio == 12 && KvHeads == 2 && N == 32 && !Delay))) {
+                if (launch_plan.load == SparseGqaLoad::Reused) {
+                    compact.template operator()<N, Warps, SparseGqaLoad::Reused, Prefix, Delay>();
+                    return;
+                }
+            }
+            compact.template operator()<N, Warps, SparseGqaLoad::Aliased, Prefix, Delay>();
         }
     };
-    if constexpr (KvHeads == 4) {
+    if constexpr (Geometry::ratio == 8) {
+        if (plan.instance == SparseGqaInstance::FullPrefix) {
+            if (plan.key_rows == 32)
+                submit.template operator()<32, 2, true>();
+            else
+                submit.template operator()<64, 4, true>();
+        } else if (plan.key_rows == 16) {
+            submit.template operator()<16, 1, false>();
+        } else if (plan.key_rows == 32) {
+            submit.template operator()<32, 2, false, true>();
+        } else {
+            submit.template operator()<64, 4, false>();
+        }
+    } else if constexpr (KvHeads == 4) {
         if (plan.instance == SparseGqaInstance::FullPrefix) {
             submit.template operator()<64, 4, true>();
-        } else if constexpr (Storage == KvCacheStorage::BFloat16) {
+        } else if constexpr (native) {
             if (plan.key_rows == 32)
                 submit.template operator()<32, 2, false>();
             else
@@ -72,16 +123,17 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
                 submit.template operator()<32, 4, true>();
             else
                 submit.template operator()<64, 8, true>();
-        } else if (plan.key_rows == 16)
+        } else if (plan.key_rows == 16) {
             submit.template operator()<16, 2, false>();
-        else if (launch_plan.kernel == SparseGqaKernel::CompactLateSoftmax)
+        } else if (launch_plan.kernel == SparseGqaKernel::CompactLateSoftmax) {
             submit.template operator()<32, 2, false, true>();
-        else
+        } else {
             submit.template operator()<32, 2, false>();
+        }
     } else if (plan.instance == SparseGqaInstance::FullPrefix) {
         constexpr auto load = Async ? SparseGqaLoad::InPlace : SparseGqaLoad::Direct;
         constexpr auto kernel =
-            sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load, KvHeads, Ragged>;
+            sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load, Geometry, Ragged>;
         constexpr int bytes =
             (sizeof(SparseGqaStorage<Storage, 64, 4, load>) + 15) / 16 * 16 + 4 * 16 * 256 * 2;
         const int shared = common::prepare_shared<bytes, kernel, true>();
@@ -102,42 +154,27 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
             <<<grid(queries), 64, sizeof(SparseGqaStorage<Storage, 32, 2>), execution.stream()>>>(
                 a);
     }
-    if (plan.merge_node) {
-        if (!plan.partial) {
-            sparse_gqa_merge_kernel<Storage><<<1, 1, 0, execution.stream()>>>(a);
-        } else if (queries >= 256)
-            sparse_gqa_merge_warp_kernel<Storage, 8>
-                <<<queries*((a.query_heads + 7) / 8), 256, 0, execution.stream()>>>(a);
-        else if (queries >= 8)
-            sparse_gqa_merge_warp_kernel<Storage, 4>
-                <<<queries*((a.query_heads + 3) / 4), 128, 0, execution.stream()>>>(a);
-        else
-            sparse_gqa_merge_kernel<Storage>
-                <<<queries * a.query_heads, 128, 0, execution.stream()>>>(a);
-    }
+    launch_merge<Storage>(a, launch_plan.merge, queries, execution.stream());
 }
 
 } // namespace
 
 template <class Arguments>
-void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int kv_heads,
-                                SparseGqaPlan plan, SparseGqaLaunchPlan launch_plan, int queries,
-                                CudaExecutionView execution) {
+void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, HeadCounts heads,
+                                ContextBucket bucket, SparseGqaPlan plan, int queries,
+                                bool vector_cache, CudaExecutionView execution) {
     constexpr bool Ragged = std::is_same_v<Arguments, RaggedSparseGqaArguments>;
-    if constexpr (Ragged) plan.merge_node = plan.partial;
+    const auto launch_plan =
+        select_sparse_gqa_launch(storage, heads, bucket, plan,
+                                 {a.tokens, Ragged ? 1 : a.batch, queries,
+                                  execution.multiprocessor_count(), vector_cache, Ragged});
     const auto dispatch = [&]<KvCacheStorage Storage>() {
-        const auto geometry = [&]<int KvHeads>() {
+        dispatch_head_geometry(heads, [&]<class Geometry> {
             if (launch_plan.vector_cache)
-                launch<Storage, true, KvHeads, Ragged>(a, plan, launch_plan, queries, execution);
+                launch<Storage, true, Geometry, Ragged>(a, plan, launch_plan, queries, execution);
             else
-                launch<Storage, false, KvHeads, Ragged>(a, plan, launch_plan, queries, execution);
-        };
-        if (kv_heads == 1)
-            geometry.template operator()<1>();
-        else if (kv_heads == 4)
-            geometry.template operator()<4>();
-        else
-            geometry.template operator()<2>();
+                launch<Storage, false, Geometry, Ragged>(a, plan, launch_plan, queries, execution);
+        });
     };
     switch (storage) {
     case KvCacheStorage::BFloat16:
@@ -156,14 +193,15 @@ void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int kv_head
         dispatch.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>();
         break;
     default:
-        break;
+        throw std::invalid_argument("qsa_sparse_gqa: unsupported KV storage");
     }
 }
 
-template void launch_sparse_gqa_instance(SparseGqaArguments, KvCacheStorage, int, SparseGqaPlan,
-                                         SparseGqaLaunchPlan, int, CudaExecutionView);
-template void launch_sparse_gqa_instance(RaggedSparseGqaArguments, KvCacheStorage, int,
-                                         SparseGqaPlan, SparseGqaLaunchPlan, int,
+template void launch_sparse_gqa_instance(SparseGqaArguments, KvCacheStorage, HeadCounts,
+                                         ContextBucket, SparseGqaPlan, int, bool,
+                                         CudaExecutionView);
+template void launch_sparse_gqa_instance(RaggedSparseGqaArguments, KvCacheStorage, HeadCounts,
+                                         ContextBucket, SparseGqaPlan, int, bool,
                                          CudaExecutionView);
 
 } // namespace ninfer::ops::detail::qsa

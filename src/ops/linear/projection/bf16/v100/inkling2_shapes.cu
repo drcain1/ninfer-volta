@@ -36,5 +36,6 @@ Bf16Launch select_bf16_n1024_k4096(std::int32_t tokens) { return select_v100_bf1
 Bf16Launch select_bf16_n1024_k1200(std::int32_t tokens) { return select_v100_bf16<1200>(tokens); }
 Bf16Launch select_bf16_n4096_k4096(std::int32_t tokens) { return select_v100_bf16<4096>(tokens); }
 Bf16Launch select_bf16_n2304_k4096(std::int32_t tokens) { return select_v100_bf16<4096>(tokens); }
+Bf16Launch select_bf16_n10240_k2048(std::int32_t tokens) { return select_v100_bf16<2048>(tokens); }
 
 } // namespace ninfer::ops::detail

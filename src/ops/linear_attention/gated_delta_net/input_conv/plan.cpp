@@ -3,6 +3,10 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
 #include <algorithm>
 
+#if NINFER_TARGET_RTX5090
+#    include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/n12288_k2048.h"
+#endif
+
 namespace ninfer::ops::detail::gdn_input {
 
 ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t columns) {
@@ -14,6 +18,11 @@ ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t
 }
 
 ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
+#if NINFER_TARGET_RTX5090
+    if (weights.format == Format::Fp8 &&
+        weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows)
+        return gdn_fp8_n12288_k2048::select_conv_plan(weights.policy, batch);
+#endif
     ConvPlan plan{select_projection_plan(weights, batch.columns())};
     if (NINFER_TARGET_V100 && (weights.format == Format::Fp8 || weights.format == Format::Nvfp4)) {
         if (batch.rows == 1) plan.post = ProjectedConvKernel::TokenParallel;
@@ -49,8 +58,8 @@ std::size_t convolution_capacity(const WeightProfile& weights, Publication publi
     validate_batch_interval(publication, batch, first, last);
     const auto at = [&](std::int32_t tokens) {
         const auto plan = select_conv_plan(weights, {tokens, batch});
-        return workspace_bytes(weights, plan, tokens * batch,
-                               publication == Publication::Snapshot && plan.materialized());
+        return workspace_bytes(weights, plan.projection, tokens * batch,
+                               publication != Publication::Record && plan.materialized());
     };
     std::size_t capacity = 0;
     // Short-window routes are not monotone. Above 16, B=1 always materializes and the

@@ -65,7 +65,7 @@ bool uses_a8(std::int32_t, std::int32_t max_tokens) {
     return max_tokens >= 17;
 }
 
-std::size_t partial_capacity_bytes(std::int32_t max_tokens) {
+std::size_t partial_capacity_bytes(std::int32_t, std::int32_t max_tokens) {
     // Up to three 128-token tiles occupy 168 CTAs and do not need split-K.
     return max_tokens > 384 ? Bulk::kPartialBytes : 0;
 }

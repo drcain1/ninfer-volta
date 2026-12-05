@@ -21,6 +21,22 @@ struct SparseGqaWork {
     int count, complete, size, tiles, splits;
 };
 
+// One descriptor covers eight adjacent queries. Each byte of membership selects
+// the queries that consume the corresponding token of the four-token block.
+struct SparseGqaUnionTile {
+    static constexpr int queries = 8, capacity = 1280;
+    static constexpr int dense = -2, fallback = -1;
+    int count;
+    unsigned live;
+
+    struct Block {
+        int id;
+        unsigned membership;
+    };
+
+    Block blocks[capacity];
+};
+
 struct SparseGqaArguments {
     const __nv_bfloat16 *query, *gate;
     __nv_bfloat16* out;
@@ -34,6 +50,7 @@ struct SparseGqaArguments {
     std::int64_t begin;
     int min_split_tiles = 1;
     bool direct_single  = false;
+    SparseGqaUnionTile* union_tiles = nullptr;
 
     __device__ int table_row(std::int64_t q) const { return table_rows[q / tokens]; }
 
@@ -70,7 +87,7 @@ struct SparseGqaArguments {
 struct RaggedSparseGqaArguments : SparseGqaArguments {
     const int* token_to_seq;
     int window_queries;
-    bool adjacent_splits;
+    bool adjacent_splits = false;
 
     __device__ int table_row(std::int64_t q) const { return table_rows[token_to_seq[q]]; }
 
@@ -90,37 +107,40 @@ template <bool Ragged>
 using SparseGqaInput = std::conditional_t<Ragged, RaggedSparseGqaArguments, SparseGqaArguments>;
 
 // Head geometry stays constant through the contraction and output address calculations.
-template <int KvHeads, bool Ragged = false>
+template <class Geometry, bool Ragged = false>
 struct SparseGqaKernelArguments : SparseGqaInput<Ragged> {
-    static constexpr int kv_heads = KvHeads, query_heads = HeadGeometry<KvHeads>::query_heads,
-                         ratio = HeadGeometry<KvHeads>::ratio;
+    static constexpr int kv_heads    = Geometry::kv_heads;
+    static constexpr int query_heads = Geometry::query_heads;
+    static constexpr int ratio       = Geometry::ratio;
 
-    __device__ static unsigned group_query(unsigned x) { return x / kv_heads; }
+    __device__ static unsigned group_query(unsigned x) { return x / Geometry::kv_heads; }
 
-    __device__ static unsigned group_head(unsigned x) { return x % kv_heads; }
+    __device__ static unsigned group_head(unsigned x) { return x % Geometry::kv_heads; }
 
-    __device__ static unsigned head_query(unsigned x) { return x / query_heads; }
+    __device__ static unsigned head_query(unsigned x) { return x / Geometry::query_heads; }
 
-    __device__ static unsigned head_index(unsigned x) { return x % query_heads; }
+    __device__ static unsigned head_index(unsigned x) { return x % Geometry::query_heads; }
 
     __device__ std::int64_t partial_row(std::int64_t q, int split, int h) const {
         if constexpr (Ragged)
-            return (std::int64_t(split) * this->window_queries + q - this->begin) * query_heads + h;
-        return ((std::int64_t(split) * this->batch * this->tokens + q) * query_heads + h);
+            return (std::int64_t(split) * this->window_queries + q - this->begin) *
+                       Geometry::query_heads +
+                   h;
+        return ((std::int64_t(split) * this->batch * this->tokens + q) * Geometry::query_heads + h);
     }
 };
 
 // Split-minor blocks keep the partitions of one query near each other in a resident wave.
-template <bool Ragged, int KvHeads>
+template <bool Ragged, class Geometry>
 __device__ __forceinline__ unsigned
-sparse_gqa_group_block(const SparseGqaKernelArguments<KvHeads, Ragged>& a, unsigned x) {
+sparse_gqa_group_block(const SparseGqaKernelArguments<Geometry, Ragged>& a, unsigned x) {
     if constexpr (Ragged)
         if (a.adjacent_splits) return x / a.splits;
     return x;
 }
 
-template <bool Ragged, int KvHeads>
-__device__ __forceinline__ int sparse_gqa_split(const SparseGqaKernelArguments<KvHeads, Ragged>& a,
+template <bool Ragged, class Geometry>
+__device__ __forceinline__ int sparse_gqa_split(const SparseGqaKernelArguments<Geometry, Ragged>& a,
                                                 unsigned x, unsigned y) {
     if constexpr (Ragged)
         if (a.adjacent_splits) return x % a.splits;

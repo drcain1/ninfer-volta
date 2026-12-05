@@ -1,4 +1,4 @@
-#include "ops/softmax_attention/qsa/sparse_gqa/plan.h"
+#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/compact_schedule.h"
 #include "core/paged_kv_cache.h"
 
@@ -57,7 +57,8 @@ double partial_merge_rate(KvCacheStorage storage, int kv_heads, std::int64_t que
 
 struct MmaProblem {
     KvCacheStorage storage;
-    int kv_heads, batch, sms;
+    HeadCounts heads;
+    int batch, sms;
     std::int64_t queries;
     bool large, sparse_history;
 };
@@ -71,9 +72,9 @@ struct MmaTileCost {
 MmaTileCost mma_tile_cost(const MmaProblem& p, int rows, bool reuse, bool delay) {
     const bool native  = p.storage == KvCacheStorage::BFloat16;
     const bool fp4     = p.storage == KvCacheStorage::Nvfp4Group16;
-    const int resident = compact_mma_resident_blocks(p.storage, p.kv_heads, rows, reuse, delay);
+    const int resident = compact_mma_resident_blocks(p.storage, p.heads, rows, reuse, delay);
     double tile        = 1.;
-    if (reuse && p.kv_heads == 4) {
+    if (reuse && p.heads.kv == 4) {
         if (p.large)
             tile = fp4 ? 1.31 : 1.46;
         else if (fp4)
@@ -96,7 +97,7 @@ MmaTileCost mma_tile_cost(const MmaProblem& p, int rows, bool reuse, bool delay)
             tile = 2.65;
             break;
         }
-    } else if (p.kv_heads == 2) {
+    } else if (p.heads.kv == 2) {
         if (rows == 16)
             tile = 1.25;
         else if (native && delay)
@@ -104,32 +105,33 @@ MmaTileCost mma_tile_cost(const MmaProblem& p, int rows, bool reuse, bool delay)
         else
             tile = fp4 ? 1.3 : 1.5;
     }
-    const bool native_reuse = native && p.kv_heads == 4 &&
+    const bool native_reuse = native && p.heads.kv == 4 &&
                               p.queries * 8 > std::int64_t(p.sms) * 5 &&
                               p.queries * 12 <= std::int64_t(p.sms) * 10;
     double startup;
     if (native_reuse)
         startup = 2;
-    else if (p.kv_heads == 2)
+    else if (p.heads.kv == 2)
         startup = p.large ? 8 : 3;
     else if (p.large)
         startup = fp4 ? 4 : 8;
     else
         startup = reuse ? 3.5 : 2;
     return {resident, tile, startup,
-            partial_merge_rate(p.storage, p.kv_heads, p.queries, p.batch, p.sms, resident, p.large,
+            partial_merge_rate(p.storage, p.heads.kv, p.queries, p.batch, p.sms, resident, p.large,
                                p.sparse_history),
             native_reuse};
 }
 
-SparseGqaPlan partition_mma(KvCacheStorage storage, int kv_heads, std::int64_t queries, int batch,
-                            std::uint32_t visible, int sms, SparseGqaPlan plan) {
+SparseGqaPlan partition_mma(KvCacheStorage storage, HeadCounts heads, std::int64_t queries,
+                            int batch, std::uint32_t visible, int sms, SparseGqaPlan plan) {
+    const int kv_heads        = heads.kv;
     const bool native         = storage == KvCacheStorage::BFloat16;
     const bool fp4            = storage == KvCacheStorage::Nvfp4Group16;
     const bool sparse_history = visible > kMaxSelectedTokens;
     const auto row_bytes = paged_kv_storage_layout(storage, 256).physical_bytes_per_token_head();
     const bool large = std::uint64_t(visible) * batch * kv_heads * row_bytes > kSplitCacheBytes;
-    const MmaProblem problem{storage, kv_heads, batch, sms, queries, large, sparse_history};
+    const MmaProblem problem{storage, heads, batch, sms, queries, large, sparse_history};
     const int maximum_splits =
         queries > kSplitQueries || (kv_heads == 4 && native && queries >= std::int64_t(sms) * 4) ? 1
         : queries >= std::int64_t(sms) * 4                                                       ? 2
@@ -137,7 +139,7 @@ SparseGqaPlan partition_mma(KvCacheStorage storage, int kv_heads, std::int64_t q
     const int limit = native && kv_heads == 2 && large && queries * 4 > std::int64_t(sms) * 5 ? 1
                       : native && kv_heads == 2 && queries >= 256 ? std::min(maximum_splits, 4)
                                                                   : maximum_splits;
-    double best     = std::numeric_limits<double>::max();
+    double best            = std::numeric_limits<double>::max();
     SparseGqaPlan selected = plan;
     const int first_rows   = kv_heads == 2 ? 16 : plan.key_rows;
     const int last_rows    = kv_heads == 2 ? 32 : plan.key_rows;
@@ -207,22 +209,53 @@ SparseGqaPlan partition_mma(KvCacheStorage storage, int kv_heads, std::int64_t q
     selected.direct_single   = true;
     return selected;
 }
-} // namespace
 
-std::int64_t sparse_gqa_direct_queries(int kv_heads, int) {
-    return kv_heads == 1 ? 256 : kSplitQueries + 1;
+SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::int64_t queries,
+                                     HeadCounts heads, ContextBucket bucket, int sms,
+                                     bool full_prefix) {
+    const auto visible = context_bucket_tokens(bucket);
+    const bool prefix  = visible <= kMaxSelectedTokens;
+    const bool native  = storage == KvCacheStorage::BFloat16;
+    const int packet   = native && queries <= 1024 ? 4 : 8;
+    if (full_prefix && prefix && tokens >= packet && queries >= 32) {
+        const int rows   = packet == 4 ? 32 : 64;
+        const int splits = !native && queries < 256 ? int((256 + queries - 1) / queries) : 1;
+        return {rows, splits, SparseGqaInstance::FullPrefix, splits > 1};
+    }
+    const int rows = queries <= 16 ? (native ? 16 : 32) : (queries >= 64 ? 64 : 32);
+    const bool reuse = native && rows != 16;
+    const int resident = compact_mma_resident_blocks(storage, heads, rows, reuse, rows == 32);
+    const auto slots   = std::int64_t(resident) * sms;
+    const int tiles    = (int(std::min(visible, kMaxSelectedTokens)) + rows - 1) / rows;
+    const int limit    = queries > kSplitQueries ? 1 : queries >= std::int64_t(sms) * 4 ? 2 : 64;
+    SparseGqaPlan selected{rows, 1, SparseGqaInstance::Mma, false};
+    double best = std::numeric_limits<double>::max();
+    for (int splits = 1; splits <= std::min(limit, tiles); ++splits) {
+        const auto blocks  = queries * heads.kv * splits;
+        const auto waves   = (blocks + slots - 1) / slots;
+        const double merge = splits > 1 ? 3. + 0.8 * double(queries) * splits / sms : 0.;
+        const double cost  = waves * (2. + ((tiles + splits - 1) / splits) * 1.5) + merge;
+        if (cost >= best) continue;
+        best             = cost;
+        selected.splits  = splits;
+        selected.partial = splits > 1;
+    }
+    selected.min_split_tiles = queries >= 128 ? 4 : 1;
+    selected.direct_single   = true;
+    selected.reuse_buffer    = reuse;
+    return selected;
 }
 
-namespace {
-SparseGqaPlan select_plan(KvCacheStorage storage, std::int64_t queries, int batch, int kv_heads,
+SparseGqaPlan select_plan(KvCacheStorage storage, std::int64_t queries, int batch, HeadCounts heads,
                           ContextBucket bucket, int sms) {
+    const int kv_heads = heads.kv;
     const auto visible = context_bucket_tokens(bucket);
     const bool prefix  = visible <= kMaxSelectedTokens;
     const bool native  = storage == KvCacheStorage::BFloat16;
     if (kv_heads == 4) {
         if (!prefix) {
             const int rows = queries <= 8 ? 64 : native ? 32 : 16;
-            return partition_mma(storage, kv_heads, queries, batch, visible, sms,
+            return partition_mma(storage, heads, queries, batch, visible, sms,
                                  {rows, 1, SparseGqaInstance::Mma, false});
         }
         constexpr int rows = 64, packet = rows / 16;
@@ -244,7 +277,7 @@ SparseGqaPlan select_plan(KvCacheStorage storage, std::int64_t queries, int batc
         return {rows, splits, SparseGqaInstance::FullPrefix, splits > 1};
     }
     if (kv_heads == 1) {
-        if (queries >= sparse_gqa_direct_queries(kv_heads, sms))
+        if (queries >= sparse_gqa_direct_queries(heads, sms))
             return {prefix ? 64 : 32, 1,
                     prefix ? SparseGqaInstance::FullPrefix : SparseGqaInstance::Mma, false};
         const auto target =
@@ -263,55 +296,32 @@ SparseGqaPlan select_plan(KvCacheStorage storage, std::int64_t queries, int batc
         plan.direct_single = true;
         return plan;
     }
-    auto plan = partition_mma(storage, kv_heads, queries, batch, visible, sms,
+    auto plan = partition_mma(storage, heads, queries, batch, visible, sms,
                               {32, 1, SparseGqaInstance::Mma, false});
     if (native && !prefix && queries <= 16 && plan.partial)
         plan.natural_splits = native_natural_partitions(queries);
     return plan;
 }
-} // namespace
 
-SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch, int kv_heads,
-                                     ContextBucket bucket, int sms) {
-    const auto queries = std::int64_t(tokens) * batch;
-    auto plan          = select_plan(storage, queries, batch, kv_heads, bucket, sms);
-    const auto direct_queries = kv_heads == 4 && storage == KvCacheStorage::BFloat16
-                                    ? std::int64_t(sms) * 4
-                                    : sparse_gqa_direct_queries(kv_heads, sms);
-    plan.merge_node           = queries < direct_queries;
-    return plan;
-}
-
-int sparse_gqa_long_direct_tokens(ContextBucket bucket) {
-    return bucket == ContextBucket::K2 ? 0 : 1024;
-}
-
-SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, int kv_heads,
-                                                 ContextBucket bucket, bool peeled_run) {
-    if (bucket == ContextBucket::K2) return {kSparseGqaSlab};
-    if (kv_heads == 1) return {kSparseGqaSlab};
-    if (storage == KvCacheStorage::BFloat16) {
-        return {64, kv_heads == 4 && !peeled_run ? 256 : 128};
-    }
-    if (kv_heads == 2 && storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) return {256};
-    return {128};
-}
-
-SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int width, int, int,
-                                                   int kv_heads, ContextBucket bucket, int sms) {
-    return select_sparse_gqa_plan(storage, width, 1, kv_heads, bucket, sms);
-}
-
-SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, int kv_heads, ContextBucket,
-                                             SparseGqaPlan plan, int queries, int, int sms,
-                                             bool vector_cache) {
+SparseGqaLaunchPlan select_producer(KvCacheStorage storage, HeadCounts heads, SparseGqaPlan plan,
+                                    SparseGqaLaunchShape shape) {
+    const auto [tokens, batch, queries, sms, vector_cache, ragged] = shape;
     const bool native = storage == KvCacheStorage::BFloat16;
+    if (heads == HeadCounts{16, 2}) {
+        const bool delay = plan.instance == SparseGqaInstance::Mma && plan.key_rows == 32;
+        return {plan.reuse_buffer ? SparseGqaLoad::Reused
+                : native          ? SparseGqaLoad::Direct
+                                  : SparseGqaLoad::Aliased,
+                vector_cache, plan.splits,
+                delay ? SparseGqaKernel::CompactLateSoftmax : SparseGqaKernel::Compact};
+    }
+    const int kv_heads = heads.kv;
     if (kv_heads == 2) {
         const bool natural = !vector_cache && plan.natural_splits > 0;
         return {native || plan.reuse_buffer ? SparseGqaLoad::Reused : SparseGqaLoad::Aliased,
                 vector_cache, natural ? plan.natural_splits : plan.splits,
                 natural || plan.delay_softmax ? SparseGqaKernel::CompactLateSoftmax
-                                              : SparseGqaKernel::Sequence};
+                                              : SparseGqaKernel::Compact};
     }
     if (kv_heads == 4) {
         const auto load = native ? (plan.instance == SparseGqaInstance::FullPrefix && queries <= 8
@@ -319,7 +329,11 @@ SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, int kv_head
                                         : SparseGqaLoad::Reused)
                           : plan.reuse_buffer ? SparseGqaLoad::Reused
                                               : SparseGqaLoad::Aliased;
-        return {load, vector_cache, plan.splits};
+        const bool warp_addresses = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
+                                    vector_cache && plan.key_rows == 16 && queries >= 16 &&
+                                    queries <= 128 && load == SparseGqaLoad::Aliased;
+        return {load, vector_cache, plan.splits,
+                warp_addresses ? SparseGqaKernel::CompactWarpAddresses : SparseGqaKernel::Compact};
     }
     if (native || !vector_cache) return {SparseGqaLoad::Direct, vector_cache, plan.splits};
     if (plan.instance == SparseGqaInstance::FullPrefix)
@@ -329,6 +343,73 @@ SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, int kv_head
     const auto wave2   = std::int64_t(2) * sms;
     const bool inplace = (blocks + wave3 - 1) / wave3 < (blocks + wave2 - 1) / wave2;
     return {inplace ? SparseGqaLoad::InPlace : SparseGqaLoad::Staged, true, plan.splits};
+}
+
+SparseGqaMerge select_merge(SparseGqaPlan plan, SparseGqaLaunchShape shape) {
+    if (!(shape.ragged ? plan.partial : plan.merge_node)) return SparseGqaMerge::None;
+    if (!plan.partial) return SparseGqaMerge::Empty;
+    if (shape.queries >= 256) return SparseGqaMerge::Warp8;
+    return shape.queries >= 8 ? SparseGqaMerge::Warp4 : SparseGqaMerge::Block;
+}
+} // namespace
+
+std::int64_t sparse_gqa_direct_queries(HeadCounts heads, int) {
+    return heads.kv == 1 ? 256 : kSplitQueries + 1;
+}
+
+SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch,
+                                     HeadCounts heads, ContextBucket bucket, int sms) {
+    const auto queries = std::int64_t(tokens) * batch;
+    auto plan          = heads == HeadCounts{16, 2}
+                             ? select_eight_head_plan(storage, tokens, queries, heads, bucket, sms, true)
+                             : select_plan(storage, queries, batch, heads, bucket, sms);
+    const auto direct_queries = heads.kv == 4 && storage == KvCacheStorage::BFloat16
+                                    ? std::int64_t(sms) * 4
+                                    : sparse_gqa_direct_queries(heads, sms);
+    plan.merge_node           = queries < direct_queries;
+    return plan;
+}
+
+int sparse_gqa_long_direct_tokens(ContextBucket bucket) {
+    return bucket == ContextBucket::K2 ? 0 : 1024;
+}
+
+SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts heads,
+                                                 ContextBucket bucket, bool peeled_run) {
+    if (bucket == ContextBucket::K2) return {kSparseGqaSlab};
+    if (heads == HeadCounts{16, 2}) return {128, 256, 0};
+    if (heads.kv == 1) return {kSparseGqaSlab};
+    if (storage == KvCacheStorage::BFloat16) {
+        return {64, heads.kv == 4 && !peeled_run ? 256 : 128};
+    }
+    if (heads.kv == 2 && storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0) return {256};
+    return {128};
+}
+
+SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int width, int, int,
+                                                   HeadCounts heads, ContextBucket bucket,
+                                                   int sms) {
+    if (heads == HeadCounts{16, 2})
+        return select_eight_head_plan(storage, width, width, heads, bucket, sms, false);
+    return select_sparse_gqa_plan(storage, width, 1, heads, bucket, sms);
+}
+
+SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts heads,
+                                             ContextBucket bucket, SparseGqaPlan plan,
+                                             SparseGqaLaunchShape shape) {
+    auto launch            = select_producer(storage, heads, plan, shape);
+    launch.merge           = select_merge(plan, shape);
+    launch.adjacent_splits = shape.ragged && bucket > ContextBucket::K2 && launch.splits > 1;
+    return launch;
+}
+
+std::uint64_t sparse_gqa_launch_signature(KvCacheStorage storage, HeadCounts heads,
+                                          ContextBucket bucket, SparseGqaPlan plan,
+                                          SparseGqaLaunchShape shape) {
+    const auto launch = select_sparse_gqa_launch(storage, heads, bucket, plan, shape);
+    return std::uint64_t(launch.splits) | (std::uint64_t(launch.load) << 32) |
+           (std::uint64_t(launch.kernel) << 40) | (std::uint64_t(launch.vector_cache) << 48) |
+           (std::uint64_t(launch.merge) << 49) | (std::uint64_t(launch.adjacent_splits) << 56);
 }
 
 } // namespace ninfer::ops::detail::qsa
