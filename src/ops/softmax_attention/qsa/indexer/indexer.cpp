@@ -117,7 +117,9 @@ void indexer(const Tensor& query, const ConstQsaIndexCacheView& cache, const Qsa
     }
     detail::qsa::launch_indexer(
         query, cache, batch, plan, scratch, out, execution,
-        ragged && (NINFER_TARGET_RTX5090 || ragged->num_seqs() > 1) ? ragged : nullptr);
+        ragged && (NINFER_TARGET_RTX5090 || NINFER_TARGET_V100 || ragged->num_seqs() > 1)
+            ? ragged
+            : nullptr);
 }
 } // namespace
 

@@ -20,7 +20,8 @@ using namespace ninfer::test::qsa::indexer;
 using ops::ContextBucket;
 
 namespace {
-constexpr auto last_bucket = NINFER_TARGET_RTX5090 ? ContextBucket::M1 : ContextBucket::K256;
+constexpr auto last_bucket =
+    (NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) ? ContextBucket::M1 : ContextBucket::K256;
 // Fixed score-error criterion over represented inputs: 128-term dot products, ReLU and
 // the four-head sum. Every implementation uses this same ranking-error budget.
 constexpr double kU          = 0x1p-24;
@@ -379,7 +380,7 @@ int flat_graph_patch(DeviceContext& device, int T, int B) {
         ContextBucket::K2,   ContextBucket::K8,   ContextBucket::K16,
         ContextBucket::K64,  ContextBucket::K256, ContextBucket::K16,
         ContextBucket::K2,   ContextBucket::K32,  ContextBucket::K128,
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
         ContextBucket::K512, ContextBucket::M1,   ContextBucket::K8,
 #endif
     };
@@ -701,7 +702,7 @@ int main(int argc, char** argv) {
         }
     }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     suite.add("qsa_indexer/flat_graph_patch_64",
               [] { return flat_graph_patch(cuda_environment().context, 64, 1); },
               {{"execution", "graph"}});

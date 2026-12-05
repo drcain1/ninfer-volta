@@ -10,6 +10,37 @@
 namespace ninfer::ops::detail::qsa {
 namespace {
 
+template <bool Vector, class Arguments>
+__global__ __launch_bounds__(256) void indexer_mma_partition_v100(const __grid_constant__ Arguments a,
+                                                                  int first_part) {
+    constexpr int Tile = 4;
+    extern __shared__ __align__(16) __nv_bfloat16 pipe[];
+    auto* scores =
+        reinterpret_cast<float*>(pipe + 2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim);
+    const int task    = blockIdx.x;
+    const int per_row = (a.width + Tile - 1) / Tile;
+    const int groups = per_row * a.batch, group = task % groups;
+    const int start = group % per_row * Tile, b = group / per_row;
+    const int part = first_part + task / groups, first = part * kIndexerPartition;
+    indexer_score_tile<Tile, Vector, 256>(
+        a, b, start, first, first + kIndexerPartition, kIndexerStageKeys<kIndexHeadDim>, pipe,
+        [&](int slot, int g, float value) {
+            scores[(slot - (b * a.width + start)) * kIndexerPartition + g - first] = value;
+        });
+    __syncthreads();
+    auto& radix = *reinterpret_cast<Top512Storage<8, 8>*>(pipe);
+    for (int t = start; t < min(start + Tile, a.width); ++t) {
+        const int slot = b * a.width + t, visible = a.visible(slot);
+        const int count = min(kIndexerPartition, visible - first);
+        if (visible <= kIndexerSelected || count <= 0) continue;
+        std::uint64_t keys[kIndexerPartition / 256];
+        auto* row = scores + (t - start) * kIndexerPartition;
+        indexer_load_score_keys<kIndexerPartition>(keys, row, first, count);
+        indexer_store_partition<kIndexerPartition>(a, slot, part, visible, keys, radix);
+        __syncthreads();
+    }
+}
+
 template <int Tile, bool Vector, class Arguments>
 void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
     constexpr int threads = Tile > 16 ? Tile * 8 : 128;
@@ -38,6 +69,20 @@ void launch_merge(Arguments a, cudaStream_t stream) {
 template <bool Vector, class Arguments>
 void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan window,
                            cudaStream_t stream) {
+    if (plan.partition_scores_on_chip) {
+        constexpr auto kernel = indexer_mma_partition_v100<Vector, Arguments>;
+        constexpr int bytes =
+            4 * kIndexerPartition * sizeof(float) +
+            2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim * sizeof(__nv_bfloat16);
+        const int shared = common::prepare_shared<bytes, kernel, true>();
+        const int splits = plan.patch_nodes ? 2 : 1;
+        for (int split = 0; split < splits; ++split) {
+            const int first_part = split * a.partitions / splits;
+            kernel<<<window.score_workers / splits, 256, shared, stream>>>(a, first_part);
+        }
+        launch_merge(a, stream);
+        return;
+    }
     if (window.score == IndexerScore::Simt16) {
         indexer_score_simt_kernel<Vector>
             <<<window.score_workers, kIndexerSimtThreads, 0, stream>>>(a);

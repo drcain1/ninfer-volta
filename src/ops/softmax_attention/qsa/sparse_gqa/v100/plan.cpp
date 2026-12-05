@@ -278,8 +278,7 @@ SparseGqaPlan select_plan(KvCacheStorage storage, std::int64_t queries, int batc
     }
     if (kv_heads == 1) {
         if (queries >= sparse_gqa_direct_queries(heads, sms))
-            return {prefix ? 64 : 32, 1,
-                    prefix ? SparseGqaInstance::FullPrefix : SparseGqaInstance::Mma, false};
+            return {32, 1, SparseGqaInstance::Mma, false};
         const auto target =
             std::max<std::int64_t>(1, (std::int64_t(sms) * 3 / 4 + queries - 1) / queries);
         int splits = 1;

@@ -15,7 +15,7 @@ namespace ninfer::ops::detail::qsa {
 inline constexpr int kIndexerPartition = 4096;
 
 inline constexpr auto kIndexerLastBucket =
-    NINFER_TARGET_RTX5090 ? ContextBucket::M1 : ContextBucket::K256;
+    (NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) ? ContextBucket::M1 : ContextBucket::K256;
 
 struct IndexerPlan {
     int window_tokens, window_queries, columns, partitions;

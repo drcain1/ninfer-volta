@@ -109,7 +109,7 @@ PreparePlan select_prepare_plan(const PrepareArguments& args, float theta, int q
     bool token_major =
         !queries || (NINFER_TARGET_SPARK ? args.kv_heads == 2 || columns < 256 || columns > 1024
                                          : columns <= 320);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     if (args.kv_heads == 4) token_major = columns <= 256;
 #endif
     const bool bounded_phase = theta >= 1;
@@ -125,7 +125,8 @@ template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int Que
 void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
     const auto launch = [&]<bool TokenMajor, int Warps = 4>() {
         constexpr int groups      = PrepareGeometry<QueryHeads, KvHeads, Warps>::groups;
-        constexpr bool vector_kv  = KvHeads == 4 || (NINFER_TARGET_RTX5090 && KvHeads == 2);
+        constexpr bool vector_kv =
+            KvHeads == 4 || ((NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) && KvHeads == 2);
         constexpr int token_limit = TokenMajor ? INT_MAX / groups : INT_MAX;
         for (std::int64_t row = 0; row < args.batch; row += 65535) {
             for (std::int64_t token = 0; token < args.tokens; token += token_limit) {
@@ -197,7 +198,7 @@ void dispatch(const PrepareInput<Ragged>& args, PreparePlan plan, int query_head
         });
     } else if (args.kv_heads == 1) {
         dispatch_geometry<Storage, 0, 1, Ragged>(args, plan, stream);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     } else if (args.kv_heads == 4) {
         dispatch_geometry<Storage, 0, 4, Ragged>(args, plan, stream);
 #endif

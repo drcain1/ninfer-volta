@@ -64,7 +64,8 @@ __global__ void sparse_gqa_merge_kernel(SparseGqaKernelArguments<Geometry, Ragge
     __shared__ float weights[64], denominator;
     // A small partial set needs one warp, including the FP32 inverse value basis.
     // Preserve the four-warp load parallelism for large one-query reductions.
-    if constexpr (NINFER_TARGET_RTX5090 && (Geometry::kv_heads == 2 || Geometry::kv_heads == 4)) {
+    if constexpr ((NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) &&
+                  (Geometry::kv_heads == 2 || Geometry::kv_heads == 4)) {
         if (work.splits <= 16) {
             if (threadIdx.x < 32) sparse_gqa_merge_row<Storage>(a, q, h, work, weights);
             return;

@@ -16,7 +16,7 @@ struct HeadCounts {
 inline constexpr std::array kRegisteredHeadCounts{
     HeadCounts{12, 1},
     HeadCounts{24, 2},
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     HeadCounts{24, 4},
     HeadCounts{16, 2},
 #endif

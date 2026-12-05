@@ -318,7 +318,7 @@ int ragged_capacity() {
     const std::array head_counts{
         std::pair{12, 1},
         std::pair{24, 2},
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
         std::pair{24, 4},
         std::pair{16, 2},
 #endif
@@ -372,7 +372,7 @@ int ragged_capacity() {
                                 storage, 24, 2, bucket, witness, witness, 2, 2, sms);
     failures +=
         ragged_sparse(storage, {witness / 2, witness - witness / 2}, 2, true, true, false, bucket);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     const int window =
         ops::detail::qsa::sparse_gqa_packed_windows(storage, {24, 2}, bucket).short_width;
     failures += ragged_sparse(storage, {window / 2, window / 2 + 3}, 2, true, true, false, bucket);
@@ -389,7 +389,7 @@ int peeled_capacity() {
     // cutoff straddle, a bounded-window remainder, and the absence of an
     // unpeeled partition when both segments cannot fit below the cutoff.
     for (const int kh : {2, 4}) {
-        if (!NINFER_TARGET_RTX5090 && kh == 4) continue;
+        if (!(NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) && kh == 4) continue;
         for (const int sms : {48, 170}) {
             for (const int n : {cutoff - 1, cutoff + 1, cutoff + 129, 2 * cutoff + 3, 4096}) {
                 std::size_t peak = 0;
@@ -419,7 +419,7 @@ int peeled_capacity() {
         }
     failures += peak != ops::qsa_sparse_gqa_ragged_workspace_capacity_bytes(storage, 24, 2, bucket,
                                                                             n, n, 3, 3, sms);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     for (int n : {511, 1024, 1025, 2046, 2049, 4096}) {
         std::size_t peak = 0;
         for (int i = 1; i < n; ++i) {
@@ -1149,7 +1149,7 @@ void add_local_cases(OpSuite& suite, KvCacheStorage storage) {
     });
 }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 void add_four_head_cases(OpSuite& suite) {
     constexpr auto storage = KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
     const auto add         = [&](int t, int b, int history, bool padded = false, int cap = 512,
@@ -1280,7 +1280,7 @@ int main(int argc, char** argv) {
              {"suite", "concurrency"}});
         add_cases(suite, storage);
         add_local_cases(suite, storage);
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
         const auto label = std::string("sparse_gqa_h16_2/") + kv_cache_storage_name(storage);
         if (storage == KvCacheStorage::Nvfp4Group16)
             suite.add(label + "/ragged/window_remainder",
@@ -1397,7 +1397,8 @@ int main(int argc, char** argv) {
               [] { return peeled_sparse({1024, 63}, 2, false); }, {{"format", "bf16"}});
     suite.add("sparse_gqa/ragged/peeled_wide_short_run",
               [] {
-                  return peeled_sparse({3584, 128, 128, 128, 128}, NINFER_TARGET_RTX5090 ? 4 : 2,
+                  return peeled_sparse({3584, 128, 128, 128, 128},
+                                       (NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) ? 4 : 2,
                                        false);
               },
               {{"format", "bf16"}});
@@ -1410,7 +1411,7 @@ int main(int argc, char** argv) {
                                        2, false, false, true);
               },
               {{"format", "fp8"}, {"execution", "graph"}});
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     suite.add("sparse_gqa/ragged/24_4_packets",
               [] {
                   return ragged_sparse(KvCacheStorage::Fp8KeyNvfp4Value, {5, 5, 7, 9}, 4, true,
@@ -1431,7 +1432,7 @@ int main(int argc, char** argv) {
         "sparse_gqa/bf16/bucket_graph_patch",
         [] { return graph_patch(cuda_environment().context, KvCacheStorage::BFloat16, 2, true); },
         {{"format", "bf16"}, {"execution", "graph"}});
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     suite.add("sparse_gqa_h24_4/fp8/bucket_graph_patch",
               [] {
                   return graph_patch(cuda_environment().context,

@@ -4,7 +4,7 @@
 
 namespace ninfer::test::hc {
 void add_fp8_mix_cases(OpSuite& suite) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     namespace f = mix::fp8;
     using enum ops::LinearPolicy;
 
@@ -15,7 +15,11 @@ void add_fp8_mix_cases(OpSuite& suite) {
         bool mixed = false;
     };
 
-    for (const auto [width, rank] : {std::pair{5120, 640}, std::pair{2048, 256}}) {
+    for (const auto [width, rank] : {
+#if NINFER_TARGET_RTX5090
+             std::pair{5120, 640},
+#endif
+             std::pair{2048, 256}}) {
         const auto geometry = "/fp8/h" + std::to_string(width);
         for (auto pattern :
              {f::Pattern::Dense, f::Pattern::Mapping, f::Pattern::Saturation, f::Pattern::Zero}) {

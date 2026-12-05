@@ -133,8 +133,12 @@ void volta_linear_projection(const Tensor& x, const Weight& w, std::span<const T
         return project_outputs<3>(x, w, outputs, scratch, stream);
     case 4:
         return project_outputs<4>(x, w, outputs, scratch, stream);
+    case 5:
+        return project_outputs<5>(x, w, outputs, scratch, stream);
+    case 6:
+        return project_outputs<6>(x, w, outputs, scratch, stream);
     default:
-        throw std::invalid_argument("Volta projection requires one to four output segments");
+        throw std::invalid_argument("Volta projection requires one to six output segments");
     }
 }
 

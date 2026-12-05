@@ -23,7 +23,7 @@ std::vector<float> normalized_words(const Reference& norm) {
     return z;
 }
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 struct FusedCase {
     int m;
     bool unit, final, alias;
@@ -104,10 +104,15 @@ int fp8_case(mix::fp8::Weights& weights, const Fixture& catalog, const Reference
 } // namespace
 
 void add_combine_mix_cases(OpSuite& suite) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     using namespace mix::fp8;
     using enum ops::LinearPolicy;
-    for (int width : {2048, 5120}) {
+    for (int width : {2048
+#if NINFER_TARGET_RTX5090
+                      ,
+                      5120
+#endif
+         }) {
         const std::vector<int> extent =
             width == 5120 ? std::vector<int>{3, 33}
                           : std::vector<int>{1,  2,  3,   4,   5,   6,   8,   9,    16,   32,

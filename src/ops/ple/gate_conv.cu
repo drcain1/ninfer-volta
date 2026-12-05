@@ -10,12 +10,7 @@
 namespace ninfer::ops::detail::ple {
 namespace {
 bool small_window(int tokens, int batch) {
-#if NINFER_TARGET_V100
-    (void)batch;
-    return tokens == 1;
-#else
     return std::int64_t(tokens) * batch <= 8;
-#endif
 }
 
 struct GateConvWorkspace {
@@ -54,16 +49,98 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
     constexpr int items    = (H + kGateConvBlock * Width - 1) / (kGateConvBlock * Width);
     constexpr int channels = H * kStreams;
     using Vec              = common::Bf16Vector<Width>;
+#if NINFER_TARGET_V100
+    __shared__ __align__(16) __nv_bfloat16 recent[Cluster * H];
+    __shared__ float sums[kGateConvBlock / 32], inverse;
+
+    const int s     = blockIdx.x;
+    const int b     = blockIdx.y;
+    const auto& g   = a.gate;
+    const int count = g.valid[b];
+
+    const bool update   = a.after && (!a.live || a.live[b]);
+    const auto* history = count || update ? a.history + a.source[b] / 2 + s * H : nullptr;
+    const auto column   = [&](int pos) -> const __nv_bfloat16* {
+        if (pos < 0) return history + (pos + kHistory) * channels;
+        return recent + pos * H;
+    };
+
+    for (int t = 0; t < g.tokens; ++t) {
+        const auto base = (std::int64_t(b) * g.tokens + t) * channels + s * H;
+        Vec gated[items], values[items]{};
+        float yy = 0.f;
+        if (t < count) {
+            gate_column<H, kGateConvBlock, Width>(g, b, t, s, base, [&](int i, int d, Vec u, Vec n) {
+                gated[i] = u;
+                n.store(recent + t * H + d);
+                if (g.records)
+                    n.store(g.records + b * g.record_batch +
+                            (std::int64_t(g.offsets[b]) + t) * g.record_token + s * H + d);
+            });
+#pragma unroll
+            for (int i = 0; i < items; ++i) {
+                const int d = (threadIdx.x + i * kGateConvBlock) * Width;
+                if (d >= H) continue;
+                float conv[Width]{};
+#pragma unroll
+                for (int tap = 0; tap < 4; ++tap) {
+                    const auto n = Vec::load(column(t - kHistory + 3 * tap) + d);
+                    const auto w = Vec::load(a.kernel + tap * channels + s * H + d);
+#pragma unroll
+                    for (int j = 0; j < Width; ++j)
+                        conv[j] = fmaf(__bfloat162float(w.word[j]), __bfloat162float(n.word[j]),
+                                       conv[j]);
+                }
+                const auto h = Vec::load(g.residual + base + d);
+#pragma unroll
+                for (int j = 0; j < Width; ++j) {
+                    values[i].word[j] = __float2bfloat16_rn(__bfloat162float(h.word[j]) +
+                                                             __bfloat162float(gated[i].word[j]) +
+                                                             common::silu(conv[j]));
+                    const float y = __bfloat162float(values[i].word[j]);
+                    yy            = fmaf(y, y, yy);
+                }
+            }
+            if (a.normalized) {
+                yy = common::block_reduce_sum<kGateConvBlock>(yy, sums);
+                if (threadIdx.x == 0) inverse = rsqrtf(yy / H + a.epsilon);
+                __syncthreads();
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < items; ++i) {
+            const int d = (threadIdx.x + i * kGateConvBlock) * Width;
+            if (d >= H) continue;
+            values[i].store(a.updated + base + d);
+            if (a.normalized) {
+                Vec z{};
+                if (t < count) {
+                    const auto w = Vec::load(a.weight + s * H + d);
+#pragma unroll
+                    for (int j = 0; j < Width; ++j)
+                        z.word[j] =
+                            __float2bfloat16_rn(__bfloat162float(values[i].word[j]) * inverse *
+                                                (1.f + __bfloat162float(w.word[j])));
+                }
+                z.store(a.normalized + base + d);
+            }
+        }
+        if constexpr (Cluster > 1) __syncthreads();
+    }
+
+    auto* after = update ? a.after + a.destination[b] / 2 + s * H : nullptr;
+    if (update) {
+        // Each lane shifts its own features in ascending order for an aliased history.
+        for (int j = 0; j < kHistory; ++j)
+            for (int d = threadIdx.x * Width; d < H; d += kGateConvBlock * Width)
+                Vec::load(column(count - kHistory + j) + d).store(after + j * channels + d);
+    }
+#else
     __shared__ __align__(16) __nv_bfloat16 recent[H];
     __shared__ float sums[kGateConvBlock / 32], inverse;
 
-#if !NINFER_TARGET_V100
     const auto cluster = cooperative_groups::this_cluster();
     const int t        = Cluster == 1 ? 0 : cluster.block_rank();
-#else
-    static_assert(Cluster == 1, "Volta does not support thread block clusters");
-    const int t        = 0;
-#endif
     const int s = blockIdx.x / Cluster, b = blockIdx.y;
     const auto& g   = a.gate;
     const int count = g.valid[b];
@@ -79,19 +156,15 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
                         (std::int64_t(g.offsets[b]) + t) * g.record_token + s * H + d);
         });
     }
-#if !NINFER_TARGET_V100
     if constexpr (Cluster > 1) cluster.sync();
-#endif
 
     const bool update   = a.after && (!a.live || a.live[b]);
     const auto* history = count || update ? a.history + a.source[b] / 2 + s * H : nullptr;
     const auto column   = [&](int pos) -> const __nv_bfloat16* {
         if (pos < 0) return history + (pos + kHistory) * channels;
-#if !NINFER_TARGET_V100
         if constexpr (Cluster > 1) {
             if (pos != t) return cluster.map_shared_rank(recent, pos);
         }
-#endif
         return recent;
     };
 
@@ -157,7 +230,6 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
                     Vec::load(column(count - kHistory + j) + d).store(after + j * channels + d);
         }
     } else {
-#if !NINFER_TARGET_V100
         constexpr int columns_per_cta = (kHistory + Cluster - 1) / Cluster;
         Vec tail[columns_per_cta][items];
         if (update) {
@@ -188,18 +260,22 @@ __launch_bounds__(kGateConvBlock) void gate_conv_kernel(const __grid_constant__ 
                 }
             }
         }
-#endif
     }
+#endif
 }
 
 template <int H, int Width, int Cluster>
 void launch_window(const FusedArguments& a, cudaStream_t stream) {
+#if NINFER_TARGET_V100
+    const dim3 grid(kStreams, a.gate.batch);
+    gate_conv_kernel<H, Width, Cluster><<<grid, kGateConvBlock, 0, stream>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+#else
     const dim3 grid(Cluster * kStreams, a.gate.batch);
     if constexpr (Cluster == 1) {
         gate_conv_kernel<H, Width, 1><<<grid, kGateConvBlock, 0, stream>>>(a);
         CUDA_CHECK(cudaGetLastError());
     } else {
-#if !NINFER_TARGET_V100
         cudaLaunchAttribute attr{};
         attr.id             = cudaLaunchAttributeClusterDimension;
         attr.val.clusterDim = {Cluster, 1, 1};
@@ -210,8 +286,8 @@ void launch_window(const FusedArguments& a, cudaStream_t stream) {
         config.attrs    = &attr;
         config.numAttrs = 1;
         CUDA_CHECK(cudaLaunchKernelEx(&config, gate_conv_kernel<H, Width, Cluster>, a));
-#endif
     }
+#endif
 }
 
 template <int H>
@@ -223,13 +299,9 @@ void launch_fused(const FusedArguments& a, bool wide, cudaStream_t stream) {
             launch_window<H, 1, Cluster>(a, stream);
     };
     if (a.gate.tokens == 1) return launch.template operator()<1>();
-#if !NINFER_TARGET_V100
     if (a.gate.tokens == 2) return launch.template operator()<2>();
     if (a.gate.tokens <= 4) return launch.template operator()<4>();
     launch.template operator()<8>();
-#else
-    throw std::logic_error("PLE fused gate_conv requires tokens == 1 on V100");
-#endif
 }
 } // namespace
 } // namespace ninfer::ops::detail::ple

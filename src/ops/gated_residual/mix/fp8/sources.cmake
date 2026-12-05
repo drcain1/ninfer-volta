@@ -1,4 +1,8 @@
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/mix.cpp")
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops_non_rdc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/v100/h2048.cu")
+endif()
 if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/rtx5090/dispatch.cpp"

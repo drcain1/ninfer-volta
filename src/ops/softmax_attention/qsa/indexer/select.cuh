@@ -3,7 +3,7 @@
 #include "ops/softmax_attention/qsa/indexer/plan.h"
 #include "ops/softmax_attention/qsa/indexer/work_map.cuh"
 #include "ops/softmax_attention/kernels/topk_512.cuh"
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
 #    include "ops/softmax_attention/qsa/indexer/rtx5090/radix.cuh"
 #endif
 
@@ -57,7 +57,7 @@ __device__ __forceinline__ void indexer_load_score_keys(std::uint64_t (&keys)[Pa
                                                         const float* scores, int first, int count) {
     // The short-partition store consumes the first count entries in striped order.
     // For radix selection, key membership is independent of register ordering.
-    if (NINFER_TARGET_RTX5090 && count > kIndexerSelected) {
+    if ((NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) && count > kIndexerSelected) {
 #pragma unroll
         for (int j = 0; j < Partition / 256; j += 4) {
             const int i = 256 * j + 4 * threadIdx.x;
@@ -83,7 +83,7 @@ __device__ __forceinline__ void indexer_load_score_keys(std::uint64_t (&keys)[Pa
 template <bool ScoreArray, int Items, int Bits, int Copies, class Store>
 __device__ void indexer_select_keys(std::uint64_t (&keys)[Items], int count,
                                     Top512Storage<Bits, Copies>& radix, Store store) {
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     if constexpr (ScoreArray) {
         indexer_select_top512(keys, count, radix, store);
         return;

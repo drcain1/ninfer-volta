@@ -7,7 +7,7 @@
 #include <string>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
-#if !NINFER_TARGET_RTX5090
+#if !NINFER_TARGET_RTX5090 && !NINFER_TARGET_V100
 const Implementation& implementation(LinearProfile, LinearProfile) {
     throw std::invalid_argument("hc_mix FP8: unsupported backend");
 }

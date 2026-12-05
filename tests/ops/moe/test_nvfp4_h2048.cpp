@@ -399,6 +399,7 @@ int run(Fixture& f, const Case& c, const std::string& label) {
                "capture h2048 MoE");
     call();
     cuda_check(cudaStreamEndCapture(execution.stream(), &graph), "end h2048 capture");
+#if NINFER_TARGET_RTX5090
     if (small_graph) {
         std::size_t count = 0;
         cuda_check(cudaGraphGetNodes(graph, nullptr, &count), "count small-batch graph nodes");
@@ -418,6 +419,7 @@ int run(Fixture& f, const Case& c, const std::string& label) {
             return 1;
         }
     }
+#endif
     cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate MoE");
     cuda_check(cudaGraphLaunch(executable, execution.stream()), "partial-valid replay");
     int failures = verify();

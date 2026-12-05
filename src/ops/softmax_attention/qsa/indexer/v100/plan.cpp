@@ -24,13 +24,13 @@ IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket) {
     const int patch_nodes = slots <= kGraphPatchMaxSlots ? 3 : 0;
     if (!parts) return {tokens, 0, columns, 0, batch, false, patch_nodes};
 
-    // Volta has no thread-block clusters, so partition scores always live in global scratch.
-    const int budget_slots = std::max(1, (patch_nodes ? kGraphScoreBudget : kPrefillScoreBudget) /
-                                             int(columns * sizeof(float)));
-    const int capacity     = std::min(patch_nodes ? int(slots) : 4096, budget_slots);
-    const int rows         = std::min(batch, capacity);
-    const int width        = std::max(1, std::min(tokens, capacity / rows));
-    return {width, rows * width, columns, parts, rows, false, patch_nodes};
+    const int capacity = patch_nodes
+                             ? int(slots)
+                             : std::min(4096, kPrefillScoreBudget / int(columns * sizeof(float)));
+    const int rows     = std::min(batch, capacity);
+    const int width    = std::min(tokens, capacity / rows);
+    const bool on_chip = patch_nodes && slots > graph_score_slots(columns);
+    return {width, rows * width, columns, parts, rows, on_chip, patch_nodes};
 }
 
 IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, int sms, bool,
@@ -42,6 +42,10 @@ IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, 
         const auto tiles = slots * (plan.columns / kIndexerKeyTile);
         return {1, indexer_workers(4, sms, tiles), int(slots * plan.partitions), 2,
                 IndexerScore::Simt16};
+    }
+    if (plan.partition_scores_on_chip) {
+        constexpr int tile = 4;
+        return {tile, ((width + tile - 1) / tile) * batch * plan.partitions, int(slots), 2};
     }
     const int tile    = span <= 4 ? 4 : span <= 8 ? 8 : span <= 16 ? 16 : 32;
     const int groups  = ((width + tile - 1) / tile) * batch;

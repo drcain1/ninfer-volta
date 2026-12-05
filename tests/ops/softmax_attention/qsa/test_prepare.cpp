@@ -638,7 +638,8 @@ int run(DeviceContext& device, int t, int b, int axes, int alias, int layout, in
 int rectangular_update(DeviceContext& device, KvCacheStorage storage) {
     int errors = 0;
     for (int tokens : {1, 9}) {
-        Fixture f(tokens, 4, 3, 0, 0, 0, storage, 2, NINFER_TARGET_RTX5090 ? 16 : 24);
+        Fixture f(tokens, 4, 3, 0, 0, 0, storage, 2,
+                  (NINFER_TARGET_RTX5090 || NINFER_TARGET_V100) ? 16 : 24);
         // Translate the page table into the last M1 pages without allocating unused KV.
         constexpr int shift = 1048576 - 64;
         f.base_origin       = 61 - tokens; // The last live row ends at M1.
@@ -955,7 +956,7 @@ int validation(DeviceContext& device) {
     f.projected.query.ne[1] = 12;
     failures += rejects("query/key head ratio", [&] { f.launch(device.execution_view()); });
     f.projected = projected;
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     for (const auto [query_heads, kv_heads] : {std::pair{16, 4}, std::pair{24, 1}}) {
         Fixture invalid(1, 1, 1, 0, 0, 0, KvCacheStorage::BFloat16, kv_heads, query_heads);
         failures += rejects("unregistered heads", [&] { invalid.launch(device.execution_view()); });
@@ -1062,7 +1063,7 @@ int main(int argc, char** argv) {
                    {"execution", "graph"},
                    {"suite", "concurrency"}});
     }
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                                KvCacheStorage::Fp8KeyNvfp4Value}) {
@@ -1257,7 +1258,7 @@ int main(int argc, char** argv) {
               },
               {{"format", "bf16"}, {"suite", "kv"}});
 
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     // Four-head FP8 cache: independent math and current-metadata replay, without
     // taking a Cartesian product of existing layout/alias/storage cases.
     for (bool kv_only : {false, true}) {

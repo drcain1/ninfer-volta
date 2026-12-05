@@ -322,7 +322,7 @@ int snapshot_capacity_contract() {
             }
         }
     }
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     const auto check_intervals = [&](int first, int last, const auto& capacity) {
         std::vector<std::size_t> exact(last + 1);
         for (int i = first; i <= last; ++i) exact[i] = capacity(i, i);
@@ -372,7 +372,7 @@ int main(int argc, char** argv) {
     selected_profiles.push_back({QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8-volta", 2048, true});
     selected_profiles.push_back({QType::NVFP4, 5120, "nvfp4-volta", 2048, true});
 #endif
-#if NINFER_TARGET_RTX5090
+#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     selected_profiles.push_back(fp8_n12288_k2048);
 #endif
 #if NINFER_TARGET_SPARK

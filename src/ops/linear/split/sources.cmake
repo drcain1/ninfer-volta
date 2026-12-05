@@ -36,6 +36,11 @@ target_sources(ninfer_ops_non_rdc PRIVATE
 
 include("${CMAKE_CURRENT_LIST_DIR}/bf16/${NINFER_TARGET}/sources.cmake")
 
+if(NINFER_TARGET STREQUAL "v100")
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/v100/qwen4_shapes.cu")
+endif()
+
 if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n14976_k5120.cu"

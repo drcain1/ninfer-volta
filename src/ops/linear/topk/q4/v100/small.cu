@@ -30,16 +30,15 @@ __device__ __forceinline__ std::uint64_t sort_key(std::uint64_t key, int lane) {
 // Native Volta QPN HMMA Q4_G64_FP16 proposal head + register bitonic Top-16.
 // Supports both row_split_k128_v1 (Prepacked=false) and load-time coalesced VoltaQpn (Prepacked=true),
 // with optional GroupMajor FP16 staged activations (UseGm=true).
-template <int Tiles, bool Prepacked, bool UseGm>
+template <int K, int Tiles, bool Prepacked, bool UseGm>
 __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_mapped_volta_qpn_topk(
     const __nv_bfloat16* __restrict__ hidden, const uint4* __restrict__ gm_hidden,
     const std::uint8_t* __restrict__ codes, const std::uint16_t* __restrict__ scales,
     const std::int32_t* __restrict__ ids, std::uint64_t* __restrict__ keys, int rows,
-    int padded_groups, int columns) {
-    constexpr int K         = kLinearTopKHidden;
+    int valid_rows, int padded_groups, int columns) {
     constexpr int kGroupK   = 64;
     constexpr int kCodeB    = 32;
-    constexpr int kGroups   = K / kGroupK; // 80
+    constexpr int kGroups   = K / kGroupK; // 80 (k=5120) or 32 (k=2048)
     constexpr int kSplitK   = 4;
     constexpr int kBlk      = 2; // 2 groups = 64 code bytes + 4 scale bytes per lane
     constexpr int kRowsTile = 8;
@@ -177,12 +176,12 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_mapped_volta_qpn_t
     }
     __syncthreads();
 
-    const int id = (row0 + lane < rows) ? ids[row0 + lane] : 0;
+    const bool in_vocab = (row0 + lane < valid_rows);
+    const int id        = in_vocab ? (ids ? ids[row0 + lane] : (row0 + lane)) : 0;
     for (int t = warp; t < columns; t += kSplitK) {
         const float score =
             cs[0][t][lane] + cs[1][t][lane] + cs[2][t][lane] + cs[3][t][lane];
-        const auto key =
-            (row0 + lane < rows) ? common::score_id_order_key(score, id) : 0ull;
+        const auto key    = in_vocab ? common::score_id_order_key(score, id) : 0ull;
         const auto sorted = sort_key(key, lane);
         if (lane < kLinearTopK) {
             keys[(static_cast<std::int64_t>(t) * gridDim.x + blockIdx.x) * kLinearTopK + lane] =
@@ -191,40 +190,43 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_mapped_volta_qpn_t
     }
 }
 
-template <int Tiles, bool Prepacked, bool UseGm>
+template <int K, int Tiles, bool Prepacked, bool UseGm>
 void launch_topk_q4_volta_impl(const Tensor& hidden, const uint4* gm_hidden, const Weight& head,
                                const Tensor* id_map, const LinearTopKWorkspace& workspace,
                                int padded_groups, int columns, cudaStream_t stream) {
-    q4_mapped_volta_qpn_topk<Tiles, Prepacked, UseGm>
+    const int valid_rows = id_map ? head.n : std::min(head.n, kLinearTopKFullValidRows);
+    q4_mapped_volta_qpn_topk<K, Tiles, Prepacked, UseGm>
         <<<workspace.producer_groups, 128, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(hidden.data), gm_hidden,
             static_cast<const std::uint8_t*>(head.qdata),
             static_cast<const std::uint16_t*>(head.scales),
-            static_cast<const std::int32_t*>(id_map->data),
-            static_cast<std::uint64_t*>(workspace.partial_keys.data), head.n, padded_groups,
-            columns);
+            id_map ? static_cast<const std::int32_t*>(id_map->data) : nullptr,
+            static_cast<std::uint64_t*>(workspace.partial_keys.data), head.n, valid_rows,
+            padded_groups, columns);
 }
 
-template <bool Prepacked>
+template <int K, bool Prepacked>
 void dispatch_topk_q4_volta_gm(const Tensor& hidden, const uint4* gm_hidden, const Weight& head,
                                const Tensor* id_map, const LinearTopKWorkspace& workspace,
                                int padded_groups, int columns, cudaStream_t stream) {
     if (gm_hidden) {
         if (columns <= 8)
-            launch_topk_q4_volta_impl<1, Prepacked, true>(hidden, gm_hidden, head, id_map,
-                                                          workspace, padded_groups, columns,
-                                                          stream);
+            launch_topk_q4_volta_impl<K, 1, Prepacked, true>(hidden, gm_hidden, head, id_map,
+                                                             workspace, padded_groups, columns,
+                                                             stream);
         else
-            launch_topk_q4_volta_impl<2, Prepacked, true>(hidden, gm_hidden, head, id_map,
-                                                          workspace, padded_groups, columns,
-                                                          stream);
+            launch_topk_q4_volta_impl<K, 2, Prepacked, true>(hidden, gm_hidden, head, id_map,
+                                                             workspace, padded_groups, columns,
+                                                             stream);
     } else {
         if (columns <= 8)
-            launch_topk_q4_volta_impl<1, Prepacked, false>(hidden, nullptr, head, id_map, workspace,
-                                                           padded_groups, columns, stream);
+            launch_topk_q4_volta_impl<K, 1, Prepacked, false>(hidden, nullptr, head, id_map,
+                                                              workspace, padded_groups, columns,
+                                                              stream);
         else
-            launch_topk_q4_volta_impl<2, Prepacked, false>(hidden, nullptr, head, id_map, workspace,
-                                                           padded_groups, columns, stream);
+            launch_topk_q4_volta_impl<K, 2, Prepacked, false>(hidden, nullptr, head, id_map,
+                                                              workspace, padded_groups, columns,
+                                                              stream);
     }
 }
 
@@ -236,13 +238,24 @@ void launch_topk_q4_volta_small(const Tensor& hidden, const Weight& head, const 
     const int padded_groups = head.padded_shape[1] / 64;
     const bool prepacked    = head.layout == QuantLayout::VoltaQpn;
     const auto* gm_hidden   = static_cast<const uint4*>(
-        volta_stage_bf16_to_gm(hidden.data, kLinearTopKHidden, columns, stream));
-    if (prepacked)
-        dispatch_topk_q4_volta_gm<true>(hidden, gm_hidden, head, id_map, workspace, padded_groups,
-                                        columns, stream);
-    else
-        dispatch_topk_q4_volta_gm<false>(hidden, gm_hidden, head, id_map, workspace, padded_groups,
-                                         columns, stream);
+        volta_stage_bf16_to_gm(hidden.data, head.k, columns, stream));
+    if (head.k == 2048) {
+        if (prepacked)
+            dispatch_topk_q4_volta_gm<2048, true>(hidden, gm_hidden, head, id_map, workspace,
+                                                  padded_groups, columns, stream);
+        else
+            dispatch_topk_q4_volta_gm<2048, false>(hidden, gm_hidden, head, id_map, workspace,
+                                                   padded_groups, columns, stream);
+    } else {
+        if (prepacked)
+            dispatch_topk_q4_volta_gm<kLinearTopKHidden, true>(hidden, gm_hidden, head, id_map,
+                                                               workspace, padded_groups, columns,
+                                                               stream);
+        else
+            dispatch_topk_q4_volta_gm<kLinearTopKHidden, false>(hidden, gm_hidden, head, id_map,
+                                                                workspace, padded_groups, columns,
+                                                                stream);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
