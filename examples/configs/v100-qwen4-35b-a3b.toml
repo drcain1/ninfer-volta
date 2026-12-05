@@ -2,19 +2,20 @@
 # Set model.path to your qwen4_35b_a3b.ninfer artifact before use.
 # Works directly with the standard upstream qwen4_35b_a3b.ninfer artifact (zero repacking required).
 # Requires an artifact containing Text, Vision, and DFlash2 (MTP and the optimized Q4 proposal head are also supported).
-# The 10M-row NF4 PLE table (10.7 GiB) automatically resides in Host RAM (ple_placement = "auto"),
-# leaving ~7–8 GiB of VRAM for the shared FP8 KV/State Context pool on a 32 GiB Tesla V100.
+# With ple_placement = "auto", the 10.9 GiB NF4 PLE table automatically resides in Host RAM when
+# >= ~19 GiB free host RAM is available, or transparently falls back to direct io_uring Disk PLE on
+# 32 GiB hosts — leaving ~9.4 GiB GPU + ~8.6 GiB host FP8 KV context (~884K tokens, ~3.4 x 262K).
 
 [model]
 path = "/path/to/qwen4_35b_a3b.ninfer"
 vision = true
 
 [engine]
-max_context = 262144 # Per-request limit (model supports up to 1,048,576; adjust headroom if targeting 524K+).
+max_context = 262144 # Per-request limit (model supports up to 1,048,576; verified up to 117K live prefill on V100).
 max_concurrency = 4
 kv_dtype = "fp8"
 linear_state_dtype = "fp32"
-ple_placement = "auto" # auto: Device if fits, else Host RAM (~10.7 GiB), else Disk fallback.
+ple_placement = "auto" # auto: Device if fits, else Host RAM (~10.9 GiB + 8 GiB headroom), else Disk io_uring.
 context_capacity = "auto"
 memory_headroom = "512MiB"
 prefill_chunk = 4096
@@ -24,7 +25,7 @@ pending_timeout = "600s"
 [speculative]
 backend = "dflash2"
 draft_tokens = 7
-proposal_head = "full"
+proposal_head = "full" # "full" (FP8 Volta QPN HMMA, higher acceptance) or "optimized" (Q4 head, slightly faster/round).
 
 [vision]
 memory_budget = "1GiB"

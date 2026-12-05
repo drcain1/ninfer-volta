@@ -1,8 +1,8 @@
 # NInfer Volta (`sm_70`)
 
-Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `5aaa6486`, Volta inference commit `fc1e7eb6`).
+Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `8c115d92`, Volta inference commit `90ecc8db`).
 
-Built to push both **DFlash2 / DSpark speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting both **Qwen3.5/3.8 27B (GDN + NVFP4)** at 232K context and **Inkling-2-Mini (48-layer looped Block-AttnRes MoE + PE-Lang ViT Vision + DSpark K=7)** at **320K (`327,680`) context** with **~511.5K FP8 KV tokens** and 4-lane concurrency inside a single 32 GB card with no Python inference runtime.
+Built to push both **DFlash2 / DSpark speculative decoding (`K=7`) with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting **Qwen4-35B-A3B (NVFP4 MoE + 1M QSA sparse attention + GDN + Hyper-Connections + NF4 PLE + Vision + 5-layer SWA DFlash2 `K=7`)** at **262K context (~884.7K FP8 KV tokens)**, **Inkling-2-Mini (48-layer looped Block-AttnRes MoE + PE-Lang ViT Vision + DSpark `K=7`)** at **320K (`327,680`) context**, and **Qwen3.5/3.8 27B (GDN + NVFP4)** at **232K context** inside a single 32 GB card with no Python inference runtime.
 
 ## Highlights
 
@@ -83,6 +83,53 @@ Incremental prefill across a single growing conversation (`prefill-chunk 2048`, 
 | 24K (6 reqs) | 24,088 tok | **81.88** | `27,788.9 →` **23,339.9 ms** *(+19.1%)* | **1,032.2** | 37.0 | 32.3 / 4.5 / 0.05 |
 
 - **2-stream concurrency** (`--max-concurrency 2`, 2×256 tokens): **156.67 tok/s** aggregate (`78.03 + 78.82 tok/s`, peak VRAM `31,982 MiB`).
+
+### Qwen4-35B-A3B (NVFP4 MoE + 1M QSA + GDN + HC-Mix + NF4 PLE + Vision + DFlash2 K=7)
+
+Native Volta (`sm_70`) port and `HMMA.884` tensor-core optimization of **Qwen4-35B-A3B** (`Qwen4MoeForCausalLM`: 40 layers, 256 routed NVFP4 experts top-8 + FP8 shared expert, 4-stream Hyper-Connections `hc::mix`, 10 QSA 1M-context sparse-GQA layers `q16/kv2` + 30 GDN `8192`-channel linear-attention layers, 10M-row 10.9 GiB NF4 Per-Layer Embedding table, Vision encoder, MTP, and 5-layer SWA DFlash2 `K=7` with both `full` FP8 and `optimized` Q4 proposal heads). Works directly with the standard upstream `qwen4_35b_a3b.ninfer` artifact (**31.86 GiB**, zero repacking).
+
+**Volta `sm_70` optimizations (`90ecc8db`, all audited `STACK:0 LOCAL:0`):**
+- **Native Volta `HMMA.884` QSA `sparse_gqa` + `BlockUnion` (`v100/volta_hmma_q16.cu`, `v100/plan.cpp`)**: replaces scalar-emulated FP16 MMA with hardware `HMMA.884` (`REG:144–147 STACK:0`), branchless 6-instruction FP8 E4M3 + UE8M0 dequantization (bypassing NVIDIA's slow `sm_70` software FP8 cast and redundant V100 raw-FP8 SMEM staging), transposed `V_t[256][N+8]` (`LDS.128`, zero bank conflicts), and 8-query KV-sharing `BlockUnion` — cutting 8K prefill QSA **17.5×** (`3,525 → 201 ms`) and cutting decode QSA **~2.8×** (`149 → 45–53 µs/call`).
+- **Hyper-Connections `hc::mix` FP8 (`gated_residual/mix/fp8/v100/h2048.cu`)**: fixes dynamic FP16 scale shift (`15 - exp_max`), fuses `u_fp16` preparation directly into `hc_down_reduce_v100_kernel` (**57×**, `275 → 4.8 µs/call`), adds single-pass 256B `hc_up_gemv` & 256-thread `hc_down_gemv` (`T=1`), coalesced 64B `hc_{down,up}_hmma_small` (`kDownSplitSmall=16`), and `SplitK=4` `hc_down_prefill` up to `m=512` (128 CTAs across 80 SMs, **8.8×** faster total `hc` prefill `3,041 → 255 ms`).
+- **Native Volta QPN `HMMA.884` FP8 proposal head (`linear/topk/fp8/v100/small.cu`)**: processes 128 rows/CTA (4×32 QPN tiles + bitonic Top-16 merge, `REG:54 STACK:0`), cutting DFlash2 `full` FP8 proposal head latency **4.15×** (`6.85 → 1.65 ms/call`).
+- **Coalesced 64B NVFP4 `h2048_i512_e256_k8` MoE (`nvfp4/v100/h2048_i512_e256_k8.cu`)**: unified `K_TILE=128` SMEM-staged Volta `HMMA.884` decode (`REG:96 STACK:0`, 4 CTAs/SM, eliminating 2× code + 16× scale overfetch and false `silu(-30)` scalar fallbacks via `CheckSmallest=false`), cutting decode MoE `110.7 → 89.0 µs` (`gate_up`, `-20%`) and `63.3 → 48.9 µs` (`down`, `-23%`).
+- **DFlash2 Q8 draft `HMMA.884` (`n12288_k2048.cu`, `n2560_k2048.cu`) + cluster-free QSA 1M indexer & zero-workspace `ple_gate_conv`**: routes DFlash2 Q8 SwiGLU & QKV splits (`2 ≤ T ≤ 16`) to `volta_q8_qpn` (**2.75×** on SwiGLU `168.4 → 61.3 µs`, **~4.3×** on QKV split), enables single-CTA 96 KiB SMEM on-chip QSA indexer scoring, single-CTA zero-workspace Volta `ple_gate_conv` (`T·B ≤ 8`), and 8192-channel GDN `projected_conv_parallel`.
+
+*End-to-end optimization gain on Qwen4-35B-A3B (`1053 MHz`, Disk PLE): 8K prefill GPU time **`8,066 → 1,970 ms` (`4.10×` compute speedup, `976 → ~3.0k tok/s` wall)**; DFlash2 `K=7` `full` per-round latency **`47.5 → 22.7 ms/rnd` (`2.09×`)** (`105.3 → 237.5 tok/s` reasoning); ordinary `T=1` **`74.5 → 86.8 tok/s` (`+17%`)**.*
+
+**Measured live serving performance on Tesla V100 PCIe 32 GB** (`ninfer-serve`, `qwen4_35b_a3b.ninfer`, Vision + adaptive DFlash2 `K=7` `full`, `fp8` KV, `fp32` linear state, `max_context = 262,144`, `C=4`, `ple_placement = auto` -> Disk PLE `10.9 GiB`, `9.36 GiB` device + `8.56 GiB` host context ≈ **`884.7K` KV tokens / `~3.4 × 262K`**, greedy `temperature=0`):
+
+| Workload / Context (`ninfer-serve`, DFlash2 `K=7` `full`) | Stock **877.5 MHz** HBM2 | Overclocked **1053 MHz** HBM2 (+20%) | Notes |
+| --- | ---: | ---: | --- |
+| Short Prose (`58` tok, ~244 gen) | **92.7 tok/s** (`84 ms` TTFT) | **98.1 tok/s** (`82 ms` TTFT) | Non-thinking |
+| Reasoning / Thinking (`116` tok, 512 gen) | **177.3 tok/s** (`134 ms` TTFT) | **209.2 tok/s** (`124 ms` TTFT) | `+18.0%`, `2.57 s` total for 512 tok |
+| Code Copy-Edit (`180` tok, ~180 gen) | **236.2 tok/s** (`152 ms` TTFT) | **261.1 tok/s** (`148 ms` TTFT) | `+10.6%`, `0.83 s` total |
+| Cold `1.9K × 3` Prefill / Decode (`1,870–1,885` tok) | **3,981** / **147.0 tok/s** | **4,075** / **155.1 tok/s** | `470 → 463 ms` mean TTFT |
+| Cold `14.5K` Prefill / Decode (`14.5K–14.6K` tok) | **3,897** / **185.3 tok/s** | **3,961** / **147.4 tok/s** | `3.72 → 3.69 s` TTFT |
+| Cold `29.2K` Prefill / Decode (`29.1K–29.4K` tok) | **3,697** / **134.2 tok/s** | **3,754** / **138.0 tok/s** | `7.89 → 7.82 s` TTFT |
+| Cold `58.5K` Prefill / Decode (`58.2K–58.7K` tok) | **3,455** / **121.8 tok/s** | **3,519** / **130.4 tok/s** | `16.85 → 16.67 s` TTFT |
+| **Cold `117K` Prefill / Decode (`116.4K–117.3K` tok)** | **3,164** / **103.8 tok/s** | **3,214** / **125.9 tok/s** | **`+21.3%` decode at 117K**, `36.5 s` TTFT |
+| Vision 256×256 PNG + DFlash2 `K=7` | **120.9 tok/s** (`425 ms` TTFT) | **142.4 tok/s** (`385 ms` TTFT) | `+17.8%`, 4/4 quadrants exact |
+| 2-Stream Concurrent (`C=2`) | **142.6 tok/s** wall (`107 + 74`) | **169.6 tok/s** wall (`112 + 81`) | `+18.9%` aggregate |
+| 4-Stream Concurrent (`C=4`) | **155.0 tok/s** wall (`39–45` × 4) | **166.0 tok/s** wall (`42–49` × 4) | `+7.1%` aggregate |
+
+**CLI Mode Comparison (`apps/ninfer`, Disk PLE, FP8 KV, CUDA graphs, greedy `temperature=0`, 256 max tokens):**
+
+| Mode | Prompt | Stock **877.5 MHz** | Overclocked **1053 MHz** | Acceptance (`AL`) |
+| --- | --- | ---: | ---: | ---: |
+| Ordinary `T=1` (`--spec none`) | Prose | **80.2 tok/s** | **86.8 tok/s** | — |
+| DFlash2 `K=7` `full` (FP8 head) | Prose | **90.4 tok/s** | **101.3 tok/s** | `2.29 tok/rnd` |
+| DFlash2 `K=7` `full` (FP8 head) | Reasoning | **215.5 tok/s** | **237.5 tok/s** | `5.31–5.40 tok/rnd` |
+| DFlash2 `K=7` `full` (FP8 head) | Code Edit | **241.7 tok/s** | **269.6 tok/s** | `6.17 tok/rnd` (`73.9%`) |
+| DFlash2 `K=7` `optimized` (Q4 head) | Prose | **87.7 tok/s** | **94.1 tok/s** | `2.03–2.14 tok/rnd` |
+| DFlash2 `K=7` `optimized` (Q4 head) | Reasoning | **242.8 tok/s** | **259.7 tok/s** | `5.54–5.67 tok/rnd` |
+| DFlash2 `K=7` `optimized` (Q4 head) | Code Edit | **233.4 tok/s** | **264.5 tok/s** | `5.66–5.77 tok/rnd` |
+
+- **Perplexity (`ninfer-perplexity`, `8K/4K` windows, `prefill-chunk 4096`, `fp8` KV, Disk PLE)**:
+  - `wikipedia_en.txt` (`2,835` scored tokens): **PPL `6.3720`** (`1.851916` NLL, **`2,317.2 tok/s`**).
+  - `ninfer-ppl-1m-v1 / quick` (`261,161` scored tokens across 4 domains): **PPL `4.6149`** (`1.529291` NLL, **`1,851.4 tok/s`** — `chinese_reference 5.656`, `english_long_form 7.633`, `english_reference 6.444`, `ninfer_code 1.617`).
+
+See [examples/configs/v100-qwen4-35b-a3b.toml](examples/configs/v100-qwen4-35b-a3b.toml) for the full 4-lane serving config. Note: on hosts with `>= 48 GiB` RAM, `ple_placement = "auto"` automatically pins the 10.9 GiB PLE table in Host RAM; on 32 GiB hosts it transparently uses direct `io_uring` Disk PLE (`~135 MiB` host allocations during CLI runs) with full performance.
 
 ### Inkling-2-Mini (48-layer looped MoE + PE-Lang Vision + DSpark K=7)
 
@@ -182,6 +229,27 @@ Options you may want to adjust:
 - Replace `--spec dflash2 --draft-tokens 7 --spec-length-policy fixed` with `--spec mtp --draft-tokens 4` for models with MTP heads instead of DFlash2.
 - Adjust `--max-context` and `--host-cache-capacity` to fit smaller host RAM budgets.
 
+For **Qwen4-35B-A3B** (4-lane adaptive **DFlash2 `K=7` + Vision + CUDA graphs** at **262K context**, ~884.7K FP8 KV tokens, direct upstream `.ninfer` artifact with **no repacking**):
+
+```bash
+./build/v100-release/apps/ninfer-serve \
+  --config examples/configs/v100-qwen4-35b-a3b.toml \
+  /path/to/qwen4_35b_a3b.ninfer
+```
+
+Or with explicit CLI flags:
+
+```bash
+./build/v100-release/apps/ninfer-serve /path/to/qwen4_35b_a3b.ninfer \
+  --host 127.0.0.1 --port 8080 --model-id qwen4-35b-a3b \
+  --max-context 262144 --context-capacity auto \
+  --kv-dtype fp8 --linear-state-dtype fp32 --ple-placement auto \
+  --memory-headroom 512MiB --prefill-chunk 4096 --max-concurrency 4 \
+  --prefix-reuse --cuda-graph --spec dflash2 --draft-tokens 7 \
+  --proposal-head full --preserve-thinking --vision \
+  --vision-memory-budget 1GiB --pending-timeout 600s --gpu-timing
+```
+
 For **Inkling-2-Mini** (4-lane adaptive **DSpark K=7 + Vision + CUDA graphs** at **320K context**, ~511.5K FP8 KV tokens, direct upstream `.ninfer` artifact with **no repacking**):
 
 ```bash
@@ -217,9 +285,11 @@ See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](
 - **End-to-end API qualification**: vision PNG smoke test (**161.5 tok/s**), embedded Qwen3.8 reasoning template (`xhigh`/`medium`/`low` accepted; `high` and `none`+thinking rejected with HTTP 400), 2-concurrent `xhigh` requests, and mid-stream SSE cancellation + slot reuse.
 - **Inkling-2-Mini Volta (`fc1e7eb6`, unified branch)**: `ninfer_moe_softcap_test` (**441/441**), `ninfer_relative_softmax_attention_test` (**110/110**, BF16 + FP8), `ninfer_relative_attention_prepare_test` (**186/186**), `ninfer_relative_attention_chain_test` (**4/4**), `ninfer_loop_message_test` (**72/72**), `ninfer_sigmoid_route_test` (**52/52**), `ninfer_sliding_window_attention_test` (**556/556**, incl. `group3_volta`), `ninfer_softmax_attention_test` (**1,326/1,326**), `ninfer_markov_head_test` (**39/39**), `ninfer_linear_{projection,split,pair,bias,swiglu}_test --format bf16` (**6,549/6,549**), `ninfer_linear_projection_test --format fp8/nvfp4` (**978/978**), `ninfer_gated_delta_net_test` (**400/400**), `ninfer_inkling2_execution_test --gpu`, `ninfer_inkling2_loading_test --gpu`, `ninfer-perplexity` (`wikipedia_en.txt` BF16 KV `-0.000335` NLL vs `9d12ed6f`, `ninfer-ppl-1m-v1 / quick` **PPL `3.9146`** at `1,337 tok/s`), `0 → 310K` prefill & warm-resumption qualification (`310,168 / 310,212` reused, 0 cache losses), plus Qwen3.8 27B unified-binary regression verification (`wikipedia_en.txt` **PPL `5.839717`** exact match + DFlash2 `K=7` CUDA-graph generation).
 
+- **Qwen4-35B-A3B Volta (`90ecc8db`, unified branch)**: **Zero register spills (`STACK:0 LOCAL:0`)** audited via `cuobjdump` across all QSA `HMMA.884` / `BlockUnion`, `hc::mix` FP8, `nvfp4_h2048` MoE, and FP8 `topk` Volta kernels; **all FP64-reference op suites green**: `ninfer_gated_residual_test` (**1,008/1,008**), `ninfer_moe_block_scaled_test --format nvfp4_h2048` (**128/128**), `ninfer_ple_test` (**244/244**), `ninfer_linear_topk_test` (**624/624**, incl. 312/312 FP8), `ninfer_linear_swiglu_test --format q8` (**176/176**), `ninfer_linear_split_test --format q8` (**347/347**), `ninfer_qsa_prepare_test` (**417/417**), `ninfer_qsa_indexer_test` (**98/98**), `ninfer_qsa_sparse_gqa_test` (**986/986**, incl. `BlockUnion`, ragged, split-K, graph patching), `ninfer_gdn_input_proj_conv_{snapshot,record}_test` (**620/620**), `ninfer_embedding_test` (**120/120**), `ninfer_context_kv_materialize_test` (**131/131**), `ninfer_sliding_window_attention_test` (**616/616**); real-model tests (`ninfer_qwen4_loading_real_test --ple-budget`, `ninfer_qwen4_dynamic_speculation_real_test`, `ninfer_qwen4_dflash2_real_test eager`); `ninfer-perplexity` (`wikipedia_en.txt` **PPL `6.3720`**, `ninfer-ppl-1m-v1 / quick` **PPL `4.6149`** at `1,851 tok/s`); live 117K prefill + Vision + `C=4` serving qualification at both **877.5 MHz** and **1053 MHz**; plus unified-binary regression verification for **Qwen3.8 27B** (`wikipedia_en.txt` **PPL `5.839717`** exact match + DFlash2 `K=7` `99.9 tok/s`) and **Inkling-2-Mini** (`wikipedia_en.txt` **PPL `5.4486`**, `ninfer_moe_softcap_test` **441/441**, `ninfer_relative_softmax_attention_test` **110/110**, DSpark `K=7` live check).
+
 **Known limitations / out of scope:**
-- Qualified on **Tesla V100 PCIe 32 GB** with Qwen3.5/3.8 27B (GDN + NVFP4 + DFlash2/MTP, up to 232K) and **Inkling-2-Mini** (48-layer looped MoE + PE-Lang Vision + DSpark K=7, up to 320K / `327,680`). V100 16 GB and other Volta GPUs are not qualified.
-- Upstream QSA sparse-GQA and multi-GPU / expert-parallel MoE (`GLM-5.3-Flash`, `Qwen3.6-35B-A3B`) kernels are not ported to `sm_70` and remain unsupported on V100.
+- Qualified on **Tesla V100 PCIe 32 GB** with **Qwen4-35B-A3B** (up to 262K max context, ~884.7K KV tokens), **Inkling-2-Mini** (up to 320K / `327,680`), and **Qwen3.5/3.8 27B** (up to 232K). V100 16 GB and other Volta GPUs are not qualified.
+- Multi-GPU / expert-parallel MoE (`GLM-5.3-Flash`, `Qwen3.6-35B-A3B`) kernels remain out of scope for single-GPU V100.
 
 ## Credits & License
 
