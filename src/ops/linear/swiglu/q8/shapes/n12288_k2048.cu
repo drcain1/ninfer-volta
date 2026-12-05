@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/common/cuda/memory.cuh"
 #include "ops/linear/swiglu/q8/launch.cuh"
 #include "ops/linear/kernels/q8/q8_instances.cuh"
@@ -5,6 +6,10 @@
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/numeric/convert.cuh"
 #include "ops/common/cuda/reduce.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/linear/kernels/volta/q8_qpn.cuh"
+#    include "ops/linear/swiglu/paired_output.cuh"
+#endif
 
 #include <array>
 #include <utility>
@@ -128,10 +133,21 @@ constexpr auto make_launchers(std::index_sequence<Offsets...>) {
 constexpr auto kLaunchers =
     make_launchers(std::make_index_sequence<kLastExactT - kFirstExactT + 1>{});
 
+#if NINFER_TARGET_V100
+void launch_volta_swiglu(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    launch_volta_q8_qpn<true>(
+        x, weight, LinearBf16Output{static_cast<__nv_bfloat16*>(out.data), kIntermediate},
+        SwiGluPairEpilogue{}, stream);
+}
+#endif
+
 } // namespace
 
 LinearSwiGluLaunch select_q8_swiglu_n12288_k2048(int tokens) {
     if (tokens <= 1) return launch_decode<16>;
+#if NINFER_TARGET_V100
+    if (tokens <= 16) return launch_volta_swiglu;
+#endif
     if (tokens <= 48) return kLaunchers[tokens - 2];
     if (tokens <= 64) return launch_q8_swiglu_mma<Q8A16MmaSchedule<32, 64, 64, 32, 16, 2, 3>>;
     if (tokens <= 80) return launch_q8_swiglu_mma<Q8A16MmaSchedule<32, 80, 64, 32, 16, 2, 3>>;

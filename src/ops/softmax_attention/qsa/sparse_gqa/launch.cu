@@ -5,6 +5,13 @@
 
 namespace ninfer::ops::detail::qsa {
 
+#if NINFER_TARGET_V100
+bool try_launch_sparse_gqa_volta_hmma(SparseGqaArguments, KvCacheStorage, HeadCounts, ContextBucket,
+                                      SparseGqaPlan, int, bool, CudaExecutionView);
+bool try_launch_sparse_gqa_volta_hmma(RaggedSparseGqaArguments, KvCacheStorage, HeadCounts,
+                                      ContextBucket, SparseGqaPlan, int, bool, CudaExecutionView);
+#endif
+
 namespace {
 __global__ void prefix_graph_slot() {}
 } // namespace
@@ -56,13 +63,22 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
     for (std::int64_t offset = 0; offset < count; offset += slab) {
         a.begin         = window_begin + offset;
         const int width = int(std::min<std::int64_t>(slab, count - offset));
-        if (token_to_seq)
-            launch_sparse_gqa_instance(RaggedSparseGqaArguments{a, i32(*token_to_seq), width},
-                                       cache.storage, heads, bucket, plan, width, vector_cache,
-                                       execution);
-        else
-            launch_sparse_gqa_instance(a, cache.storage, heads, bucket, plan, width, vector_cache,
-                                       execution);
+        if (token_to_seq) {
+            const RaggedSparseGqaArguments ragged{a, i32(*token_to_seq), width};
+#if NINFER_TARGET_V100
+            if (!try_launch_sparse_gqa_volta_hmma(ragged, cache.storage, heads, bucket, plan, width,
+                                                  vector_cache, execution))
+#endif
+                launch_sparse_gqa_instance(ragged, cache.storage, heads, bucket, plan, width,
+                                           vector_cache, execution);
+        } else {
+#if NINFER_TARGET_V100
+            if (!try_launch_sparse_gqa_volta_hmma(a, cache.storage, heads, bucket, plan, width,
+                                                  vector_cache, execution))
+#endif
+                launch_sparse_gqa_instance(a, cache.storage, heads, bucket, plan, width,
+                                           vector_cache, execution);
+        }
     }
     if (plan.prefix_graph_slots && !token_to_seq) {
         // Only captured rectangular prefixes need slots for patching to the three

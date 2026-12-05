@@ -42,8 +42,9 @@ __device__ __forceinline__ float inverse_pow2(float scale) {
 }
 
 // Convert BF16 [K, N] -> K-permuted half2 [K/16, 8, N] in (0,4),(1,5),(2,6),(3,7) order per K8.
-// Exact for all rows whose nonzero dynamic range fits within FP16 (max_exp - min_exp <= 32).
-template <int K>
+// When CheckSmallest is true (softcap extreme-multiplier tests), falls back if any nonzero
+// element would underflow below FP16 subnormal floor.
+template <int K, bool CheckSmallest = true>
 __global__ __launch_bounds__(128) void prepare_bf16_to_fp16(const __nv_bfloat16* __restrict__ src,
                                                             std::uint16_t* __restrict__ dst_raw,
                                                             float* __restrict__ scales,
@@ -61,23 +62,29 @@ __global__ __launch_bounds__(128) void prepare_bf16_to_fp16(const __nv_bfloat16*
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
-            largest  = max(largest, max(lo, hi));
-            smallest = min(smallest, min(lo ? lo : 0x7fffu, hi ? hi : 0x7fffu));
+            largest = max(largest, max(lo, hi));
+            if constexpr (CheckSmallest) {
+                smallest = min(smallest, min(lo ? lo : 0x7fffu, hi ? hi : 0x7fffu));
+            }
         }
     }
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
-        largest  = max(largest, __shfl_down_sync(0xffffffffu, largest, d));
-        smallest = min(smallest, __shfl_down_sync(0xffffffffu, smallest, d));
+        largest = max(largest, __shfl_down_sync(0xffffffffu, largest, d));
+        if constexpr (CheckSmallest) {
+            smallest = min(smallest, __shfl_down_sync(0xffffffffu, smallest, d));
+        }
     }
     __shared__ unsigned extrema[8];
     if ((tid & 31) == 0) {
-        extrema[tid >> 5]       = largest;
-        extrema[4 + (tid >> 5)] = smallest;
+        extrema[tid >> 5] = largest;
+        if constexpr (CheckSmallest) extrema[4 + (tid >> 5)] = smallest;
     }
     __syncthreads();
-    largest  = max(max(extrema[0], extrema[1]), max(extrema[2], extrema[3]));
-    smallest = min(min(extrema[4], extrema[5]), min(extrema[6], extrema[7]));
+    largest = max(max(extrema[0], extrema[1]), max(extrema[2], extrema[3]));
+    if constexpr (CheckSmallest) {
+        smallest = min(min(extrema[4], extrema[5]), min(extrema[6], extrema[7]));
+    }
 
     float scale = 1.0f;
     bool fb     = false;
@@ -87,8 +94,12 @@ __global__ __launch_bounds__(128) void prepare_bf16_to_fp16(const __nv_bfloat16*
         const int exp_max = int(largest >> 7) - 127;
         const int shift   = min(120, max(-120, 15 - exp_max));
         scale             = __uint_as_float(unsigned(shift + 127) << 23);
-        // Require every nonzero BF16 value to convert without overflow or precision-breaking underflow.
-        if (exp_max + shift > 15 || smallest < 128u || int(smallest >> 7) + shift < 108) fb = true;
+        if constexpr (CheckSmallest) {
+            if (exp_max + shift > 15 || smallest < 128u || int(smallest >> 7) + shift < 103)
+                fb = true;
+        } else {
+            if (exp_max + shift > 15 || exp_max + shift < -10) fb = true;
+        }
     }
     if (tid == 0) {
         scales[row]   = scale;
@@ -116,7 +127,7 @@ __global__ __launch_bounds__(128) void prepare_bf16_to_fp16(const __nv_bfloat16*
 }
 
 // Convert FP32 [K, N] -> K-permuted half2 [K/16, 8, N] in (0,4),(1,5),(2,6),(3,7) order per K8.
-template <int K>
+template <int K, bool CheckSmallest = true>
 __global__ __launch_bounds__(128) void prepare_fp32_to_fp16(const float* __restrict__ src,
                                                             std::uint16_t* __restrict__ dst_raw,
                                                             float* __restrict__ scales,
@@ -129,29 +140,35 @@ __global__ __launch_bounds__(128) void prepare_fp32_to_fp16(const float* __restr
 
     unsigned largest = 0u, smallest = 0x7f800000u;
     for (int i = tid * 4; i < K; i += 128 * 4) {
-        const float4 v = __ldg(reinterpret_cast<const float4*>(x + i));
+        const float4 v    = __ldg(reinterpret_cast<const float4*>(x + i));
         const unsigned u0 = __float_as_uint(v.x) & 0x7fffffffu;
         const unsigned u1 = __float_as_uint(v.y) & 0x7fffffffu;
         const unsigned u2 = __float_as_uint(v.z) & 0x7fffffffu;
         const unsigned u3 = __float_as_uint(v.w) & 0x7fffffffu;
-        largest  = max(largest, max(max(u0, u1), max(u2, u3)));
-        smallest = min(smallest,
-                       min(min(u0 ? u0 : 0x7f800000u, u1 ? u1 : 0x7f800000u),
-                           min(u2 ? u2 : 0x7f800000u, u3 ? u3 : 0x7f800000u)));
+        largest           = max(largest, max(max(u0, u1), max(u2, u3)));
+        if constexpr (CheckSmallest) {
+            smallest = min(smallest,
+                           min(min(u0 ? u0 : 0x7f800000u, u1 ? u1 : 0x7f800000u),
+                               min(u2 ? u2 : 0x7f800000u, u3 ? u3 : 0x7f800000u)));
+        }
     }
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
-        largest  = max(largest, __shfl_down_sync(0xffffffffu, largest, d));
-        smallest = min(smallest, __shfl_down_sync(0xffffffffu, smallest, d));
+        largest = max(largest, __shfl_down_sync(0xffffffffu, largest, d));
+        if constexpr (CheckSmallest) {
+            smallest = min(smallest, __shfl_down_sync(0xffffffffu, smallest, d));
+        }
     }
     __shared__ unsigned extrema[8];
     if ((tid & 31) == 0) {
-        extrema[tid >> 5]       = largest;
-        extrema[4 + (tid >> 5)] = smallest;
+        extrema[tid >> 5] = largest;
+        if constexpr (CheckSmallest) extrema[4 + (tid >> 5)] = smallest;
     }
     __syncthreads();
-    largest  = max(max(extrema[0], extrema[1]), max(extrema[2], extrema[3]));
-    smallest = min(min(extrema[4], extrema[5]), min(extrema[6], extrema[7]));
+    largest = max(max(extrema[0], extrema[1]), max(extrema[2], extrema[3]));
+    if constexpr (CheckSmallest) {
+        smallest = min(min(extrema[4], extrema[5]), min(extrema[6], extrema[7]));
+    }
 
     float scale = 1.0f;
     bool fb     = false;
@@ -161,9 +178,13 @@ __global__ __launch_bounds__(128) void prepare_fp32_to_fp16(const float* __restr
         const int exp_max = int(largest >> 23) - 127;
         const int shift   = min(120, max(-120, 14 - exp_max));
         scale             = __uint_as_float(unsigned(shift + 127) << 23);
-        if (exp_max + shift > 15 || smallest < 0x00800000u ||
-            int(smallest >> 23) - 127 + shift < -14) {
-            fb = true;
+        if constexpr (CheckSmallest) {
+            if (exp_max + shift > 15 || smallest < 0x00800000u ||
+                int(smallest >> 23) - 127 + shift < -24) {
+                fb = true;
+            }
+        } else {
+            if (exp_max + shift > 15 || exp_max + shift < -10) fb = true;
         }
     }
     if (tid == 0) {

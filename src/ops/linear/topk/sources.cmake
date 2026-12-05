@@ -14,7 +14,9 @@ target_sources(ninfer_ops PRIVATE
 )
 
 if(NINFER_TARGET STREQUAL "v100")
-  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/q4/v100/small.cu")
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/q4/v100/small.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/v100/small.cu")
 endif()
 
 if(NINFER_TARGET STREQUAL "rtx5090" OR NINFER_TARGET STREQUAL "v100")

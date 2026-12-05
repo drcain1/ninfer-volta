@@ -52,6 +52,9 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
         }
         return select_topk_q8_n248320_k5120_mma(columns);
     case LinearTopKProfile::Fp8Full:
+#if NINFER_TARGET_V100
+        if (columns <= 16) return {launch_topk_fp8_volta_small, 128};
+#endif
         if (columns <= 24) return {select_topk_fp8_n248320_k5120_sliced(columns), 128};
         if (columns > 128) {
 #if !NINFER_TARGET_SPARK
@@ -78,6 +81,9 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
         return select_topk_q4_n131072_k5120_mma(columns);
 #if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     case LinearTopKProfile::Fp8Full2048:
+#    if NINFER_TARGET_V100
+        if (columns <= 16) return {launch_topk_fp8_volta_small, kLinearTopKGroupedRows};
+#    endif
         if (columns <= 24)
             return {select_topk_fp8_n248320_k2048_sliced(columns), kLinearTopKGroupedRows};
         if (columns > 128) return select_topk_fp8_n248320_k2048_large();

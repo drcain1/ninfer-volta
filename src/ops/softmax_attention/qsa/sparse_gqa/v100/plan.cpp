@@ -3,6 +3,7 @@
 #include "core/paged_kv_cache.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 
 namespace ninfer::ops::detail::qsa {
@@ -216,11 +217,21 @@ SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::in
     const auto visible = context_bucket_tokens(bucket);
     const bool prefix  = visible <= kMaxSelectedTokens;
     const bool native  = storage == KvCacheStorage::BFloat16;
+    const bool fp8     = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
+    const bool union_grid = full_prefix && fp8 && tokens >= 16 && queries >= 512;
+    if (union_grid && !prefix) {
+        const auto groups = ((queries + 7) / 8) * heads.kv;
+        const int splits  = int(
+            std::bit_floor(unsigned(std::clamp<std::int64_t>(std::int64_t(sms) / groups, 1, 16))));
+        return {64, splits, SparseGqaInstance::BlockUnion, splits > 1};
+    }
     const int packet   = native && queries <= 1024 ? 4 : 8;
     if (full_prefix && prefix && tokens >= packet && queries >= 32) {
         const int rows   = packet == 4 ? 32 : 64;
         const int splits = !native && queries < 256 ? int((256 + queries - 1) / queries) : 1;
-        return {rows, splits, SparseGqaInstance::FullPrefix, splits > 1};
+        SparseGqaPlan plan{rows, splits, SparseGqaInstance::FullPrefix, splits > 1};
+        plan.prefix_graph_slots = union_grid;
+        return plan;
     }
     const int rows = queries <= 16 ? (native ? 16 : 32) : (queries >= 64 ? 64 : 32);
     const bool reuse = native && rows != 16;
@@ -307,6 +318,8 @@ SparseGqaLaunchPlan select_producer(KvCacheStorage storage, HeadCounts heads, Sp
     const auto [tokens, batch, queries, sms, vector_cache, ragged] = shape;
     const bool native = storage == KvCacheStorage::BFloat16;
     if (heads == HeadCounts{16, 2}) {
+        if (plan.instance == SparseGqaInstance::BlockUnion)
+            return {SparseGqaLoad::Aliased, vector_cache, plan.splits, SparseGqaKernel::BlockUnion};
         const bool delay = plan.instance == SparseGqaInstance::Mma && plan.key_rows == 32;
         return {plan.reuse_buffer ? SparseGqaLoad::Reused
                 : native          ? SparseGqaLoad::Direct
@@ -344,9 +357,11 @@ SparseGqaLaunchPlan select_producer(KvCacheStorage storage, HeadCounts heads, Sp
     return {inplace ? SparseGqaLoad::InPlace : SparseGqaLoad::Staged, true, plan.splits};
 }
 
-SparseGqaMerge select_merge(SparseGqaPlan plan, SparseGqaLaunchShape shape) {
+SparseGqaMerge select_merge(SparseGqaPlan plan, SparseGqaLaunchShape shape,
+                            SparseGqaKernel kernel) {
     if (!(shape.ragged ? plan.partial : plan.merge_node)) return SparseGqaMerge::None;
     if (!plan.partial) return SparseGqaMerge::Empty;
+    if (kernel == SparseGqaKernel::BlockUnion) return SparseGqaMerge::None;
     if (shape.queries >= 256) return SparseGqaMerge::Warp8;
     return shape.queries >= 8 ? SparseGqaMerge::Warp4 : SparseGqaMerge::Block;
 }
@@ -376,7 +391,8 @@ int sparse_gqa_long_direct_tokens(ContextBucket bucket) {
 SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts heads,
                                                  ContextBucket bucket, bool peeled_run) {
     if (bucket == ContextBucket::K2) return {kSparseGqaSlab};
-    if (heads == HeadCounts{16, 2}) return {128, 256, 0};
+    if (heads == HeadCounts{16, 2})
+        return {128, 256, storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ? 512 : 0};
     if (heads.kv == 1) return {kSparseGqaSlab};
     if (storage == KvCacheStorage::BFloat16) {
         return {64, heads.kv == 4 && !peeled_run ? 256 : 128};
@@ -397,8 +413,9 @@ SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts 
                                              ContextBucket bucket, SparseGqaPlan plan,
                                              SparseGqaLaunchShape shape) {
     auto launch            = select_producer(storage, heads, plan, shape);
-    launch.merge           = select_merge(plan, shape);
-    launch.adjacent_splits = shape.ragged && bucket > ContextBucket::K2 && launch.splits > 1;
+    launch.merge           = select_merge(plan, shape, launch.kernel);
+    launch.adjacent_splits = shape.ragged && launch.kernel != SparseGqaKernel::BlockUnion &&
+                             bucket > ContextBucket::K2 && launch.splits > 1;
     return launch;
 }
 

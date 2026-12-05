@@ -122,40 +122,6 @@ __device__ __forceinline__ float dot_fp32_k16_fast(float sum, uint2 packed, std:
     return sum;
 }
 
-__device__ __forceinline__ void dot_fp16_k16_nvfp4_x2(float& s0, float& s1, bool has_second,
-                                                      unsigned word0, unsigned word1,
-                                                      std::uint8_t scale_code, uint4 a0, uint4 a1,
-                                                      uint4 b0, uint4 b1) {
-    const half2 sc = fp8_pair_to_half2(scale_code, scale_code);
-    half2 w0[4], w1[4];
-    nvfp4_word_to_half2x4(word0, sc, w0);
-    nvfp4_word_to_half2x4(word1, sc, w1);
-    const auto* x0 = reinterpret_cast<const half2*>(&a0);
-    const auto* x1 = reinterpret_cast<const half2*>(&a1);
-    const auto* y0 = reinterpret_cast<const half2*>(&b0);
-    const auto* y1 = reinterpret_cast<const half2*>(&b1);
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float2 wf = __half22float2(w0[j]);
-        const float2 xf = __half22float2(x0[j]);
-        s0              = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, s0));
-        if (has_second) {
-            const float2 yf = __half22float2(y0[j]);
-            s1              = fmaf(wf.x, yf.x, fmaf(wf.y, yf.y, s1));
-        }
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float2 wf = __half22float2(w1[j]);
-        const float2 xf = __half22float2(x1[j]);
-        s0              = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, s0));
-        if (has_second) {
-            const float2 yf = __half22float2(y1[j]);
-            s1              = fmaf(wf.x, yf.x, fmaf(wf.y, yf.y, s1));
-        }
-    }
-}
-
 __device__ __forceinline__ void decode_nvfp4_k32_to_smem(half* dst, uint4 w4, std::uint16_t sc16) {
     const half2 sc0 = fp8_pair_to_half2(sc16 & 255u, sc16 & 255u);
     const half2 sc1 = fp8_pair_to_half2((sc16 >> 8) & 255u, (sc16 >> 8) & 255u);
@@ -348,7 +314,7 @@ __global__ void pack_routes(const int* __restrict__ ids, ExpertSubsetKind subset
     }
 }
 
-// ---------- Grouped Decode 2 <= T <= 64 (count<=2 coalesced + count>=3 barrier-free HMMA) ----------
+// ---------- Grouped Decode 2 <= T <= 64 (100%-coalesced 64B K_TILE=128 SMEM-staged Volta HMMA.884) ----------
 
 __global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
     const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
@@ -356,6 +322,9 @@ __global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
     ExpertMatrixDeviceView bank, grouped::Groups groups, float* __restrict__ product_fp32) {
     constexpr int TileCols = 8;
     constexpr int RowTiles = I / 16; // 32 tiles of 16 (gate+up = 32 rows/CTA)
+    constexpr int kBK      = 128;
+    constexpr int kStride  = kBK + 8; // 136 halves (16B aligned, bank-conflict-free)
+    constexpr int kTiles   = H / kBK; // 16 exact tiles
     const int total_jobs   = *groups.jobs;
     const int total_work   = total_jobs * RowTiles;
     const int tid          = int(threadIdx.x);
@@ -363,12 +332,20 @@ __global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
     const int warp         = tid >> 5;
     const int qp           = (lane >> 2) & 3;
     const int r            = (lane & 3) + ((lane >> 4) << 2);
+    const int load_row     = tid >> 2; // 0..31
+    const int load_col     = tid & 3;  // 0..3 (4 x 16B = 64B coalesced)
 
-    __shared__ float partial[4][TileCols * 32];
+    union alignas(16) {
+        half w_s[32 * kStride];         // 8,704 B
+        float partial[4][TileCols * 32]; // 4,096 B
+    } __shared__ smem;
     __shared__ int s_tokens[TileCols];
     __shared__ int s_packed[TileCols];
     __shared__ float s_inv_scale[TileCols];
     __shared__ std::uint8_t s_fb[TileCols];
+
+    const auto* x_h2       = reinterpret_cast<const uint4*>(x_fp16);
+    constexpr int x_stride = H / 8;
 
     for (int work = int(blockIdx.x); work < total_work; work += int(gridDim.x)) {
         const int job      = work / RowTiles;
@@ -396,114 +373,48 @@ __global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
         }
         __syncthreads();
 
-        // Fast 100%-coalesced 128B (4x32B sector) path for count <= 2:
-        if (count <= 2 && s_fb[0] == 0u && (count == 1 || s_fb[1] == 0u)) {
-            const bool has2  = (count == 2);
-            const int row_in = tid >> 3; // 0..15 gate+up pairs
-            const int sub    = tid & 7;  // 8 consecutive lanes = 128B coalesced __ldcs
-            const int out_r  = row_tile * 16 + row_in;
-            const auto* x0 =
-                reinterpret_cast<const uint4*>(x_fp16 + std::int64_t(s_tokens[0]) * H);
-            const auto* x1 =
-                has2 ? reinterpret_cast<const uint4*>(x_fp16 + std::int64_t(s_tokens[1]) * H)
-                     : nullptr;
-            const auto* g_code_row = weight.codes + std::int64_t(out_r) * (H / 2);
-            const auto* u_code_row = weight.codes + std::int64_t(out_r + I) * (H / 2);
-            float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+        const int g_load_row = row_tile * 16 + (load_row & 15) + ((load_row >> 4) * I);
+        const auto* w_row    = weight.codes + std::int64_t(g_load_row) * (H / 2);
+        const auto* x_tok_ptr =
+            r < count ? (x_h2 + std::int64_t(s_tokens[r]) * x_stride) : nullptr;
+        const int wr = qp * 8 + r;
 
-#pragma unroll 4
-            for (int iter = 0; iter < (H / 32) / 8; ++iter) { // 8 exact 128B iterations
-                const int g2           = iter * 8 + sub;
-                const uint4 gw         = __ldcs(reinterpret_cast<const uint4*>(g_code_row + g2 * 16));
-                const std::uint16_t gs = __ldcs(reinterpret_cast<const std::uint16_t*>(
-                    weight.scales + common::nvfp4_scale_byte_offset(out_r, g2 * 2, H)));
-                const uint4 uw         = __ldcs(reinterpret_cast<const uint4*>(u_code_row + g2 * 16));
-                const std::uint16_t us = __ldcs(reinterpret_cast<const std::uint16_t*>(
-                    weight.scales + common::nvfp4_scale_byte_offset(out_r + I, g2 * 2, H)));
+        auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
+            const int g0 = kt * 8 + load_col * 2;
+            rw           = __ldcs(reinterpret_cast<const uint4*>(w_row + g0 * 8));
+            rs           = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                weight.scales + common::nvfp4_scale_byte_offset(g_load_row, g0, H)));
+        };
 
-                const uint4 a0 = __ldg(x0 + g2 * 4 + 0);
-                const uint4 a1 = __ldg(x0 + g2 * 4 + 1);
-                const uint4 a2 = __ldg(x0 + g2 * 4 + 2);
-                const uint4 a3 = __ldg(x0 + g2 * 4 + 3);
-                uint4 b0{}, b1{}, b2{}, b3{};
-                if (has2) {
-                    b0 = __ldg(x1 + g2 * 4 + 0);
-                    b1 = __ldg(x1 + g2 * 4 + 1);
-                    b2 = __ldg(x1 + g2 * 4 + 2);
-                    b3 = __ldg(x1 + g2 * 4 + 3);
-                }
-                dot_fp16_k16_nvfp4_x2(g0, g1, has2, gw.x, gw.y, gs & 255u, a0, a1, b0, b1);
-                dot_fp16_k16_nvfp4_x2(g0, g1, has2, gw.z, gw.w, (gs >> 8) & 255u, a2, a3, b2, b3);
-                dot_fp16_k16_nvfp4_x2(u0, u1, has2, uw.x, uw.y, us & 255u, a0, a1, b0, b1);
-                dot_fp16_k16_nvfp4_x2(u0, u1, has2, uw.z, uw.w, (us >> 8) & 255u, a2, a3, b2, b3);
-            }
-#pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                g0 += __shfl_xor_sync(0xffffffffu, g0, off, 8);
-                u0 += __shfl_xor_sync(0xffffffffu, u0, off, 8);
-                if (has2) {
-                    g1 += __shfl_xor_sync(0xffffffffu, g1, off, 8);
-                    u1 += __shfl_xor_sync(0xffffffffu, u1, off, 8);
-                }
-            }
-            if (sub == 0) {
-                g0 = scale_by_divisor(g0, s_inv_scale[0], weight.divisor);
-                u0 = scale_by_divisor(u0, s_inv_scale[0], weight.divisor);
-                product_fp32[std::int64_t(s_packed[0]) * I + out_r] = common::silu(g0) * u0;
-                if (has2) {
-                    g1 = scale_by_divisor(g1, s_inv_scale[1], weight.divisor);
-                    u1 = scale_by_divisor(u1, s_inv_scale[1], weight.divisor);
-                    product_fp32[std::int64_t(s_packed[1]) * I + out_r] = common::silu(g1) * u1;
-                }
-            }
-            __syncthreads();
-            continue;
-        }
-
-        // count >= 3 (or fallback): barrier-free L1-cached X + uint4 __ldcs Volta HMMA.884.
-        const int local_row    = qp * 8 + r;
-        const int weight_row   = row_tile * 16 + (local_row & 15) + ((local_row >> 4) * I);
-        const auto* x_h2       = reinterpret_cast<const uint4*>(x_fp16);
-        constexpr int x_stride = H / 8;
-        const auto* w_code_row = weight.codes + std::int64_t(weight_row) * (H / 2);
-        const auto* x_tok_ptr  = r < count ? (x_h2 + std::int64_t(s_tokens[r]) * x_stride) : nullptr;
+        uint4 rw;
+        std::uint16_t rs;
+        load_w(0, rw, rs);
 
         float c[8]{};
-        constexpr int pairs_k  = H / 32;      // 64 pairs of 16
-        constexpr int per_warp = pairs_k / 4; // 16
+        for (int kt = 0; kt < kTiles; ++kt) {
+            decode_nvfp4_k32_to_smem(smem.w_s + load_row * kStride + load_col * 32, rw, rs);
+            __syncthreads();
 
-#pragma unroll 2
-        for (int ch = 0; ch < per_warp; ++ch) {
-            const int gp           = ch * 4 + warp;
-            const uint4 w4         = __ldcs(reinterpret_cast<const uint4*>(w_code_row + gp * 16));
-            const std::uint16_t sc = __ldcs(reinterpret_cast<const std::uint16_t*>(
-                weight.scales + common::nvfp4_scale_byte_offset(weight_row, gp * 2, H)));
-            const auto run_g = [&](unsigned wa, unsigned wb, std::uint8_t sc_code, int g_idx) {
-                const half2 s2 = fp8_pair_to_half2(sc_code, sc_code);
-                half2 b0[4], b1[4];
-                nvfp4_word_to_half2x4(wa, s2, b0);
-                nvfp4_word_to_half2x4(wb, s2, b1);
-                const auto* bv0 = reinterpret_cast<const unsigned*>(b0);
-                const auto* bv1 = reinterpret_cast<const unsigned*>(b1);
-                uint4 a0{}, a1{};
-                if (x_tok_ptr) {
-                    a0 = __ldg(x_tok_ptr + g_idx * 2);
-                    a1 = __ldg(x_tok_ptr + g_idx * 2 + 1);
-                }
-                volta_qpn_mma(c, a0.x, a0.y, bv0[0], bv0[1]);
-                volta_qpn_mma(c, a0.z, a0.w, bv0[2], bv0[3]);
-                volta_qpn_mma(c, a1.x, a1.y, bv1[0], bv1[1]);
-                volta_qpn_mma(c, a1.z, a1.w, bv1[2], bv1[3]);
-            };
-            run_g(w4.x, w4.y, sc & 255u, gp * 2);
-            run_g(w4.z, w4.w, (sc >> 8) & 255u, gp * 2 + 1);
+            if (kt + 1 < kTiles) load_w(kt + 1, rw, rs);
+
+            const int k_base  = warp * 32;
+            const int x_base  = kt * 16 + warp * 4;
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const uint4 bv =
+                    *reinterpret_cast<const uint4*>(smem.w_s + wr * kStride + k_base + s * 8);
+                const uint4 av = x_tok_ptr ? __ldg(x_tok_ptr + x_base + s) : uint4{};
+                volta_qpn_mma(c, av.x, av.y, bv.x, bv.y);
+                volta_qpn_mma(c, av.z, av.w, bv.z, bv.w);
+            }
+            __syncthreads();
         }
 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int tok_idx                              = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-            const int col_idx                              = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-            partial[warp][tok_idx * 32 + qp * 8 + col_idx] = c[i];
+            const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            smem.partial[warp][tok_idx * 32 + qp * 8 + col_idx] = c[i];
         }
         __syncthreads();
 
@@ -534,8 +445,8 @@ __global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
                 const int base_e = col * 32 + row_in;
 #pragma unroll
                 for (int w = 0; w < 4; ++w) {
-                    gate_val += partial[w][base_e];
-                    up_val += partial[w][base_e + 16];
+                    gate_val += smem.partial[w][base_e];
+                    up_val += smem.partial[w][base_e + 16];
                 }
                 gate_val = scale_by_divisor(gate_val, s_inv_scale[col], weight.divisor);
                 up_val   = scale_by_divisor(up_val, s_inv_scale[col], weight.divisor);
@@ -553,6 +464,9 @@ __global__ __launch_bounds__(128, 4) void grouped_down_decode_v100(
     float* __restrict__ routed_sum) {
     constexpr int TileCols = 8;
     constexpr int RowTiles = H / 32; // 64 tiles of 32 rows
+    constexpr int kBK      = 128;
+    constexpr int kStride  = kBK + 8; // 136 halves (16B aligned, bank-conflict-free)
+    constexpr int kTiles   = I / kBK; // 4 exact tiles
     const int total_jobs   = *groups.jobs;
     const int total_work   = total_jobs * RowTiles;
     const int tid          = int(threadIdx.x);
@@ -560,13 +474,21 @@ __global__ __launch_bounds__(128, 4) void grouped_down_decode_v100(
     const int warp         = tid >> 5;
     const int qp           = (lane >> 2) & 3;
     const int r            = (lane & 3) + ((lane >> 4) << 2);
+    const int load_row     = tid >> 2; // 0..31
+    const int load_col     = tid & 3;  // 0..3 (4 x 16B = 64B coalesced)
 
-    __shared__ float partial[4][TileCols * 32];
+    union alignas(16) {
+        half w_s[32 * kStride];         // 8,704 B
+        float partial[4][TileCols * 32]; // 4,096 B
+    } __shared__ smem;
     __shared__ int s_packed[TileCols];
     __shared__ int s_tokens[TileCols];
     __shared__ float s_coeff[TileCols];
     __shared__ float s_inv_scale[TileCols];
     __shared__ std::uint8_t s_fb[TileCols];
+
+    const auto* a_h2       = reinterpret_cast<const uint4*>(prod_fp16);
+    constexpr int a_stride = I / 8;
 
     for (int work = int(blockIdx.x); work < total_work; work += int(gridDim.x)) {
         const int job      = work / RowTiles;
@@ -596,100 +518,48 @@ __global__ __launch_bounds__(128, 4) void grouped_down_decode_v100(
         }
         __syncthreads();
 
-        if (count <= 2 && s_fb[0] == 0u && (count == 1 || s_fb[1] == 0u)) {
-            const bool has2  = (count == 2);
-            const int row_in = tid >> 2; // 0..31
-            const int sub    = tid & 3;  // 4 consecutive lanes = 64B coalesced __ldcs
-            const int out_r  = row_tile * 32 + row_in;
-            const auto* x0 =
-                reinterpret_cast<const uint4*>(prod_fp16 + std::int64_t(s_packed[0]) * I);
-            const auto* x1 =
-                has2 ? reinterpret_cast<const uint4*>(prod_fp16 + std::int64_t(s_packed[1]) * I)
-                     : nullptr;
-            const auto* w_code_row = weight.codes + std::int64_t(out_r) * (I / 2);
-            float v0 = 0.0f, v1 = 0.0f;
+        const int g_load_row = row_tile * 32 + load_row;
+        const auto* w_row    = weight.codes + std::int64_t(g_load_row) * (I / 2);
+        const auto* a_tok_ptr =
+            r < count ? (a_h2 + std::int64_t(s_packed[r]) * a_stride) : nullptr;
+        const int wr = qp * 8 + r;
 
-#pragma unroll
-            for (int iter = 0; iter < (I / 32) / 4; ++iter) { // 4 exact 64B iterations
-                const int g2           = iter * 4 + sub;
-                const uint4 dw         = __ldcs(reinterpret_cast<const uint4*>(w_code_row + g2 * 16));
-                const std::uint16_t ds = __ldcs(reinterpret_cast<const std::uint16_t*>(
-                    weight.scales + common::nvfp4_scale_byte_offset(out_r, g2 * 2, I)));
+        auto load_w = [&](int kt, uint4& rw, std::uint16_t& rs) {
+            const int g0 = kt * 8 + load_col * 2;
+            rw           = __ldcs(reinterpret_cast<const uint4*>(w_row + g0 * 8));
+            rs           = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                weight.scales + common::nvfp4_scale_byte_offset(g_load_row, g0, I)));
+        };
 
-                const uint4 a0 = __ldg(x0 + g2 * 4 + 0);
-                const uint4 a1 = __ldg(x0 + g2 * 4 + 1);
-                const uint4 a2 = __ldg(x0 + g2 * 4 + 2);
-                const uint4 a3 = __ldg(x0 + g2 * 4 + 3);
-                uint4 b0{}, b1{}, b2{}, b3{};
-                if (has2) {
-                    b0 = __ldg(x1 + g2 * 4 + 0);
-                    b1 = __ldg(x1 + g2 * 4 + 1);
-                    b2 = __ldg(x1 + g2 * 4 + 2);
-                    b3 = __ldg(x1 + g2 * 4 + 3);
-                }
-                dot_fp16_k16_nvfp4_x2(v0, v1, has2, dw.x, dw.y, ds & 255u, a0, a1, b0, b1);
-                dot_fp16_k16_nvfp4_x2(v0, v1, has2, dw.z, dw.w, (ds >> 8) & 255u, a2, a3, b2, b3);
-            }
-            v0 += __shfl_xor_sync(0xffffffffu, v0, 2, 4);
-            v0 += __shfl_xor_sync(0xffffffffu, v0, 1, 4);
-            if (has2) {
-                v1 += __shfl_xor_sync(0xffffffffu, v1, 2, 4);
-                v1 += __shfl_xor_sync(0xffffffffu, v1, 1, 4);
-            }
-            if (sub == 0) {
-                v0 = scale_down_val(v0, s_inv_scale[0], weight.divisor, s_coeff[0]);
-                atomicAdd(routed_sum + std::int64_t(s_tokens[0]) * H + out_r, v0);
-                if (has2) {
-                    v1 = scale_down_val(v1, s_inv_scale[1], weight.divisor, s_coeff[1]);
-                    atomicAdd(routed_sum + std::int64_t(s_tokens[1]) * H + out_r, v1);
-                }
-            }
-            __syncthreads();
-            continue;
-        }
-
-        const int weight_row   = row_tile * 32 + qp * 8 + r;
-        const auto* a_h2       = reinterpret_cast<const uint4*>(prod_fp16);
-        constexpr int a_stride = I / 8;
-        const auto* w_code_row = weight.codes + std::int64_t(weight_row) * (I / 2);
-        const auto* a_tok_ptr  = r < count ? (a_h2 + std::int64_t(s_packed[r]) * a_stride) : nullptr;
+        uint4 rw;
+        std::uint16_t rs;
+        load_w(0, rw, rs);
 
         float c[8]{};
-        constexpr int pairs_k  = I / 32;      // 16 pairs of 16
-        constexpr int per_warp = pairs_k / 4; // 4
+        for (int kt = 0; kt < kTiles; ++kt) {
+            decode_nvfp4_k32_to_smem(smem.w_s + load_row * kStride + load_col * 32, rw, rs);
+            __syncthreads();
 
+            if (kt + 1 < kTiles) load_w(kt + 1, rw, rs);
+
+            const int k_base = warp * 32;
+            const int a_base = kt * 16 + warp * 4;
 #pragma unroll
-        for (int ch = 0; ch < per_warp; ++ch) {
-            const int gp           = ch * 4 + warp;
-            const uint4 w4         = __ldcs(reinterpret_cast<const uint4*>(w_code_row + gp * 16));
-            const std::uint16_t sc = __ldcs(reinterpret_cast<const std::uint16_t*>(
-                weight.scales + common::nvfp4_scale_byte_offset(weight_row, gp * 2, I)));
-            const auto run_g = [&](unsigned wa, unsigned wb, std::uint8_t sc_code, int g_idx) {
-                const half2 s2 = fp8_pair_to_half2(sc_code, sc_code);
-                half2 b0[4], b1[4];
-                nvfp4_word_to_half2x4(wa, s2, b0);
-                nvfp4_word_to_half2x4(wb, s2, b1);
-                const auto* bv0 = reinterpret_cast<const unsigned*>(b0);
-                const auto* bv1 = reinterpret_cast<const unsigned*>(b1);
-                uint4 a0{}, a1{};
-                if (a_tok_ptr) {
-                    a0 = __ldg(a_tok_ptr + g_idx * 2);
-                    a1 = __ldg(a_tok_ptr + g_idx * 2 + 1);
-                }
-                volta_qpn_mma(c, a0.x, a0.y, bv0[0], bv0[1]);
-                volta_qpn_mma(c, a0.z, a0.w, bv0[2], bv0[3]);
-                volta_qpn_mma(c, a1.x, a1.y, bv1[0], bv1[1]);
-                volta_qpn_mma(c, a1.z, a1.w, bv1[2], bv1[3]);
-            };
-            run_g(w4.x, w4.y, sc & 255u, gp * 2);
-            run_g(w4.z, w4.w, (sc >> 8) & 255u, gp * 2 + 1);
+            for (int s = 0; s < 4; ++s) {
+                const uint4 bv =
+                    *reinterpret_cast<const uint4*>(smem.w_s + wr * kStride + k_base + s * 8);
+                const uint4 av = a_tok_ptr ? __ldg(a_tok_ptr + a_base + s) : uint4{};
+                volta_qpn_mma(c, av.x, av.y, bv.x, bv.y);
+                volta_qpn_mma(c, av.z, av.w, bv.z, bv.w);
+            }
+            __syncthreads();
         }
 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int tok_idx                              = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-            const int col_idx                              = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-            partial[warp][tok_idx * 32 + qp * 8 + col_idx] = c[i];
+            const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            smem.partial[warp][tok_idx * 32 + qp * 8 + col_idx] = c[i];
         }
         __syncthreads();
 
@@ -714,7 +584,7 @@ __global__ __launch_bounds__(128, 4) void grouped_down_decode_v100(
                 val = scale_down_val(val, 1.0f, weight.divisor, s_coeff[col]);
             } else {
 #pragma unroll
-                for (int w = 0; w < 4; ++w) val += partial[w][e];
+                for (int w = 0; w < 4; ++w) val += smem.partial[w][e];
                 val = scale_down_val(val, s_inv_scale[col], weight.divisor, s_coeff[col]);
             }
             atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * H + out_r, val);
@@ -1204,7 +1074,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             assignments);
     }
 
-    v100::prepare_bf16_to_fp16<H>
+    v100::prepare_bf16_to_fp16<H, false>
         <<<tokens, 128, 0, stream>>>(input, s.x_fp16, s.x_scale, s.x_fallback, tokens);
 
     const int max_jobs = assignments / cols + std::min(E, assignments);
@@ -1218,7 +1088,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32);
     }
 
-    v100::prepare_fp32_to_fp16<I><<<assignments, 128, 0, stream>>>(
+    v100::prepare_fp32_to_fp16<I, false><<<assignments, 128, 0, stream>>>(
         s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback, g.offsets + E);
 
     CUDA_CHECK(cudaMemsetAsync(s.experts.routed_sum, 0, std::size_t(tokens) * H * sizeof(float),

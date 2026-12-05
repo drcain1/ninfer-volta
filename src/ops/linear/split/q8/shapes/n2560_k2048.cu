@@ -1,5 +1,9 @@
+#include "core/platform.h"
 #include "ops/linear/split/dispatch.h"
 #include "ops/linear/kernels/q8/q8_output_launch.cuh"
+#if NINFER_TARGET_V100
+#    include "ops/linear/kernels/volta/q8_qpn.cuh"
+#endif
 
 #include <algorithm>
 
@@ -31,14 +35,20 @@ void launch_routes(const Q8A16OutputLaunch<Output>& routes) {
 }
 
 template <int First, int Second, int Third>
-bool launch_fixed(const Q8LinearOperands& operands, std::span<const Tensor> outputs,
-                  cudaStream_t stream) {
+bool launch_fixed(const Tensor& x, const Weight& w, const Q8LinearOperands& operands,
+                  std::span<const Tensor> outputs, cudaStream_t stream) {
     if (!std::ranges::equal(outputs, kSplitRows<First, Second, Third>, {},
                             [](const Tensor& t) { return t.ne[0]; }))
         return false;
     const LinearBf16SegmentedOutput<First, Second, Third> output{
         static_cast<__nv_bfloat16*>(outputs[0].data), static_cast<__nv_bfloat16*>(outputs[1].data),
         static_cast<__nv_bfloat16*>(outputs[2].data)};
+#if NINFER_TARGET_V100
+    if ((x.ne[1] >= 2 && x.ne[1] <= 16) || w.layout == QuantLayout::VoltaQpn) {
+        launch_volta_q8_qpn<false>(x, w, output, LinearIdentityEpilogue{}, stream);
+        return true;
+    }
+#endif
     launch_routes(Q8A16OutputLaunch{operands, output, stream});
     return true;
 }
@@ -61,8 +71,8 @@ struct SegmentedOutput {
 void launch_split(const Tensor& x, Weights weights, std::span<const Tensor> outputs, MemoryArena*,
                   cudaStream_t stream) {
     const auto operands = q8_linear_operands(x, weights.first);
-    if (launch_fixed<2048, 256, 256>(operands, outputs, stream) ||
-        launch_fixed<256, 256, 2048>(operands, outputs, stream))
+    if (launch_fixed<2048, 256, 256>(x, weights.first, operands, outputs, stream) ||
+        launch_fixed<256, 256, 2048>(x, weights.first, operands, outputs, stream))
         return;
 
     // Pass bounded groups of destinations by value so each launch writes directly to
