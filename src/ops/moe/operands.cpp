@@ -131,7 +131,8 @@ void validate_shared_profile(const SwiGLUProfile& p, int hidden) {
             return value == LinearPolicy::A16Only || value == LinearPolicy::AllowA8;
         };
         require(p.hidden == hidden && p.intermediate == 512 && p.down_type == p.gate_up_type &&
-                    p.gate_up_layout == QuantLayout::RowScale &&
+                    (p.gate_up_layout == QuantLayout::RowScale ||
+                     (NINFER_TARGET_V100 && p.gate_up_layout == QuantLayout::VoltaQpn)) &&
                     p.down_layout == p.gate_up_layout && policy(p.gate_up_policy) &&
                     policy(p.down_policy),
                 "shared SwiGLU: unsupported FP8 row-scaled geometry, layout or policy");

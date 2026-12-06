@@ -33,9 +33,33 @@ void launch_prepared_qpn(Operands p, Output output, Epilogue epilogue,
            stream>>>(p, output, epilogue, prepared);
 }
 
+template <int Tiles, int Warps, bool Paired, class Operands, class Output, class Epilogue>
+void launch_direct_qpn(Operands p, Output output, Epilogue epilogue, cudaStream_t stream) {
+    volta_direct_qpn<Tiles, Warps, Paired>
+        <<<dim3((p.rows + 31) / 32, (p.tokens + Tiles * 8 - 1) / (Tiles * 8)), Warps * 32, 0,
+           stream>>>(p, output, epilogue);
+}
+
 template <int Tiles, bool Paired, class Operands, class Output, class Epilogue>
 void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
                              VoltaPreparedActivation prepared, cudaStream_t stream) {
+    if constexpr (volta_packed_v<Operands>) {
+        if (p.rows <= 34816) {
+            if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) {
+                if constexpr (Tiles == 1) {
+                    if (p.k == 6144)
+                        return launch_direct_qpn<1, 16, Paired>(p, output, epilogue, stream);
+                    return launch_direct_qpn<1, 8, Paired>(p, output, epilogue, stream);
+                } else {
+                    return launch_direct_qpn<2, 8, Paired>(p, output, epilogue, stream);
+                }
+            } else {
+                if constexpr (Tiles == 1 && Paired)
+                    return launch_direct_qpn<1, 16, true>(p, output, epilogue, stream);
+                return launch_direct_qpn<Tiles, 8, Paired>(p, output, epilogue, stream);
+            }
+        }
+    }
     volta_prepare_activation<1><<<p.tokens, 128, 0, stream>>>(p.x, p.k, p.tokens, prepared);
     if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) {
         if constexpr (Tiles == 1) {

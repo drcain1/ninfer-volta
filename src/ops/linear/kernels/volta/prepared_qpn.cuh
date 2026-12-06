@@ -477,4 +477,190 @@ void volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Ep
     }
 }
 
+__device__ __forceinline__ uint4 volta_bf16_u4_to_fp16_u4_track(uint4 raw, unsigned& max_abs) {
+    const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
+    uint4 out;
+    auto* dst = reinterpret_cast<half2*>(&out);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned w  = words[j];
+        const unsigned lo = w & 0x7fffu;
+        const unsigned hi = (w >> 16) & 0x7fffu;
+        max_abs           = max(max_abs, max(lo, hi));
+        const float2 fv   = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w));
+        dst[j]            = __floats2half2_rn(fv.x, fv.y);
+    }
+    return out;
+}
+
+// Fused VoltaQpn kernel consuming BF16 activations directly with inline register conversion and
+// exact per-token FP32 fallback on overflow, underflow, or non-finite inputs.
+// Eliminates the separate volta_prepare_activation launch and global activation staging traffic.
+template <int Tiles, int Warps, bool Paired, class Operands, class Output, class Epilogue>
+__global__ __launch_bounds__(Warps * 32, (16 / Warps) > 0 ? (16 / Warps) : 1) void
+volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
+    static_assert(volta_packed_v<Operands>);
+    constexpr int Threads = Warps * 32;
+    __shared__ float partial[Warps][Tiles * 8 * 32];
+    __shared__ unsigned s_max[Warps][Tiles * 8];
+    __shared__ std::uint8_t s_tok_fb[Tiles * 8];
+
+    const int lane   = threadIdx.x & 31;
+    const int warp   = threadIdx.x >> 5;
+    const int qp     = (lane >> 2) & 3;
+    const int r      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int token0 = int(blockIdx.y) * (Tiles * 8);
+    const int tokens = min(Tiles * 8, p.tokens - token0);
+    const auto* x    = p.x + std::int64_t(token0) * p.k;
+
+    bool thread_fb = false;
+    {
+        const int weight_row    = volta_qpn_row<Paired>(qp * 8 + r, p.rows);
+        const int safe_row      = min(weight_row, p.rows - 1);
+        float c[Tiles][8]       = {};
+        unsigned tok_max[Tiles] = {};
+
+        const int chunks             = p.k / 16;
+        const int base_c             = chunks / Warps;
+        const int rem_c              = chunks % Warps;
+        const int begin              = warp * base_c + (warp < rem_c ? warp : rem_c);
+        const int end                = begin + base_c + (warp < rem_c ? 1 : 0);
+        const std::int64_t tile_base = volta_qpn_tile_base(safe_row, p.k);
+
+        auto consume_bf16 = [&](int group, const half2 (&b)[8]) {
+            const auto* bv = reinterpret_cast<const unsigned*>(b);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                uint4 raw[2]    = {};
+                const int token = tile * 8 + r;
+                if (token < tokens) {
+                    const auto* source = x + std::int64_t(token) * p.k + group * 16;
+                    raw[0]             = volta_bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(source)), tok_max[tile]);
+                    raw[1] = volta_bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(source + 8)), tok_max[tile]);
+                }
+                const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+                for (int j = 0; j < 8; j += 2)
+                    volta_qpn_mma(c[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
+            }
+        };
+
+        if constexpr (volta_nvfp4_v<Operands>) {
+            constexpr int kBatch = 4;
+            const auto* cp =
+                reinterpret_cast<const uint2*>(p.codes) + tile_base + std::int64_t(begin) * 32;
+            const auto* sp = p.scales + tile_base + std::int64_t(begin) * 32;
+            int cb         = begin;
+            for (; cb + kBatch <= end; cb += kBatch) {
+                uint2 q2[kBatch];
+                std::uint8_t sb[kBatch];
+#pragma unroll
+                for (int u = 0; u < kBatch; ++u) {
+                    q2[u] = __ldcs(cp + u * 32);
+                    sb[u] = __ldcs(sp + u * 32);
+                }
+#pragma unroll
+                for (int u = 0; u < kBatch; ++u) {
+                    half2 b[8];
+                    volta_decode_nvfp4_u2<false>(q2[u], sb[u], b);
+                    consume_bf16(cb + u, b);
+                }
+                cp += kBatch * 32;
+                sp += kBatch * 32;
+            }
+            for (; cb < end; ++cb) {
+                half2 b[8];
+                volta_decode_nvfp4_u2<false>(__ldcs(cp), __ldcs(sp), b);
+                consume_bf16(cb, b);
+                cp += 32;
+                sp += 32;
+            }
+        } else {
+            constexpr int kBatch = 4;
+            const auto* cp =
+                reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
+            int cb = begin;
+            for (; cb + kBatch <= end; cb += kBatch) {
+                uint4 cw[kBatch];
+#pragma unroll
+                for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
+#pragma unroll
+                for (int u = 0; u < kBatch; ++u) {
+                    half2 b[8];
+                    volta_decode_packed_group<Operands>(cw[u], 0u, b);
+                    consume_bf16(cb + u, b);
+                }
+                cp += kBatch * 32;
+            }
+            for (; cb < end; ++cb) {
+                half2 b[8];
+                volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
+                consume_bf16(cb, b);
+                cp += 32;
+            }
+        }
+
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int token = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                const int col   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                partial[warp][(tile * 8 + token) * 32 + qp * 8 + col] = c[tile][i];
+            }
+            if (qp == 0) s_max[warp][tile * 8 + r] = tok_max[tile];
+        }
+        __syncthreads();
+
+        if (threadIdx.x < tokens) {
+            unsigned mx = 0u;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) mx = max(mx, s_max[w][threadIdx.x]);
+            const bool fb           = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
+            s_tok_fb[threadIdx.x]   = fb ? 1u : 0u;
+            if (fb) thread_fb = true;
+        }
+        for (int e = threadIdx.x; e < tokens * 32; e += Threads) {
+            float value = 0.f;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) value += partial[w][e];
+            const int row = volta_qpn_row<Paired>(e & 31, p.rows);
+            partial[0][e] = (row < p.rows) ? (value * 256.f * volta_weight_factor(p, row)) : 0.f;
+        }
+    }
+
+    const bool any_fb = __syncthreads_or(thread_fb) != 0;
+    if (__builtin_expect(any_fb, false)) {
+        for (int e = warp; e < tokens * 32; e += Warps) {
+            if (!s_tok_fb[e >> 5]) continue;
+            const int row = volta_qpn_row<Paired>(e & 31, p.rows);
+            float value   = 0.f;
+            if (row < p.rows) {
+                const auto* xt = x + std::int64_t(e >> 5) * p.k;
+                for (int k = lane; k < p.k; k += 32)
+                    value = fmaf(__bfloat162float(xt[k]), volta_weight(p, row, k), value);
+                for (int step = 16; step; step >>= 1)
+                    value += __shfl_down_sync(0xffffffffu, value, step);
+                value *= volta_weight_factor(p, row);
+            }
+            if (lane == 0) partial[0][e] = value;
+        }
+        __syncthreads();
+    }
+
+    for (int e = threadIdx.x; e < tokens * 32; e += Threads) {
+        const int local = e & 31, token = token0 + (e >> 5);
+        const int row = volta_qpn_row<Paired>(local, p.rows);
+        if (row < p.rows) {
+            if constexpr (Paired) {
+                if (local < 16)
+                    epilogue.apply_pair(output, row, token, partial[0][e], partial[0][e + 16]);
+            } else
+                output.store(row, token, epilogue.apply(row, token, partial[0][e]));
+        }
+    }
+}
+
 } // namespace ninfer::ops::detail

@@ -2,6 +2,11 @@
 
 #include "models/common/bindings.h"
 #include "core/nf4.h"
+#include "core/platform.h"
+#if NINFER_TARGET_V100
+#    include "ninfer/ops/volta_fused.h"
+#    include <unordered_set>
+#endif
 
 namespace ninfer::models::qwen4 {
 
@@ -159,6 +164,139 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     }
     auto bound = resolve_weights(std::move(pending), backing, plan.devices_);
     auto banks = moe::bind_banks(definition->expert_banks(), backing, plan.bank_devices_);
+#if NINFER_TARGET_V100
+    {
+        std::unordered_set<const WeightParent*> excluded;
+        auto exclude_id = [&](WeightId id) {
+            for (const auto& part : bound.at(id.index).view.parts)
+                if (part.parent) excluded.insert(part.parent);
+        };
+        auto exclude_hc = [&](const HcWeights& hc) {
+            exclude_id(hc.down);
+            exclude_id(hc.up);
+        };
+        for (const auto& bw : bound) {
+            for (const auto& part : bw.view.parts) {
+                if (!part.parent) continue;
+                const auto& g = part.parent->geometry;
+                if (g.shape.size() != 2 || g.shape[1] == 0) {
+                    excluded.insert(part.parent);
+                    continue;
+                }
+                const auto tile_elems = std::uint64_t{32} * g.shape[1];
+                if ((part.begin % tile_elems) != 0 || (part.end % tile_elems) != 0)
+                    excluded.insert(part.parent);
+            }
+        }
+        const auto& w = definition->weights();
+        exclude_id(w.text.embedding);
+        exclude_hc(w.text.final_hc);
+        for (const auto& layer : w.text.layers) {
+            exclude_hc(layer.attention_hc);
+            exclude_hc(layer.ffn_hc);
+        }
+        if (w.mtp) {
+            exclude_id(w.mtp->embedding);
+            exclude_hc(w.mtp->layer.attention_hc);
+            exclude_hc(w.mtp->layer.ffn_hc);
+            exclude_hc(w.mtp->final_hc);
+        }
+        if (w.draft) exclude_id(w.draft->token_embedding);
+
+        std::unordered_set<const WeightParent*> visited;
+        auto prepack_parent = [&](const WeightParent* parent, bool paired) {
+            if (!parent || parent->device != device.device()) return;
+            if (excluded.count(parent) || !visited.insert(parent).second) return;
+            auto& mutable_parent = const_cast<WeightParent&>(*parent);
+            auto& g              = mutable_parent.geometry;
+            if (g.shape.size() != 2) return;
+            const auto n = g.shape[0], k = g.shape[1];
+            if ((n % (paired ? 64 : 32)) != 0) return;
+            Weight wt{};
+            wt.device          = mutable_parent.device;
+            wt.qtype           = g.format;
+            wt.layout          = g.layout;
+            wt.n               = static_cast<std::int32_t>(n);
+            wt.k               = static_cast<std::int32_t>(k);
+            wt.padded_shape[0] = wt.n;
+            wt.padded_shape[1] = wt.k;
+            wt.qdata           = mutable_parent.data;
+            wt.scales          = mutable_parent.data + g.scale_offset;
+            if (g.format == QType::FP8_E4M3FN_ROW_BF16 && g.layout == QuantLayout::RowScale &&
+                (k % 128) == 0) {
+                ops::volta_prepack_fp8_qpn(wt, device.transfer_view());
+                g.layout = QuantLayout::VoltaQpn;
+            } else if (g.format == QType::Q8_G32_FP16 && g.layout == QuantLayout::RowSplit &&
+                       g.padded_columns == k && (k % 128) == 0) {
+                ops::volta_prepack_q8_qpn(wt, device.transfer_view());
+                g.layout = QuantLayout::VoltaQpn;
+            } else if (g.format == QType::Q4_G64_FP16 && g.layout == QuantLayout::RowSplit &&
+                       !paired && g.padded_columns == k && (k % 64) == 0) {
+                ops::volta_prepack_q4_qpn(wt, device.transfer_view());
+                g.layout = QuantLayout::VoltaQpn;
+            }
+        };
+        auto prepack_id = [&](WeightId id, bool paired = false) {
+            const auto& view = bound.at(id.index).view;
+            if (view.parts.size() != 1) return;
+            prepack_parent(view.parts[0].parent, paired);
+        };
+        auto prepack_block = [&](const BlockWeights& blk) {
+            if (const auto* gdn = std::get_if<GdnWeights>(&blk.mixer)) {
+                prepack_id(gdn->query);
+                prepack_id(gdn->key);
+                prepack_id(gdn->value);
+                prepack_id(gdn->z);
+                prepack_id(gdn->output);
+            } else {
+                const auto& qsa = std::get<QsaWeights>(blk.mixer);
+                prepack_id(qsa.key);
+                prepack_id(qsa.value);
+                prepack_id(qsa.index_key);
+                prepack_id(qsa.query);
+                prepack_id(qsa.gate);
+                prepack_id(qsa.index_query);
+                prepack_id(qsa.output);
+            }
+            if (const auto* dense = std::get_if<DenseWeights>(&blk.ffn)) {
+                prepack_id(dense->gate, true);
+                prepack_id(dense->up, true);
+                prepack_id(dense->down);
+            } else {
+                const auto& moe = std::get<MoeWeights>(blk.ffn);
+                prepack_id(moe.shared_gate, true);
+                prepack_id(moe.shared_up, true);
+                prepack_id(moe.shared_down);
+            }
+        };
+
+        prepack_id(w.text.head);
+        for (const auto& layer : w.text.layers) prepack_block(layer);
+        if (w.text.ple) {
+            prepack_id(w.text.ple->key);
+            prepack_id(w.text.ple->value);
+        }
+        if (w.mtp) {
+            prepack_id(w.mtp->head);
+            prepack_id(w.mtp->fc_embedding);
+            prepack_id(w.mtp->fc_hidden);
+            prepack_block(w.mtp->layer);
+        }
+        if (w.draft) {
+            prepack_id(w.draft->feature_projection);
+            prepack_id(w.draft->output_head);
+            for (const auto& layer : w.draft->layers) {
+                prepack_id(layer.attention.query);
+                prepack_id(layer.attention.key);
+                prepack_id(layer.attention.value);
+                prepack_id(layer.attention.output);
+                prepack_id(layer.mlp.gate, true);
+                prepack_id(layer.mlp.up, true);
+                prepack_id(layer.mlp.down);
+            }
+        }
+    }
+#endif
     auto out = std::unique_ptr<ModelShard>(new ModelShard(std::move(definition), std::move(backing),
                                                           std::move(bound), std::move(banks),
                                                           std::move(table)));

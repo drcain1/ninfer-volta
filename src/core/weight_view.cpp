@@ -487,14 +487,14 @@ Weight native_weight(const WeightView& view, float input_scale) {
         std::uint64_t row_begin = 0;
         if (!complete) {
             const auto k_cols = g.shape.back();
-            if (g.format != QType::Q8_G32_FP16 || (region.begin % k_cols) != 0 ||
-                (region.end % k_cols) != 0)
+            if ((g.format != QType::Q8_G32_FP16 && g.format != QType::FP8_E4M3FN_ROW_BF16) ||
+                (region.begin % k_cols) != 0 || (region.end % k_cols) != 0)
                 throw std::invalid_argument("VoltaQpn native Weight requires a complete parent");
             row_begin            = region.begin / k_cols;
             const auto row_count = (region.end - region.begin) / k_cols;
             if ((row_begin % 32) != 0 || (row_count % 32) != 0)
                 throw std::invalid_argument(
-                    "VoltaQpn sliced Q8 Weight requires 32-row tile alignment");
+                    "VoltaQpn sliced Weight requires 32-row tile alignment");
         }
         out.qdata      = region.parent->data + row_begin * g.code_bytes_per_row;
         out.scales     = region.parent->data + g.scale_offset + row_begin * g.scale_row_bytes;

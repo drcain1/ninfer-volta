@@ -85,6 +85,10 @@ void q8_linear_swiglu_dispatch(const Tensor& x, const Weight& w, Tensor& out, fl
         select_q8_swiglu_n34816_k5120(1)(x, w, out, stream);
         return;
     }
+    if (w.layout == QuantLayout::VoltaQpn && w.n == 12288 && w.k == 2048) {
+        select_q8_swiglu_n12288_k2048(2)(x, w, out, stream);
+        return;
+    }
 #endif
     select_q8_linear_swiglu(w.n, w.k, x.ne[1])(x, w, out, stream);
 }

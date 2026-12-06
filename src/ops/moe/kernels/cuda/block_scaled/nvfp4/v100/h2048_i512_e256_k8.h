@@ -18,9 +18,10 @@ inline constexpr int kSingleBlock   = 64;
 inline constexpr int kDecodeGrouped = 64;
 inline constexpr int kSliceTokens   = 2048;
 
-inline constexpr std::array kAllocationBoundaries{kDecode + 1, kDecodeGrouped, kDecodeGrouped + 1, 128};
+inline constexpr std::array kAllocationBoundaries{kDecode + 1, kDecodeGrouped, kDecodeGrouped + 1,
+                                                  128,         512,            513};
 
-inline int job_columns(int tokens) { return tokens <= kDecodeGrouped ? 8 : 64; }
+inline int job_columns(int tokens) { return tokens <= kDecodeGrouped ? 8 : (tokens <= 512 ? 32 : 64); }
 
 struct Storage {
     grouped::Storage experts;

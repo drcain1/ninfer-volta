@@ -511,6 +511,23 @@ __global__ void prepack_q4_scales_kernel(const std::uint16_t* __restrict__ input
     output[idx] = input[static_cast<std::int64_t>(qpn_prepack_row(tile, lane)) * groups + group];
 }
 
+__global__ void prepack_fp8_codes_chunk_kernel(const uint4* __restrict__ src,
+                                               uint4* __restrict__ dst, int row_begin,
+                                               int chunk_rows, int k_groups) {
+    const std::int64_t idx =
+        static_cast<std::int64_t>(blockIdx.x) * 256 + static_cast<std::int64_t>(threadIdx.x);
+    const std::int64_t total = static_cast<std::int64_t>(chunk_rows) * k_groups;
+    if (idx >= total) return;
+    const int local_row = static_cast<int>(idx / k_groups);
+    const int group     = static_cast<int>(idx % k_groups);
+    const int tile      = local_row >> 5;
+    const int r32       = local_row & 31;
+    const int lane      = ((r32 >> 3) * 4) + (r32 & 3) + (((r32 & 7) >> 2) << 4);
+    const std::int64_t src_off = static_cast<std::int64_t>(row_begin + local_row) * k_groups + group;
+    const std::int64_t dst_off = (static_cast<std::int64_t>(tile) * k_groups + group) * 32 + lane;
+    dst[dst_off]               = __ldg(src + src_off);
+}
+
 struct ScopedTempCudaBuffer {
     void* ptr = nullptr;
     explicit ScopedTempCudaBuffer(std::size_t bytes) { CUDA_CHECK(cudaMalloc(&ptr, bytes)); }
@@ -585,6 +602,41 @@ void volta_prepack_q4_qpn(Weight& weight, CudaExecutionView execution) {
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(weight.scales), scratch.ptr, scale_bytes,
                                cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    weight.layout = QuantLayout::VoltaQpn;
+}
+
+void volta_prepack_fp8_qpn(Weight& weight, CudaExecutionView execution) {
+    if (weight.qtype != QType::FP8_E4M3FN_ROW_BF16)
+        throw std::invalid_argument("volta_prepack_fp8_qpn: expected FP8_E4M3FN_ROW_BF16 weight");
+    if (weight.layout == QuantLayout::VoltaQpn) return;
+    const int n = weight.n, k = weight.k;
+    if (weight.layout != QuantLayout::RowScale || n <= 0 || k <= 0 || (n % 32) != 0 ||
+        (k % 128) != 0 || weight.qdata == nullptr || weight.scales == nullptr)
+        throw std::invalid_argument("volta_prepack_fp8_qpn: requires aligned N%32 K%128 RowScale");
+
+    // Prepack in <= 128 MiB row-tile chunks (always multiples of 32 rows) to bound peak scratch.
+    constexpr std::size_t kMaxScratchBytes = std::size_t{128} << 20;
+    const int k_groups                     = k / 16;
+    const int max_tiles                    = std::max(1, static_cast<int>(kMaxScratchBytes / (32ULL * k)));
+    const int chunk_cap_rows               = std::min(n, max_tiles * 32);
+    const std::size_t scratch_bytes        = static_cast<std::size_t>(chunk_cap_rows) * k;
+    const cudaStream_t stream              = execution.stream();
+    ScopedTempCudaBuffer scratch(scratch_bytes);
+
+    auto* codes_bytes = const_cast<std::uint8_t*>(static_cast<const std::uint8_t*>(weight.qdata));
+    const auto* src_u4 = reinterpret_cast<const uint4*>(codes_bytes);
+    auto* dst_u4       = static_cast<uint4*>(scratch.ptr);
+    for (int row0 = 0; row0 < n; row0 += chunk_cap_rows) {
+        const int chunk_rows     = std::min(chunk_cap_rows, n - row0);
+        const std::int64_t items = static_cast<std::int64_t>(chunk_rows) * k_groups;
+        prepack_fp8_codes_chunk_kernel<<<static_cast<unsigned>((items + 255) / 256), 256, 0,
+                                         stream>>>(src_u4, dst_u4, row0, chunk_rows, k_groups);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaMemcpyAsync(codes_bytes + static_cast<std::size_t>(row0) * k, scratch.ptr,
+                                   static_cast<std::size_t>(chunk_rows) * k,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     weight.layout = QuantLayout::VoltaQpn;
 }

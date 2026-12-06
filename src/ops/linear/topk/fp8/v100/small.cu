@@ -47,7 +47,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
     constexpr int kGroupK   = 16;
     constexpr int kGroups   = K / kGroupK; // 128 (K=2048) or 320 (K=5120)
     constexpr int kSplitK   = 4;
-    constexpr int kBlk      = 2;
+    constexpr int kBlk      = 4;
     constexpr int kRowsTile = 8;
     constexpr int kColsTile = 32;
     constexpr int kRowTiles = 4; // 4 * 32 = 128 rows per CTA
@@ -75,7 +75,10 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
         const std::uint8_t* crow = codes + static_cast<std::int64_t>(good ? col : 0) * K;
         const auto* codes_pre =
             reinterpret_cast<const uint4*>(codes) +
-            static_cast<std::int64_t>(tile_idx) * kGroups * 32 + lane;
+            static_cast<std::int64_t>(tile_idx) * kGroups * 32 +
+            static_cast<std::int64_t>(g0) * 32 + lane;
+        const uint4* gp =
+            UseGm ? (gm_hidden + static_cast<std::int64_t>(g0) * (Tiles * 16) + r) : nullptr;
 
         float c[Tiles][8]{};
         uint4 cw[kBlk];
@@ -84,8 +87,9 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
             if constexpr (Prepacked) {
 #pragma unroll
                 for (int e = 0; e < kBlk; ++e) {
-                    cw[e] = __ldcs(codes_pre + static_cast<std::int64_t>(gb + e) * 32);
+                    cw[e] = __ldcs(codes_pre + e * 32);
                 }
+                codes_pre += kBlk * 32;
             } else {
 #pragma unroll
                 for (int e = 0; e < kBlk; ++e) {
@@ -95,7 +99,6 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
 
 #pragma unroll
             for (int e = 0; e < kBlk; ++e) {
-                const int g = gb + e;
                 half2 b[8];
                 decode_fp8_quad_scaled(cw[e].x, b[0], b[1]);
                 decode_fp8_quad_scaled(cw[e].y, b[2], b[3]);
@@ -104,12 +107,11 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
                 const auto* bv = reinterpret_cast<const unsigned*>(b);
 
                 if constexpr (UseGm) {
+                    const uint4* gptr = gp + e * (Tiles * 16);
 #pragma unroll
                     for (int tile = 0; tile < Tiles; ++tile) {
-                        const std::int64_t base =
-                            (static_cast<std::int64_t>(g) * Tiles + tile) * 16 + r;
-                        const uint4 raw0 = __ldg(gm_hidden + base);
-                        const uint4 raw1 = __ldg(gm_hidden + base + 8);
+                        const uint4 raw0 = __ldg(gptr + tile * 16);
+                        const uint4 raw1 = __ldg(gptr + tile * 16 + 8);
                         const auto* av0  = reinterpret_cast<const unsigned*>(&raw0);
                         const auto* av1  = reinterpret_cast<const unsigned*>(&raw1);
                         volta_qpn_mma(c[tile], av0[0], av0[1], bv[0], bv[1]);
@@ -118,7 +120,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
                         volta_qpn_mma(c[tile], av1[2], av1[3], bv[6], bv[7]);
                     }
                 } else {
-                    const int kbase = g * kGroupK;
+                    const int kbase = (gb + e) * kGroupK;
 #pragma unroll
                     for (int tile = 0; tile < Tiles; ++tile) {
                         const int token = tile * kRowsTile + r;
@@ -153,6 +155,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void fp8_volta_qpn_topk(
                     }
                 }
             }
+            if constexpr (UseGm) gp += kBlk * (Tiles * 16);
         }
 
 #pragma unroll
