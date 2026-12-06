@@ -80,13 +80,17 @@ std::vector<SnapshotCase> cases(Profile p) {
         return result;
     }
     if (p.format == QType::FP8_E4M3FN_ROW_BF16 && p.hidden == 2048) {
-        for (const int t :
-             {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 2048, 2049, 4096})
+        for (const int t : {1,  2,  3,  4,  5,  6,  7,   8,   9,   16,   17,   24,  25,
+                            32, 33, 48, 49, 64, 65, 97, 129, 193, 2048, 2049, 4096})
             batch(t, 1, {}, 1731U + t);
         for (const int t : {24, 25, 31, 32, 48, 49, 128, 129, 192, 193, 640, 641, 4096, 8192}) {
             batch(t, 1, {}, 1771U + t, Policy::AllowA8);
             result.back().alias_last_snapshot = t == 192;
         }
+        batch(641, 1, {519}, 1793U, Policy::AllowA8);
+        result.back().graph = true;
+        batch(513, 1, {}, 1797U, Policy::AllowA8);
+        result.back().alias_last_snapshot = true;
 
         for (const auto [width, policy] :
              {std::pair{8, Policy::A16Only}, std::pair{32, Policy::AllowA8}}) {
@@ -322,7 +326,6 @@ int snapshot_capacity_contract() {
             }
         }
     }
-#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     const auto check_intervals = [&](int first, int last, const auto& capacity) {
         std::vector<std::size_t> exact(last + 1);
         for (int i = first; i <= last; ++i) exact[i] = capacity(i, i);
@@ -353,7 +356,6 @@ int snapshot_capacity_contract() {
             });
         }
     }
-#endif
     try {
         (void)ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(q8_capacity_weights,
                                                                          INT32_MAX, 2, 2);
@@ -372,9 +374,7 @@ int main(int argc, char** argv) {
     selected_profiles.push_back({QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8-volta", 2048, true});
     selected_profiles.push_back({QType::NVFP4, 5120, "nvfp4-volta", 2048, true});
 #endif
-#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     selected_profiles.push_back(fp8_n12288_k2048);
-#endif
 #if NINFER_TARGET_SPARK
     selected_profiles.push_back(local_profile);
 #endif

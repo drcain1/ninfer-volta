@@ -37,7 +37,7 @@ Options parse(int argc, char** argv) {
                 "K whitespace-separated IDs per token) "
                 "--operation "
                 "routed|routed-shared|complete|route|shared --shared-intermediate 320|512|640 "
-                "--cache cold|warm|both --warmup N --repeat N");
+                "--execution graph --cache cold|warm|both --warmup N --repeat N");
             std::exit(0);
         }
         if (++a == argc) { throw std::invalid_argument("missing option value"); }
@@ -61,6 +61,8 @@ Options parse(int argc, char** argv) {
             o.operation = value;
         } else if (key == "--shared-intermediate") {
             o.shared_intermediate = std::stoi(value);
+        } else if (key == "--execution") {
+            if (value != "graph") throw std::invalid_argument("this benchmark measures graph replay");
         } else if (key == "--cache") {
             o.cache = value;
         } else if (key == "--warmup") {
@@ -393,7 +395,7 @@ void measure_shared(const Options& options) {
     const auto profile  = ops::swiglu_profile(fixture.weights);
     const bool allow_a8 = ops::allows_a8(profile.gate_up_policy);
     const auto peak_tflops =
-        allow_a8 ? bench::kRoofline.fp8_f32_tflops : bench::kRoofline.bf16_f32_tflops;
+        allow_a8 ? bench::kRoofline.mxfp8_f32_tflops : bench::kRoofline.bf16_f32_tflops;
     const auto execution = bench::device_context().execution_view();
     bench::measurement::Options timing;
     timing.warmup = options.warmup;

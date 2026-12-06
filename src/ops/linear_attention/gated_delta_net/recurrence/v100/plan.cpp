@@ -3,6 +3,8 @@
 #include <climits>
 
 namespace ninfer::ops::detail::gated_delta_net {
+bool uses_register_direct(int /*qk_heads*/, int /*value_heads*/) { return false; }
+
 int first_chunked_tokens(int /*qk_heads*/, int /*value_heads*/) { return 16; }
 
 int first_solo_chunk_tokens(int qk_heads, int value_heads, int /*batch*/) {

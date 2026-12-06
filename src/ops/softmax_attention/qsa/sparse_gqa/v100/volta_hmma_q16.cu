@@ -2,7 +2,7 @@
 #include "ops/common/host/launch.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/compact.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
-#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/plan.h"
+#include "ops/softmax_attention/qsa/sparse_gqa/v100/plan.h"
 
 #include <cuda_fp16.h>
 

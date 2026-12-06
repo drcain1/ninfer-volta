@@ -39,14 +39,16 @@ include("${CMAKE_CURRENT_LIST_DIR}/bf16/${NINFER_TARGET}/sources.cmake")
 if(NINFER_TARGET STREQUAL "v100")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/fp8/v100/qwen4_shapes.cu")
+else()
+  target_sources(ninfer_ops PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/${NINFER_TARGET}/shapes/n1152_k2048.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/${NINFER_TARGET}/shapes/n9856_k2048.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/${NINFER_TARGET}/shapes/n12288_k2048.cu")
 endif()
 
 if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n14976_k5120.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n9856_k2048.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n1152_k2048.cu"
-    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n12288_k2048.cu"
     "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n2176_k5120.cu")
 endif()
 

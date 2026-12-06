@@ -62,7 +62,7 @@ ninfer_add_op_test(ninfer_moe_block_scaled_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_block_scaled.cpp"
   LIBRARIES ninfer_ops)
 
-if(NINFER_TARGET STREQUAL "rtx5090" OR NINFER_TARGET STREQUAL "v100")
+if(NINFER_TARGET STREQUAL "rtx5090" OR NINFER_TARGET STREQUAL "dgx_spark" OR NINFER_TARGET STREQUAL "v100")
   target_sources(ninfer_moe_block_scaled_test PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_h2048.cpp")
 endif()

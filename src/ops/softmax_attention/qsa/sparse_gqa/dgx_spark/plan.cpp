@@ -4,6 +4,12 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
+bool use_split_d(KvCacheStorage storage, HeadCounts heads) {
+    return heads == EightHeadGeometry::counts &&
+           (storage == KvCacheStorage::BFloat16 ||
+            storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0);
+}
+
 int partition_head_groups(KvCacheStorage storage, int kv_heads, std::int64_t queries) {
     // A one-query 64-way merge adds latency. The BF16 2/6-query cases also retain
     // the original partition count; other local short calls benefit from more CTAs.
@@ -30,6 +36,49 @@ SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int bat
                                      HeadCounts heads, ContextBucket bucket, int sms) {
     const int kv_heads = heads.kv;
     const auto queries = std::int64_t(tokens) * batch;
+    if (use_split_d(storage, heads)) {
+        const auto direct = sparse_gqa_direct_queries(heads, sms);
+        const int rows    = sparse_gqa_fallback_tile(storage).rows;
+        const bool verify =
+            tokens >= 2 && tokens <= 16 && queries >= 64 && queries <= kSparseGqaUnionWindow;
+        const bool prefill = batch == 1 && tokens >= 512;
+        if (verify || prefill) {
+            const auto groups   = std::int64_t(sparse_gqa_union_groups(tokens)) * batch * kv_heads;
+            const bool one_wave = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
+                                  bucket >= ContextBucket::K64 && groups <= 16 &&
+                                  tokens % SparseGqaUnionTile::queries == 0;
+            const int splits = queries < direct
+                                   ? int(std::clamp<std::int64_t>(
+                                         std::int64_t(one_wave ? 1 : 2) * sms / groups, 1, 8))
+                                   : 1;
+            return {rows, splits, SparseGqaInstance::BlockUnion, splits > 1};
+        }
+        if (tokens >= 8 && queries >= direct) return {16, 1, SparseGqaInstance::Grouped, false};
+
+        const auto groups = queries * kv_heads;
+        const int tiles =
+            int((std::min(context_bucket_tokens(bucket), std::uint32_t(kMaxSelectedTokens)) + rows -
+                 1) /
+                rows);
+        // Balance CTAs to exact multiples of GB10's 48 SMs:
+        // T=1 (groups=2) uses 24 splits -> 48 CTAs (1.0 wave, 25% less merge traffic);
+        // T=8 (groups=16) uses 9 splits -> 144 CTAs (3.0 waves).
+        const bool extra     = queries == 8 || (queries == 2 && bucket == ContextBucket::K2 &&
+                                            storage == KvCacheStorage::BFloat16);
+        const auto workers   = queries == 1 && groups == 2 ? std::int64_t(sms)
+                               : queries == 8              ? 3 * std::int64_t(sms)
+                                                           : 2 * std::int64_t(sms) +
+                                                   (extra ? 2 * std::int64_t(sms) / 3 : 0);
+        const int max_splits = std::min(tiles, 32);
+        const int splits     = queries < direct
+                                   ? int(std::clamp<std::int64_t>((workers + groups - 1) / groups, 1,
+                                                                  max_splits))
+                                   : 1;
+        auto plan          = SparseGqaPlan{rows, splits, SparseGqaInstance::Mma, splits > 1};
+        plan.direct_single = true;
+        plan.merge_node    = true;
+        return plan;
+    }
     if (queries >= sparse_gqa_direct_queries(heads, sms)) {
         if (tokens < 8) {
             // An eight-query prefix tile cannot fit inside one physical request.
@@ -68,8 +117,9 @@ int sparse_gqa_long_direct_tokens(ContextBucket bucket) {
     return bucket == ContextBucket::K2 ? 0 : 512;
 }
 
-SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts,
+SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCounts heads,
                                                  ContextBucket bucket, bool) {
+    if (use_split_d(storage, heads)) return {128, 256, 512};
     // The two-split Columns32 path at width 64 recovers parallelism for short
     // deep-history segments. At longer segment lengths the wider window retains reuse.
     if (bucket >= ContextBucket::K64) {
@@ -104,6 +154,9 @@ SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, HeadCounts 
     const auto staged = quantized && vector ? SparseGqaLoad::Staged : SparseGqaLoad::Direct;
     if (plan.instance == SparseGqaInstance::Grouped)
         return {staged, vector, 1, SparseGqaKernel::Columns16};
+    if (use_split_d(storage, heads))
+        return {quantized ? SparseGqaLoad::Aliased : SparseGqaLoad::Direct, vector, plan.splits,
+                SparseGqaKernel::SplitD};
     if (queries >= sparse_gqa_direct_queries(heads, sms)) {
         const auto load = plan.key_rows == 16   ? staged
                           : quantized && vector ? SparseGqaLoad::InPlace

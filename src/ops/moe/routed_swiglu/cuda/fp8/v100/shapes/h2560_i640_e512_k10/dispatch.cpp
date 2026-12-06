@@ -7,7 +7,7 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int) {
     plan.implementation = Implementation::BlockScaled;
     const int columns   = tokens <= 16 ? 8 : tokens <= 32 ? 16 : tokens <= 64 ? 32 : 64;
     plan.block_scaled   = {.format                = QType::FP8_E4M3FN_BLOCK128X128_BF16,
-                           .gate_columns          = tokens >= 257 ? 128 : columns,
+                           .gate_columns          = columns,
                            .down_columns          = columns,
                            .vector                = tokens <= 2,
                            .atomic_output         = tokens >= 128,

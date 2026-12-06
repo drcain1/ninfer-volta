@@ -2,8 +2,8 @@
 #include "ops/common/host/launch.h"
 #include "ops/common/host/operands.h"
 #include "ops/softmax_attention/qsa/indexer/score.cuh"
-#include "ops/softmax_attention/qsa/indexer/rtx5090/score_simt.cuh"
-#include "ops/softmax_attention/qsa/indexer/rtx5090/finish.cuh"
+#include "ops/softmax_attention/qsa/indexer/score_simt.cuh"
+#include "ops/softmax_attention/qsa/indexer/finish.cuh"
 
 #include <algorithm>
 
@@ -84,7 +84,7 @@ void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan wind
         return;
     }
     if (window.score == IndexerScore::Simt16) {
-        indexer_score_simt_kernel<Vector>
+        indexer_score_simt_pipeline_kernel<Vector>
             <<<window.score_workers, kIndexerSimtThreads, 0, stream>>>(a);
     } else {
         switch (window.query_tile) {

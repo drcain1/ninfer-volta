@@ -1,4 +1,4 @@
-#include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/plan.h"
+#include "ops/softmax_attention/qsa/sparse_gqa/v100/plan.h"
 #include "ops/softmax_attention/qsa/sparse_gqa/rtx5090/compact_schedule.h"
 #include "core/paged_kv_cache.h"
 

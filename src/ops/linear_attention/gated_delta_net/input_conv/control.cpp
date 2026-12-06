@@ -4,9 +4,8 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
 #include "ops/common/host/operands.h"
 #include "core/platform.h"
-#if NINFER_TARGET_RTX5090
-#    include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/control_launch.h"
-#elif NINFER_TARGET_V100
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/control_launch.h"
+#if NINFER_TARGET_V100
 #    include "ops/linear_attention/gated_delta_net/input_conv/v100/qpn_conv_control.h"
 #endif
 
@@ -93,12 +92,7 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
                                       op);
         }
     }
-#if NINFER_TARGET_RTX5090
-    if (plan.kernel == input::ConvKernel::Fp8Fused && input_weights.geometry.input_rows == 2048)
-        return detail::gdn_fp8_n12288_k2048::launch_control(
-            x, *input_weights.first, conv, source, destination, valid, out, *control_weights.first,
-            control, execution.stream());
-#elif NINFER_TARGET_V100
+#if NINFER_TARGET_V100
     if (input_weights.format == input::Format::Fp8 &&
         input_weights.first->layout == QuantLayout::VoltaQpn &&
         input_weights.geometry.input_rows == 2048 && input_weights.geometry.value_rows == 4096 &&
@@ -108,6 +102,10 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
             control, batch, execution.stream());
     }
 #endif
+    if (plan.kernel == input::ConvKernel::Fp8Fused && input_weights.geometry.input_rows == 2048)
+        return detail::gdn_fp8_n12288_k2048::launch_control(
+            x, *input_weights.first, conv, source, destination, valid, out, *control_weights.first,
+            control, execution.stream());
     {
         auto scope         = workspace.scope();
         const auto scratch = ctrl::allocate_workspace(workspace, control_weights.geometry,

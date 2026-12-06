@@ -16,12 +16,10 @@ LinearTopKProfile select_linear_topk_profile(QType qtype, std::int32_t head_rows
         if (head_rows == kLinearTopKMappedRows && qtype == QType::Q4_G64_FP16)
             return LinearTopKProfile::Q4Mapped;
     }
-#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     if (input_rows == 2048 && head_rows == kLinearTopKFullRows) {
         if (qtype == QType::FP8_E4M3FN_ROW_BF16) return LinearTopKProfile::Fp8Full2048;
         if (qtype == QType::Q4_G64_FP16) return LinearTopKProfile::Q4Full2048;
     }
-#endif
     throw std::invalid_argument("linear_topk: unsupported head profile");
 }
 
@@ -70,7 +68,7 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
 #if NINFER_TARGET_V100
         if (columns <= 16) return {launch_topk_q4_volta_small, 32};
 #endif
-        if (columns <= 16) return {select_topk_q4_n131072_k5120_sliced(columns), 16};
+        if (columns <= 16) return select_topk_q4_n131072_k5120_sliced(columns);
         if (columns > 128) {
 #if NINFER_TARGET_V100
             throw std::logic_error("linear_topk: large Q4 TMA path unsupported on V100");
@@ -79,34 +77,33 @@ LinearTopKPlan select_linear_topk(LinearTopKProfile profile, int columns) {
 #endif
         }
         return select_topk_q4_n131072_k5120_mma(columns);
-#if NINFER_TARGET_RTX5090 || NINFER_TARGET_V100
     case LinearTopKProfile::Fp8Full2048:
-#    if NINFER_TARGET_V100
+#if NINFER_TARGET_V100
         if (columns <= 16) return {launch_topk_fp8_volta_small, kLinearTopKGroupedRows};
-#    endif
-        if (columns <= 24)
-            return {select_topk_fp8_n248320_k2048_sliced(columns), kLinearTopKGroupedRows};
+#endif
+        if (columns <= 24) return select_topk_fp8_n248320_k2048_sliced(columns);
+#if NINFER_TARGET_SPARK
+        // For one or two token tiles the unwindowed producer avoids per-window merges.
+        if (columns <= 256) return select_topk_fp8_n248320_k2048_mma(columns);
+#endif
         if (columns > 128) return select_topk_fp8_n248320_k2048_large();
         return select_topk_fp8_n248320_k2048_mma(columns);
     case LinearTopKProfile::Q4Full2048:
-#    if NINFER_TARGET_V100
+#if NINFER_TARGET_V100
         if (columns <= 16) return {launch_topk_q4_volta_small, 32};
-#    endif
-        if (columns <= 16)
-            return {select_topk_q4_n248320_k2048_sliced(columns), kLinearTopKDirectRows};
+#endif
+        if (columns <= 16) return select_topk_q4_n248320_k2048_sliced(columns);
+#if NINFER_TARGET_SPARK
+        if (columns > 32 && columns <= 64) return select_topk_q4_n248320_k2048_tma(columns);
+#endif
         if (columns > 128) {
-#    if NINFER_TARGET_V100
+#if NINFER_TARGET_V100
             throw std::logic_error("linear_topk: large Q4 TMA path unsupported on V100");
-#    else
+#else
             return select_topk_q4_n248320_k2048_large();
-#    endif
+#endif
         }
         return select_topk_q4_n248320_k2048_mma(columns);
-#else
-    case LinearTopKProfile::Fp8Full2048:
-    case LinearTopKProfile::Q4Full2048:
-        break;
-#endif
     }
     throw std::logic_error("linear_topk: unknown profile");
 }

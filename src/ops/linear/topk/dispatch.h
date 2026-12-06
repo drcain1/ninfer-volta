@@ -46,13 +46,14 @@ void launch_topk_q4_volta_small(const Tensor&, const Weight&, const Tensor*,
                                 const LinearTopKWorkspace&, cudaStream_t);
 void launch_topk_fp8_volta_small(const Tensor&, const Weight&, const Tensor*,
                                  const LinearTopKWorkspace&, cudaStream_t);
-LinearTopKProducer select_topk_q4_n131072_k5120_sliced(int columns);
+LinearTopKPlan select_topk_q4_n131072_k5120_sliced(int columns);
 LinearTopKPlan select_topk_q4_n131072_k5120_mma(int columns);
 
-LinearTopKProducer select_topk_fp8_n248320_k2048_sliced(int columns);
+LinearTopKPlan select_topk_fp8_n248320_k2048_sliced(int columns);
 LinearTopKPlan select_topk_fp8_n248320_k2048_mma(int columns);
 LinearTopKPlan select_topk_fp8_n248320_k2048_large();
-LinearTopKProducer select_topk_q4_n248320_k2048_sliced(int columns);
+LinearTopKPlan select_topk_q4_n248320_k2048_sliced(int columns);
 LinearTopKPlan select_topk_q4_n248320_k2048_mma(int columns);
 LinearTopKPlan select_topk_q4_n248320_k2048_large();
+LinearTopKPlan select_topk_q4_n248320_k2048_tma(int columns);
 } // namespace ninfer::ops::detail
