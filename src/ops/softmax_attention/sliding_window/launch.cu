@@ -162,19 +162,29 @@ void launch_causal_sliding_window_attention(const Tensor& q, const Tensor& query
     constexpr int Group   = 8;
     const auto launch     = [&]<int KeyBlock>() {
         dispatch_tokens(plan.tokens, [&]<int Tokens, int>() {
-            constexpr int Warps             = std::min((Tokens + 1) / 2, KeyBlock / 8);
-            constexpr int QueryTiles        = (Tokens * Group + Warps * 16 - 1) / (Warps * 16);
-            constexpr std::size_t SmemBytes = 2u * KeyBlock * kContextQueryHeadDim * sizeof(__half);
-            const dim3 grid(KVHeads * QueryTiles, plan.split_capacity, q.ne[3]);
             const auto* pos   = static_cast<const std::int32_t*>(positions.data);
             const auto* valid = static_cast<const std::int32_t*>(valid_columns.data);
             auto* acc         = static_cast<float*>(partial_acc.data);
             auto* m           = static_cast<float*>(partial_m.data);
             auto* l           = static_cast<float*>(partial_l.data);
             auto* output      = static_cast<__nv_bfloat16*>(out.data);
-            sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, false, KVHeads,
-                                                              Group, true>
-                <<<grid, Warps * 32, SmemBytes, stream>>>(
+#if NINFER_TARGET_V100
+            if constexpr (KeyBlock == 32) {
+                constexpr int VoltaWarps        = causal_sliding_window_volta_warps<Tokens>();
+                constexpr int QueryTiles        = Tokens <= 8 ? 1 : 2;
+                constexpr std::size_t VoltaSmem = causal_sliding_window_volta_smem_bytes<Tokens>();
+                constexpr auto kernel = causal_sliding_window_attention_volta_gqa_kernel<Tokens>;
+                if constexpr (VoltaSmem > 32768) {
+                    static const bool configured = []() {
+                        (void)cudaFuncSetAttribute(kernel,
+                                                   cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                   cudaSharedmemCarveoutMaxShared);
+                        return true;
+                    }();
+                    (void)configured;
+                }
+                const dim3 grid(KVHeads * QueryTiles, plan.split_capacity, q.ne[3]);
+                kernel<<<grid, VoltaWarps * 32, VoltaSmem, stream>>>(
                     static_cast<const __nv_bfloat16*>(q.data),
                     static_cast<const __nv_bfloat16*>(query_k.data),
                     static_cast<const __nv_bfloat16*>(query_v.data), pos, valid,
@@ -183,8 +193,29 @@ void launch_causal_sliding_window_attention(const Tensor& q, const Tensor& query
                     common::operand::state_field_base<const __nv_bfloat16>(context.k),
                     common::operand::state_field_base<const __half>(context.v),
                     static_cast<int>(context.padded_capacity), plan.window - 1, plan.max_context,
-                    plan.split_capacity, scale, acc, m, l, output);
-            CUDA_CHECK(cudaGetLastError());
+                    plan.split_capacity, scale, acc, m, l);
+                CUDA_CHECK(cudaGetLastError());
+            } else
+#endif
+            {
+                constexpr int Warps             = std::min((Tokens + 1) / 2, KeyBlock / 8);
+                constexpr int QueryTiles        = (Tokens * Group + Warps * 16 - 1) / (Warps * 16);
+                constexpr std::size_t SmemBytes = 2u * KeyBlock * kContextQueryHeadDim * sizeof(__half);
+                const dim3 grid(KVHeads * QueryTiles, plan.split_capacity, q.ne[3]);
+                sliding_window_attention_split_partial_kernel<Tokens, Warps, KeyBlock, false,
+                                                              KVHeads, Group, true>
+                    <<<grid, Warps * 32, SmemBytes, stream>>>(
+                        static_cast<const __nv_bfloat16*>(q.data),
+                        static_cast<const __nv_bfloat16*>(query_k.data),
+                        static_cast<const __nv_bfloat16*>(query_v.data), pos, valid,
+                        static_cast<const std::int64_t*>(context.k.records.byte_offsets.data),
+                        static_cast<const std::int64_t*>(context.v.records.byte_offsets.data),
+                        common::operand::state_field_base<const __nv_bfloat16>(context.k),
+                        common::operand::state_field_base<const __half>(context.v),
+                        static_cast<int>(context.padded_capacity), plan.window - 1, plan.max_context,
+                        plan.split_capacity, scale, acc, m, l, output);
+                CUDA_CHECK(cudaGetLastError());
+            }
 
             const auto reduce = [&]<int ReduceWarps>() {
                 constexpr int Rows = KVHeads * Group * Tokens;

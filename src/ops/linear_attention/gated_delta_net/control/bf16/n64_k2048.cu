@@ -15,6 +15,28 @@ void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratc
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+#elif NINFER_TARGET_V100
+    if (plan.kernel == Kernel::TiledGemv) {
+        const int t = in.x.ne[1];
+        const auto launch = [&]<int Cols>() {
+            tiled_gemv_kernel<32, 2048, Cols, 256>
+                <<<dim3(64, (t + Cols - 1) / Cols), 256, 0, e.stream()>>>(
+                    static_cast<const __nv_bfloat16*>(in.x.data),
+                    static_cast<const __nv_bfloat16*>(in.a),
+                    static_cast<const __nv_bfloat16*>(in.b),
+                    static_cast<const float*>(in.a_log.data),
+                    static_cast<const float*>(in.dt_bias.data), static_cast<float*>(out.g.data),
+                    static_cast<float*>(out.beta.data), t);
+        };
+        if (t == 1)
+            launch.template operator()<1>();
+        else if (t <= 4)
+            launch.template operator()<4>();
+        else
+            launch.template operator()<8>();
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 #endif
     using Geometry = MmaGeometry<32, 2048, 64>;
     bool launched  = false;

@@ -6,6 +6,8 @@
 #include "core/platform.h"
 #if NINFER_TARGET_RTX5090
 #    include "ops/linear_attention/gated_delta_net/input_conv/fp8/rtx5090/control_launch.h"
+#elif NINFER_TARGET_V100
+#    include "ops/linear_attention/gated_delta_net/input_conv/v100/qpn_conv_control.h"
 #endif
 
 namespace ninfer::ops {
@@ -96,6 +98,15 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
         return detail::gdn_fp8_n12288_k2048::launch_control(
             x, *input_weights.first, conv, source, destination, valid, out, *control_weights.first,
             control, execution.stream());
+#elif NINFER_TARGET_V100
+    if (input_weights.format == input::Format::Fp8 &&
+        input_weights.first->layout == QuantLayout::VoltaQpn &&
+        input_weights.geometry.input_rows == 2048 && input_weights.geometry.value_rows == 4096 &&
+        control_weights.geometry.heads == 32 && batch.tokens >= 1 && batch.tokens <= 8) {
+        return detail::gdn_v100::launch_qpn_conv_control(
+            x, *input_weights.first, conv, source, destination, valid, out, control_weights,
+            control, batch, execution.stream());
+    }
 #endif
     {
         auto scope         = workspace.scope();

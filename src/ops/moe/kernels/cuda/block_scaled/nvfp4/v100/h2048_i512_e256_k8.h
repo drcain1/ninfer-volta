@@ -100,8 +100,9 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             CudaExecutionView execution, bool programmatic = false, bool shared_prepared = false);
 
 bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
-                                  const ExpertRoutes& routes, const Tensor& coefficient,
-                                  const routing::RouteStorage& router, const Storage& storage,
-                                  TokenValidity validity, CudaExecutionView execution);
+                                  const ExpertRoutes& routes, ExpertSubset subset,
+                                  const Tensor& coefficient, const routing::RouteStorage& router,
+                                  const Storage& storage, TokenValidity validity,
+                                  CudaExecutionView execution);
 
 } // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048

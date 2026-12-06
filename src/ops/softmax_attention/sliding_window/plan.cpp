@@ -1,4 +1,5 @@
 #include "ops/softmax_attention/sliding_window/plan.h"
+#include "core/platform.h"
 
 #include <algorithm>
 #include <limits>
@@ -72,6 +73,27 @@ select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std:
             "causal_sliding_window_attention: unsupported head/window profile");
     validate_extent(bucket, batch, tokens, "causal_sliding_window_attention");
 
+#if NINFER_TARGET_V100
+    // Volta HMMA.884 causal SWA uses 32-key tiles and targets ~64-128 CTAs across 80 SMs.
+    const int key_block    = 32;
+    const int reduce_warps = batch <= 2 ? 1 : 4;
+    int splits;
+    if (batch == 1)
+        splits = 32;
+    else if (batch == 2)
+        splits = 20;
+    else if (batch <= 4)
+        splits = 16;
+    else if (batch <= 8)
+        splits = 8;
+    else if (batch <= 16)
+        splits = 4;
+    else
+        splits = std::max(2, 1 + 63 / batch);
+    return {{geometry, tokens, reduce_warps, splits, std::numeric_limits<std::int32_t>::max(),
+             static_cast<int>(window)},
+            key_block};
+#else
     // On SM120a, 16-key tiles shorten the work per split for thin query blocks.
     // At B=1, T=8 they also expose two query CTAs per KV head. The larger tile
     // reuses each K/V load across more query rows at higher batch and query widths.
@@ -97,6 +119,7 @@ select_causal_sliding_window_attention_plan(AttentionHeadGeometry geometry, std:
     return {{geometry, tokens, reduce_warps, splits, std::numeric_limits<std::int32_t>::max(),
              static_cast<int>(window)},
             key_block};
+#endif
 }
 
 BlockSlidingWindowAttentionPlan

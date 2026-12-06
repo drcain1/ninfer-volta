@@ -23,6 +23,8 @@ constexpr std::array kN96K5120{
 constexpr std::array kN64K2048{
 #if NINFER_TARGET_RTX5090
     Route{1, 16, {Kernel::TiledGemv, 1}}, Route{17, 127, mma(64, 16)},
+#elif NINFER_TARGET_V100
+    Route{1, 32, {Kernel::TiledGemv, 1}}, Route{33, 127, mma(64, 16)},
 #else
     Route{1, 127, mma(64, 16)},
 #endif

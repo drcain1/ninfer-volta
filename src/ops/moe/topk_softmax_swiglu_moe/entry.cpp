@@ -130,9 +130,15 @@ void topk_softmax_swiglu_moe(const Tensor& x, const MoeProfile& profile, const M
                 routing::launch_shared_gate(input, weights.control, storage.shared, token_validity,
                                             execution);
             } else {
+#if NINFER_TARGET_V100
+                fused = kernel::nvfp4_h2048::launch_decode_control_shared(
+                    input, weights, storage.routes, subset, storage.shared, storage.route,
+                    storage.nvfp4, token_validity, execution);
+#else
                 fused = kernel::nvfp4_h2048::launch_decode_control_shared(
                     input, weights, storage.routes, storage.shared, storage.route, storage.nvfp4,
                     token_validity, execution);
+#endif
                 if (!fused)
                     routing::launch_route(input, weights.control, storage.routes, storage.shared,
                                           plan.router, storage.route, {}, token_validity,

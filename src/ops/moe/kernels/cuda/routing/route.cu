@@ -267,10 +267,10 @@ void launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
     } else if (plan.algorithm == RouterAlgorithm::TokenTile) {
         if (plan.programmatic) {
             CUDA_CHECK(pdl::launch_dependent({dim3(tokens), dim3(128), 0, stream},
-                                             select_routes<S, true>, storage.scores, ids, alpha,
-                                             beta, true, validity));
+                                             select_routes<S, true, true>, storage.scores, ids,
+                                             alpha, beta, true, validity));
         } else {
-            select_routes<S, true>
+            select_routes<S, true, true>
                 <<<tokens, 128, 0, stream>>>(storage.scores, ids, alpha, beta, false, validity);
             CUDA_CHECK(cudaGetLastError());
         }
