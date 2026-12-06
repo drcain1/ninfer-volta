@@ -30,6 +30,9 @@ host_capacity = "0B" # GPU VRAM already holds ~884K FP8 KV tokens (~3.4 x 262K);
 backend = "dflash2"
 draft_tokens = 7
 proposal_head = "full" # "full" (FP8 Volta QPN HMMA, higher acceptance) or "optimized" (Q4 head, slightly faster/round).
+# Optional context-lookup n-gram drafting (works standalone with backend = "none" or hybrid with dflash2/mtp):
+# lookup_ngram = 5
+# lookup_draft_tokens = 7 # Up to 15 in standalone mode (backend = "none"), or <= draft_tokens in hybrid mode.
 
 [vision]
 memory_budget = "1GiB"
