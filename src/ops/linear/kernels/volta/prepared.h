@@ -32,6 +32,9 @@ VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tok
     if (tokens >= 128) {
         out.weights = arena.alloc_bytes(std::size_t(n) * k * 2, 256).data;
         out.results = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4, 256).data);
+    } else if (tokens <= 8 && n <= 2048 && k >= 4096) {
+        out.results =
+            static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4 * 4, 256).data);
     }
     return out;
 }
@@ -39,7 +42,13 @@ VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tok
 inline std::size_t volta_linear_capacity(int n, int k, int tokens) {
     WorkspaceLayoutBuilder layout;
     (void)allocate_volta_linear(layout, n, k, tokens);
-    return layout.peak_bytes(1);
+    std::size_t peak = layout.peak_bytes(1);
+    if (tokens > 8 && tokens < 128 && n <= 2048 && k >= 4096) {
+        WorkspaceLayoutBuilder small_layout;
+        (void)allocate_volta_linear(small_layout, n, k, 8);
+        peak = std::max(peak, small_layout.peak_bytes(1));
+    }
+    return peak;
 }
 
 void volta_linear_projection(const Tensor&, const Weight&, std::span<const Tensor>,

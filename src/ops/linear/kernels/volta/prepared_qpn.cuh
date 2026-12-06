@@ -663,4 +663,141 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
     }
 }
 
+// Split-K VoltaQpn kernel for narrow-N, wide-K decode/verify shapes (e.g. N=2048, K=4096, T<=8)
+// where N/32 = 64 CTAs under-fills V100's 80 SMs. Splits K across SplitK CTAs (4x -> 256 CTAs)
+// so all 80 SMs stay saturated in a single wave, writing tiny L2-resident FP32 partials.
+template <int Warps, int SplitK, class Operands>
+__global__ __launch_bounds__(Warps * 32, (16 / Warps) > 0 ? (16 / Warps) : 1) void
+volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
+                        unsigned* __restrict__ split_max) {
+    static_assert(volta_packed_v<Operands> && !volta_nvfp4_v<Operands>);
+    constexpr int Threads = Warps * 32;
+    __shared__ float partial[Warps][8 * 32];
+    __shared__ unsigned s_max[Warps][8];
+
+    const int lane   = threadIdx.x & 31;
+    const int warp   = threadIdx.x >> 5;
+    const int qp     = (lane >> 2) & 3;
+    const int r      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int split  = int(blockIdx.z);
+    const int tokens = p.tokens;
+    const auto* x    = p.x;
+
+    const int weight_row = int(blockIdx.x) * 32 + qp * 8 + r;
+    const int safe_row   = min(weight_row, p.rows - 1);
+    float c[8]           = {};
+    unsigned tok_max     = 0u;
+
+    const int chunks             = p.k / 16;
+    const int total_warps        = SplitK * Warps;
+    const int global_warp        = split * Warps + warp;
+    const int base_c             = chunks / total_warps;
+    const int rem_c              = chunks % total_warps;
+    const int begin              = global_warp * base_c + (global_warp < rem_c ? global_warp : rem_c);
+    const int end                = begin + base_c + (global_warp < rem_c ? 1 : 0);
+    const std::int64_t tile_base = volta_qpn_tile_base(safe_row, p.k);
+
+    auto consume_bf16 = [&](int group, const half2 (&b)[8]) {
+        const auto* bv = reinterpret_cast<const unsigned*>(b);
+        uint4 raw[2]   = {};
+        if (r < tokens) {
+            const auto* source = x + std::int64_t(r) * p.k + group * 16;
+            raw[0]             = volta_bf16_u4_to_fp16_u4_track(
+                __ldg(reinterpret_cast<const uint4*>(source)), tok_max);
+            raw[1] = volta_bf16_u4_to_fp16_u4_track(
+                __ldg(reinterpret_cast<const uint4*>(source + 8)), tok_max);
+        }
+        const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
+    };
+
+    constexpr int kBatch = 4;
+    const auto* cp =
+        reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
+    int cb = begin;
+    for (; cb + kBatch <= end; cb += kBatch) {
+        uint4 cw[kBatch];
+#pragma unroll
+        for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
+#pragma unroll
+        for (int u = 0; u < kBatch; ++u) {
+            half2 b[8];
+            volta_decode_packed_group<Operands>(cw[u], 0u, b);
+            consume_bf16(cb + u, b);
+        }
+        cp += kBatch * 32;
+    }
+    for (; cb < end; ++cb) {
+        half2 b[8];
+        volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
+        consume_bf16(cb, b);
+        cp += 32;
+    }
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int token = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int col   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+        partial[warp][token * 32 + qp * 8 + col] = c[i];
+    }
+    if (qp == 0) s_max[warp][r] = tok_max;
+    __syncthreads();
+
+    if (blockIdx.x == 0 && threadIdx.x < tokens) {
+        unsigned mx = 0u;
+#pragma unroll
+        for (int w = 0; w < Warps; ++w) mx = max(mx, s_max[w][threadIdx.x]);
+        split_max[split * tokens + threadIdx.x] = mx;
+    }
+
+    for (int e = threadIdx.x; e < tokens * 32; e += Threads) {
+        const int local = e & 31;
+        const int token = e >> 5;
+        const int row   = int(blockIdx.x) * 32 + local;
+        if (row < p.rows) {
+            float value = 0.f;
+#pragma unroll
+            for (int w = 0; w < Warps; ++w) value += partial[w][e];
+            partials[(std::int64_t(split) * tokens + token) * p.rows + row] = value;
+        }
+    }
+}
+
+template <int SplitK, class Operands, class Output, class Epilogue>
+__global__ __launch_bounds__(256, 2) void volta_direct_qpn_splitk_reduce(
+    Operands p, const float* __restrict__ partials, const unsigned* __restrict__ split_max,
+    Output output, Epilogue epilogue) {
+    __shared__ std::uint8_t s_tok_fb[8];
+    const int tid    = int(threadIdx.x);
+    const int tokens = p.tokens;
+    if (tid < tokens) {
+        unsigned mx = 0u;
+#pragma unroll
+        for (int s = 0; s < SplitK; ++s) mx = max(mx, split_max[s * tokens + tid]);
+        s_tok_fb[tid] = ((mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    if (tid >= tokens * 32) return;
+    const int local = tid & 31;
+    const int token = tid >> 5;
+    const int row   = int(blockIdx.x) * 32 + local;
+    if (row >= p.rows) return;
+
+    float value = 0.f;
+    if (__builtin_expect(s_tok_fb[token] != 0u, false)) {
+        const auto* xt = p.x + std::int64_t(token) * p.k;
+        for (int k = 0; k < p.k; ++k)
+            value = fmaf(__bfloat162float(xt[k]), volta_weight(p, row, k), value);
+        value *= volta_weight_factor(p, row);
+    } else {
+#pragma unroll
+        for (int s = 0; s < SplitK; ++s)
+            value += partials[(std::int64_t(s) * tokens + token) * p.rows + row];
+        value *= 256.f * volta_weight_factor(p, row);
+    }
+    output.store(row, token, epilogue.apply(row, token, value));
+}
+
 } // namespace ninfer::ops::detail

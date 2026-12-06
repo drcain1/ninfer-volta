@@ -42,13 +42,31 @@ void launch_direct_qpn(Operands p, Output output, Epilogue epilogue, cudaStream_
 
 template <int Tiles, bool Paired, class Operands, class Output, class Epilogue>
 void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
-                             VoltaPreparedActivation prepared, cudaStream_t stream) {
+                             VoltaPreparedActivation prepared, VoltaLinearScratch scratch,
+                             cudaStream_t stream) {
     if constexpr (volta_packed_v<Operands>) {
         if (p.rows <= 34816) {
             if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) {
                 if constexpr (Tiles == 1) {
+                    if constexpr (!Paired) {
+                        if (p.rows <= 2048 && p.k >= 4096 && scratch.results != nullptr &&
+                            scratch.metadata != nullptr) {
+                            constexpr int kSplitK     = 4;
+                            const unsigned row_blocks = static_cast<unsigned>((p.rows + 31) / 32);
+                            auto* split_max           = static_cast<unsigned*>(scratch.metadata);
+                            volta_direct_qpn_splitk<4, kSplitK>
+                                <<<dim3(row_blocks, 1, kSplitK), 4 * 32, 0, stream>>>(
+                                    p, scratch.results, split_max);
+                            volta_direct_qpn_splitk_reduce<kSplitK>
+                                <<<row_blocks, 256, 0, stream>>>(p, scratch.results, split_max,
+                                                                 output, epilogue);
+                            return;
+                        }
+                    }
                     if (p.k == 6144)
                         return launch_direct_qpn<1, 16, Paired>(p, output, epilogue, stream);
+                    if (p.rows >= 4096)
+                        return launch_direct_qpn<1, 4, Paired>(p, output, epilogue, stream);
                     return launch_direct_qpn<1, 8, Paired>(p, output, epilogue, stream);
                 } else {
                     return launch_direct_qpn<2, 8, Paired>(p, output, epilogue, stream);
@@ -91,9 +109,9 @@ void launch_operands(Operands p, Output output, Epilogue epilogue,
                                            static_cast<half*>(scratch.weights), scratch.results,
                                            stream);
     } else if (p.tokens <= 8) {
-        dispatch_prepared_small<1, Paired>(p, output, epilogue, prepared, stream);
+        dispatch_prepared_small<1, Paired>(p, output, epilogue, prepared, scratch, stream);
     } else {
-        dispatch_prepared_small<2, Paired>(p, output, epilogue, prepared, stream);
+        dispatch_prepared_small<2, Paired>(p, output, epilogue, prepared, scratch, stream);
     }
 }
 
