@@ -18,6 +18,10 @@ public:
     bool require(std::optional<ple::Ticket>&, runtime::ExecutionTicket, std::span<const WorkRow>,
                  std::uint32_t tokens, std::uint32_t rows, bool proposals = false,
                  std::span<const std::uint32_t> segments = {});
+    bool require_lookup(std::optional<ple::Ticket>&, runtime::ExecutionTicket,
+                        std::span<const WorkRow>,
+                        std::span<const std::vector<TokenId>> lookup_drafts, std::uint32_t tokens,
+                        std::uint32_t rows);
     void lookup(const execution::BatchView&, ParallelExecution*, const PackedInputLayout* = nullptr,
                 const ops::RaggedSequenceView* = nullptr);
     const CudaCompletionEvent* collective_ready() const;

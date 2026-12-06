@@ -41,7 +41,8 @@ void RankProgramImpl::commit_mtp(const Commit& commit) {
         const auto f     = rows[b].main_frontier;
         const auto pairs = mtp_history_frontier(f + decision.accepted) - rows[b].mtp_frontier;
         const std::uint32_t reused =
-            f && decision.accepted && compute->verify && compute->verify->extents[b] > 0;
+            f && decision.accepted && compute->verify && !compute->lookup &&
+            compute->verify->extents[b] > 0;
         skip[b]  = !f ? 1 : reused;
         bases[b] = rows[b].mtp_frontier + reused;
         rebuild_history |= pairs > reused;
@@ -209,6 +210,58 @@ void RankProgramImpl::execute_dflash_commit(int batch, int width, bool count_tok
     const auto sample = packed_tensor(
         io.pending_sample, {dimension(parameters.profile->config.text.hidden), width, batch});
     ops::scatter_batch_columns(sample, row(io.dflash->last_columns),
+                               resources.states->sample_hidden(main.destination_offsets), cuda);
+    update_decode_counts(width, batch, record_counts, count_tokens);
+}
+
+void RankProgramImpl::commit_lookup(const Commit& commit) {
+    const auto& f    = *compute;
+    const auto& io   = resources.buffers();
+    const auto batch = dimension(f.physical.rows);
+    const auto i32   = [&](const TensorRegion& r) {
+        return static_cast<std::int32_t*>(host_tensor(r).data);
+    };
+    auto* accepted      = i32(io.batch.accepted_columns);
+    auto* count_columns = i32(io.batch.count_columns);
+    auto* last          = i32(*io.speculative->last_columns);
+    auto* dest = static_cast<std::int64_t*>(host_tensor(io.commit_destination_offsets).data);
+    bool any = false, count_tokens = false;
+    for (int b = 0; b < batch; ++b) {
+        accepted[b] = count_columns[b] = 0;
+        last[b] = dest[b] = -1;
+    }
+    for (std::size_t b = 0; b < f.rows.size(); ++b) {
+        const auto& decision = commit.rows[b];
+        accepted[b]          = dimension(decision.accepted);
+        last[b]              = accepted[b] - 1;
+        dest[b]              = decision.states.at(parameters.profile->local.rank).destination;
+        const auto& sampling = f.rows[b].sampling;
+        if (sampling.presence_penalty || sampling.frequency_penalty) count_columns[b] = accepted[b];
+        any |= accepted[b] != 0;
+        count_tokens |= count_columns[b] != 0;
+    }
+    if (!any) return;
+    copy_bytes_async(io.commit_ingress.bind(resources.persistent()),
+                     resources.ingress().subspan(io.commit_ingress.offset - io.host_region.offset,
+                                                 io.commit_ingress.bytes),
+                     cuda);
+    if (f.graph)
+        graphs->commit(*f.graph_route, false, count_tokens);
+    else
+        execute_lookup_commit(batch, dimension(f.tokens), count_tokens);
+}
+
+void RankProgramImpl::execute_lookup_commit(int batch, int width, bool count_tokens,
+                                            const SectionRecorder& record_counts) {
+    const auto& io = resources.buffers();
+    const auto row = [&](const TensorRegion& r) { return device_tensor(r).slice(0, 0, batch); };
+    const auto accepted      = row(io.batch.accepted_columns);
+    auto main                = resources.main_batch(width, batch, shape.max_context);
+    main.destination_offsets = row(io.commit_destination_offsets);
+    if (width > 1) fold_main(width, batch, main, accepted);
+    const auto sample = packed_tensor(
+        io.pending_sample, {dimension(parameters.profile->config.text.hidden), width, batch});
+    ops::scatter_batch_columns(sample, row(*io.speculative->last_columns),
                                resources.states->sample_hidden(main.destination_offsets), cuda);
     update_decode_counts(width, batch, record_counts, count_tokens);
 }

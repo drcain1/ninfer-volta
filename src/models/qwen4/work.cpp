@@ -139,11 +139,12 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
     const std::size_t width = shape.draft_tokens + 1;
     // Presence, target width, proposal geometry, path and optional graph entry.
     constexpr std::size_t route_bytes = 1 + 4 + 4 + 4 + 1 + 1 + 4;
+    const std::size_t lookup_bytes    = 8 + batch * (8 + 4 * shape.draft_tokens);
     const auto work =
         std::max({payload(1, chunk, 20 * chunk),
                   header + context::ragged_write_action_capacity(batch, pools, chunk) + 136 +
                       batch * 210 + 20 * chunk,
-                  payload(batch, width, 16) + route_bytes,
+                  payload(batch, width, 16) + route_bytes + lookup_bytes,
                   payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
                          TokenCounts::encoded_capacity(public_tokens) + 16 * batch;
@@ -348,6 +349,14 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                 if (shape.purpose != EnginePurpose::Generation || !shape.draft_tokens ||
                     operation.draft_extents.size() != rows.size())
                     throw std::invalid_argument("Qwen4 speculative work is unavailable");
+                const bool has_lookup = !operation.lookup_drafts.empty();
+                if (has_lookup) {
+                    if (shape.lookup_ngram < 2 || operation.lookup_drafts.size() != rows.size())
+                        throw std::invalid_argument("invalid Qwen4 context-lookup drafts");
+                } else if (shape.speculative == SpeculativeBackend::None) {
+                    throw std::invalid_argument(
+                        "standalone lookup speculative work requires lookup_drafts");
+                }
                 bool any = false;
                 for (std::size_t i = 0; i < rows.size(); ++i) {
                     const auto extent = operation.draft_extents[i];
@@ -359,6 +368,12 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                         (extent && shape.speculative == SpeculativeBackend::DFlash2 &&
                          shape.draft_tokens > room))
                         throw std::invalid_argument("invalid Qwen4 speculative input extent");
+                    if (has_lookup) {
+                        if (operation.lookup_drafts[i].size() != extent)
+                            throw std::invalid_argument(
+                                "Qwen4 lookup drafts differ from verified extent");
+                        tokens(operation.lookup_drafts[i], vocabulary);
+                    }
                     any |= extent != 0;
                 }
                 if (!any)

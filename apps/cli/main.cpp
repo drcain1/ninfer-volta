@@ -217,7 +217,10 @@ void print_generation_summary(const ninfer::GenerationResult& result,
 
     const ninfer::SpeculativeStats& speculative = result.stats.speculative;
     if (speculative.enabled) {
-        const std::string backend = ninfer::product::speculative_backend_name(speculative.backend);
+        const std::string backend =
+            speculative.backend == ninfer::SpeculativeBackend::None
+                ? "lookup"
+                : ninfer::product::speculative_backend_name(speculative.backend);
         print_metric(backend + " length policy", ninfer::product::speculative_length_policy_name(
                                                      engine.options().speculative.length_policy));
         print_metric(backend + " draft window", std::to_string(speculative.draft_window));

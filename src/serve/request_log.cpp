@@ -276,7 +276,11 @@ Json error_json(const ApiError& error) {
 }
 
 Json speculative_json(const RequestStats& metrics) {
-    return Json{{"backend", product::speculative_backend_name(metrics.speculative.backend)},
+    const char* backend = (metrics.speculative.enabled &&
+                           metrics.speculative.backend == SpeculativeBackend::None)
+                              ? "lookup"
+                              : product::speculative_backend_name(metrics.speculative.backend);
+    return Json{{"backend", backend},
                 {"draft_window", metrics.speculative.draft_window},
                 {"rounds", metrics.speculative.rounds},
                 {"proposed_tokens", metrics.speculative.proposed_tokens},

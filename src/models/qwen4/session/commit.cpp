@@ -267,11 +267,12 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& row            = result.rows[b];
         if (batch.decode_ && p.shape.draft_tokens) {
             const auto& output = tx.result->rows[b];
-            auto* feedback     = p.shape.length_policy == SpeculativeLengthPolicy::Adaptive
+            auto* feedback     = (!tx.is_lookup && p.shape.speculative != SpeculativeBackend::None &&
+                              p.shape.length_policy == SpeculativeLengthPolicy::Adaptive)
                                      ? &s.speculative_state
                                      : nullptr;
             const auto proposed =
-                output.drafts && p.shape.speculative == SpeculativeBackend::DFlash2
+                output.drafts && !tx.is_lookup && p.shape.speculative == SpeculativeBackend::DFlash2
                     ? tx.round->route().head_columns
                     : output.drafts;
             speculative::record_speculative_commit(

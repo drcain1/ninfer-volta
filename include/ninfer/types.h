@@ -66,6 +66,21 @@ struct SpeculativeOptions {
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
+    // Context-lookup n-gram drafting: 0 disables; >= 2 matches trailing N-gram in sequence ledger.
+    std::uint32_t lookup_ngram = 0;
+    // Max draft tokens proposed per lookup hit (0 = auto: draft_tokens if > 0, else 7; max 15).
+    std::uint32_t lookup_draft_tokens = 0;
+
+    [[nodiscard]] constexpr std::uint32_t effective_lookup_draft_tokens() const noexcept {
+        if (lookup_ngram < 2) return 0;
+        if (lookup_draft_tokens != 0) return lookup_draft_tokens;
+        return draft_tokens != 0 ? draft_tokens : 7U;
+    }
+
+    [[nodiscard]] constexpr std::uint32_t effective_draft_tokens() const noexcept {
+        if (backend != SpeculativeBackend::None) return draft_tokens;
+        return effective_lookup_draft_tokens();
+    }
 };
 
 enum class StartupPhase : std::uint8_t {

@@ -261,7 +261,10 @@ OperationalRecord render_request_done(const RequestLogContext& context,
     }
     const auto& spec = metrics.speculative;
     if (spec.enabled && (spec.drafted_tokens || spec.bypass_steps)) {
-        out << " | " << product::speculative_backend_name(spec.backend);
+        out << " | "
+            << (spec.backend == SpeculativeBackend::None
+                    ? "lookup"
+                    : product::speculative_backend_name(spec.backend));
         if (spec.drafted_tokens)
             out << " accepted " << product::format_pretty_count(spec.accepted_tokens) << '/'
                 << product::format_pretty_count(spec.drafted_tokens) << " ("

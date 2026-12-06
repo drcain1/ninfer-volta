@@ -208,7 +208,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
                                            const ReadoutRecorder& record) {
             p.gpu_timer.begin_target(true);
             if (batch.tokens == 1) p.install_decode(batch.batch);
-            else if (p.parameters.draft)
+            else if (!p.parameters.mtp)
                 p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
             auto run         = main_run(p, batch, p.cuda);
             std::size_t next = 0;
@@ -233,7 +233,7 @@ ResidentTargetCapture bind_resident(RankProgramImpl& p, ops::ContextBucketRange 
             if (!verify) p.install_decode(batch.batch);
             p.gpu_timer.begin_target(true);
             if (verify) {
-                if (p.parameters.draft)
+                if (!p.parameters.mtp)
                     p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
                 p.read_drafts(batch, readback);
             }
@@ -267,7 +267,7 @@ OffloadedTargetCapture bind_offloaded(RankProgramImpl& p, ops::ContextBucketRang
                                    .physical_tokens = geometry.physical_tokens};
     capture.prefix = [&p, batch, run] {
         if (batch.tokens == 1) p.install_decode(batch.batch);
-        else if (p.parameters.draft)
+        else if (!p.parameters.mtp)
             p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
         if (!p.ple_driver.requires_handoff()) {
             p.gpu_timer.begin_target(true);
@@ -352,7 +352,7 @@ void warmup_readouts(RankProgramImpl& p, GraphInputs& inputs, ops::ContextBucket
 void warmup_target(RankProgramImpl& p, execution::BatchView batch) {
     const bool verify = batch.tokens > 1;
     if (!verify) p.install_decode(batch.batch);
-    else if (p.parameters.draft)
+    else if (!p.parameters.mtp)
         p.prepare_verify_ids(batch, dimension(p.shape.draft_tokens));
     if (!p.ple_driver.requires_handoff()) {
         p.gpu_timer.begin_target();
@@ -412,7 +412,7 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         const bool verify = width > 1;
         resources.select_batch(rows);
         if (!observation.capturing() &&
-            (!verify || parameters.draft || route.mtp_steps == shape.draft_tokens))
+            (!verify || !parameters.mtp || route.mtp_steps == shape.draft_tokens))
             warmup_readouts(*this, *graph_inputs, buckets, route);
         main              = resources.main_batch(width, rows, shape.max_context);
         const auto active = resources.plan.batches->minimum_rows(rows);
@@ -433,7 +433,8 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
             main.active_tokens = active;
         }
         if (parameters.draft ||
-            (parameters.mtp && (!verify || route.mtp_steps == shape.draft_tokens)))
+            (parameters.mtp && (!verify || route.mtp_steps == shape.draft_tokens)) ||
+            (!parameters.draft && !parameters.mtp && shape.draft_tokens))
             graph_inputs->stage_commit(rows, width);
         draft_buckets.assign(route.head_columns ? 1 : route.mtp_steps, buckets.last);
         const auto slot =
@@ -484,6 +485,11 @@ GraphPreparationSample RankProgramImpl::initialize_graphs(GraphPreparationMode m
         bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder& repair,
                               const SectionRecorder& counts) {
             execute_mtp_commit(main.batch, main.tokens, true, true, repair, counts);
+        };
+    else if (shape.draft_tokens)
+        bindings.commit = [&](const speculative::RoundRoute&, const SectionRecorder&,
+                              const SectionRecorder& counts) {
+            execute_lookup_commit(main.batch, main.tokens, true, counts);
         };
     graphs->prepare(*resources.plan.batches, *resources.plan.decode_routes, observation, bindings);
     observation.checkpoint();

@@ -52,6 +52,15 @@ speculative_length_policy_name(SpeculativeLengthPolicy policy) noexcept {
 }
 
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
+    if (options.lookup_ngram == 1) {
+        throw std::invalid_argument("--lookup-ngram must be 0 or >= 2");
+    }
+    if (options.lookup_draft_tokens != 0 && options.lookup_ngram == 0) {
+        throw std::invalid_argument("--lookup-draft-tokens requires --lookup-ngram >= 2");
+    }
+    if (options.lookup_draft_tokens > 15) {
+        throw std::invalid_argument("--lookup-draft-tokens must be in [1,15]");
+    }
     switch (options.backend) {
     case SpeculativeBackend::None:
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {
@@ -63,24 +72,28 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_tokens == 0 || options.draft_tokens > 5) {
             throw std::invalid_argument("--spec mtp requires --draft-tokens in [1,5]");
         }
-        return;
+        break;
     case SpeculativeBackend::DFlash:
         if (options.draft_tokens == 0 || options.draft_tokens > 15) {
             throw std::invalid_argument("--spec dflash requires --draft-tokens in [1,15]");
         }
-        return;
+        break;
     case SpeculativeBackend::DFlash2:
         if (options.draft_tokens == 0 || options.draft_tokens > 15) {
             throw std::invalid_argument("--spec dflash2 requires --draft-tokens in [1,15]");
         }
-        return;
+        break;
     case SpeculativeBackend::DSpark:
         if (options.draft_tokens == 0 || options.draft_tokens > 7) {
             throw std::invalid_argument("--spec dspark requires --draft-tokens in [1,7]");
         }
-        return;
+        break;
+    default:
+        throw std::invalid_argument("invalid speculative backend");
     }
-    throw std::invalid_argument("invalid speculative backend");
+    if (options.lookup_ngram >= 2 && options.lookup_draft_tokens > options.draft_tokens) {
+        throw std::invalid_argument("--lookup-draft-tokens cannot exceed --draft-tokens");
+    }
 }
 
 } // namespace ninfer::product

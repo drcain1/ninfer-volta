@@ -189,11 +189,12 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
     if (o.purpose == EnginePurpose::Generation)
         out.prefill =
             std::max(out.prefill, body(p, o, 1, chunk, 1, true, false, sm_count, offload, true));
+    const auto effective_drafts = o.speculative.effective_draft_tokens();
     for (std::uint32_t b = 1; b <= o.max_concurrency; ++b) {
         out.ordinary = std::max(out.ordinary, body(p, o, 1, 1, b, false, false, sm_count, offload));
-        if (p.mtp || p.draft)
-            out.verify = std::max(out.verify, body(p, o, 2, o.speculative.draft_tokens + 1, b,
-                                                   false, false, sm_count, offload));
+        if (effective_drafts)
+            out.verify = std::max(out.verify, body(p, o, 2, effective_drafts + 1, b, false, false,
+                                                   sm_count, offload));
         if (p.mtp) {
             out.mtp     = std::max(out.mtp, body(p, o, 1, 1, b, false, true, sm_count, nullptr));
             out.history = std::max(out.history, history(p, 1, o.speculative.draft_tokens, b));
@@ -217,13 +218,13 @@ WorkspacePlan plan_workspace(const ModelProfile& p, const EngineOptions& o, std:
     const auto head_columns =
         o.purpose == EnginePurpose::CausalScoring
             ? std::min(chunk, 1024U)
-            : dimension(std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1));
+            : dimension(std::uint64_t(o.max_concurrency) * (effective_drafts + 1));
     out.finish = linear(p.text.head, 1, head_columns);
     if (p.mtp) out.finish = std::max(out.finish, linear(p.mtp->head, 1, o.max_concurrency));
     if (o.purpose == EnginePurpose::Generation) {
         const bool distributed = p.local.size > 1;
         const int vocab        = dimension(p.local.vocabulary);
-        if (o.speculative.draft_tokens) {
+        if (effective_drafts) {
             out.finish = std::max(out.finish, Vocabulary::workspace_bytes(
                                                   vocab, o.max_concurrency, Vocabulary::candidates,
                                                   ops::CandidateFormat::KeysWithLse, distributed));

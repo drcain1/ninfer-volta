@@ -31,6 +31,7 @@ struct PleDriver::HostPle {
     std::vector<ProbeSlot> probe_slots;
     std::vector<ple::InputRow> inputs;
     std::vector<std::uint32_t> lengths;
+    std::vector<std::vector<TokenId>> lookup_ids;
     std::unique_ptr<PlePipeline> pipeline;
 
     HostPle(const execution::Parameters& p, const ExecutionPlan& plan, DeviceContext& d)
@@ -55,6 +56,7 @@ struct PleDriver::HostPle {
                 throw std::logic_error("PLE allocated capacity differs from the execution plan");
             inputs.resize(plan.shape.max_concurrency);
             lengths.resize(plan.shape.max_concurrency);
+            lookup_ids.resize(plan.shape.max_concurrency);
         }
         pipeline = std::make_unique<PlePipeline>(plan.shape, d, d.execution_view(stream.stream()),
                                                  handoff.span(), upload.get(), prepare);
@@ -162,6 +164,29 @@ bool PleDriver::require(std::optional<ple::Ticket>& ticket, runtime::ExecutionTi
         ticket = h->pipeline->try_begin(owner, tokens, batch, inputs);
     else
         ticket = h->pipeline->try_require(owner, tokens, batch, inputs);
+    return ticket.has_value();
+}
+
+bool PleDriver::require_lookup(std::optional<ple::Ticket>& ticket, runtime::ExecutionTicket owner,
+                               std::span<const WorkRow> rows,
+                               std::span<const std::vector<TokenId>> lookup_drafts,
+                               std::uint32_t tokens, std::uint32_t batch) {
+    auto* h = host();
+    if (!h) return true;
+    const auto count = rows.size();
+    auto inputs      = std::span(h->inputs).first(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& r  = rows[i];
+        auto& combined = h->lookup_ids[i];
+        combined.clear();
+        combined.reserve(1 + lookup_drafts[i].size());
+        combined.push_back(r.ids.front());
+        combined.insert(combined.end(), lookup_drafts[i].begin(), lookup_drafts[i].end());
+        inputs[i] = {{r.member.sequence.value, r.member.sequence.generation, r.main_frontier,
+                      r.ple_raw_tail.value()},
+                     combined};
+    }
+    ticket = h->pipeline->try_require(owner, tokens, batch, inputs);
     return ticket.has_value();
 }
 

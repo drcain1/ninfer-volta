@@ -37,6 +37,7 @@ struct MtpBufferLayout {
 
 struct SpeculativeBufferLayout {
     TensorRegion drafts, extents, verify_ids;
+    std::optional<TensorRegion> last_columns;
 };
 
 struct PackedDraftLayout {

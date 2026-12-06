@@ -54,8 +54,9 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     const auto index_key = dimension(c.text.qsa.index_key_width());
     const auto batch     = dimension(o.max_concurrency);
     const auto sequence  = execution::sequence_parallel_policy(ranks);
+    const auto effective_drafts = o.speculative.effective_draft_tokens();
     const auto width =
-        dimension(c.mtp || c.draft ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
+        dimension(c.mtp || c.draft || effective_drafts ? std::uint64_t(effective_drafts) + 1 : 1);
     const auto positions = dimension(std::max<std::uint64_t>(chunk, std::uint64_t(batch) * width));
     const auto tensor    = [&](DType dtype, std::initializer_list<std::int32_t> shape,
                             const char* label) { return b.add_tensor(dtype, shape, 256, label); };
@@ -133,7 +134,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.mtp->history_base_positions = rows();
         last_commit                     = out.mtp->history_base_positions;
     }
-    if (out.dflash) last_commit = out.dflash->last_columns = rows();
+    if (out.dflash)
+        last_commit = out.dflash->last_columns = rows();
+    else if (out.speculative && !out.mtp)
+        last_commit = out.speculative->last_columns.emplace(rows());
     out.commit_ingress        = {out.commit_destination_offsets.region.offset,
                                  last_commit.region.offset + last_commit.region.bytes -
                                      out.commit_destination_offsets.region.offset,
@@ -197,8 +201,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     if (out.speculative) {
         auto& spec      = *out.speculative;
         spec.verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
-        spec.drafts     = c.draft ? tensor(DType::I32, {width - 1, batch}, "DFlash2 proposals")
-                                  : tensor(DType::I32, {batch, width - 1}, "MTP proposals");
+        spec.drafts     = c.mtp ? tensor(DType::I32, {batch, width - 1}, "MTP proposals")
+                                : tensor(DType::I32, {width - 1, batch}, "Draft proposals");
         out.gdn_records = plan_gdn_replay_records(
             b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
                 dimension(gdn.conv_channels()), dimension(gdn.key_heads),
@@ -386,7 +390,10 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         out.mtp->skip_first             = row();
         out.mtp->history_base_positions = row();
     }
-    if (out.dflash) out.dflash->last_columns = row();
+    if (out.dflash)
+        out.dflash->last_columns = row();
+    else if (out.speculative && !out.mtp)
+        out.speculative->last_columns = row();
     out.commit_ingress = {commit_begin, layout.end() - commit_begin, alignof(void*)};
     if (layout.end() > backing.commit_ingress.offset + backing.commit_ingress.bytes)
         throw std::logic_error("Qwen4 control view exceeds its backing");

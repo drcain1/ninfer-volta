@@ -16,7 +16,8 @@ GraphPreparationPlan describe_graph_preparation(const EngineOptions& options,
     out.offload            = plan != nullptr;
     out.max_context        = options.max_context;
     out.max_concurrency    = options.max_concurrency;
-    out.draft_tokens       = options.speculative.draft_tokens;
+    const auto drafts      = options.speculative.effective_draft_tokens();
+    out.draft_tokens       = drafts;
     out.speculative        = options.speculative.backend;
     out.narrow_dflash      = narrow_dflash_targets(options);
     out.prefill_chunk      = options.prefill_chunk;
@@ -31,10 +32,9 @@ GraphPreparationPlan describe_graph_preparation(const EngineOptions& options,
             if (out.narrow_dflash)
                 out.verify.push_back(
                     plan->graph_plan(layer.bank, moe::decode_geometry(batches, batch, 4)));
-            if (options.speculative.draft_tokens)
+            if (drafts)
                 out.verify.push_back(plan->graph_plan(
-                    layer.bank,
-                    moe::decode_geometry(batches, batch, options.speculative.draft_tokens + 1)));
+                    layer.bank, moe::decode_geometry(batches, batch, drafts + 1)));
         }
     return out;
 }

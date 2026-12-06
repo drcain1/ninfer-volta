@@ -445,6 +445,12 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::SpecLengthPolicy:
             engine.speculative.length_policy = parse_speculative_length_policy(string());
             break;
+        case Field::LookupNgram:
+            engine.speculative.lookup_ngram = u32();
+            break;
+        case Field::LookupDraftTokens:
+            engine.speculative.lookup_draft_tokens = u32();
+            break;
         case Field::MediaCache:
             engine.media_cache_bytes = u64();
             break;
@@ -582,10 +588,14 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         try {
             validate_speculative_cli_options(engine.speculative);
         } catch (const std::invalid_argument& error) {
-            fail(assignment(merged, Field::DraftTokens)    ? Field::DraftTokens
-                 : assignment(merged, Field::ProposalHead) ? Field::ProposalHead
-                                                           : Field::SpecBackend,
-                 error.what());
+            const std::string_view message(error.what());
+            const Field blamed =
+                message.find("lookup-draft-tokens") != message.npos ? Field::LookupDraftTokens
+                : message.find("lookup-ngram") != message.npos      ? Field::LookupNgram
+                : assignment(merged, Field::DraftTokens)            ? Field::DraftTokens
+                : assignment(merged, Field::ProposalHead)           ? Field::ProposalHead
+                                                                    : Field::SpecBackend;
+            fail(blamed, error.what());
         }
     }
     if (entry == EntryPoint::Cli) {

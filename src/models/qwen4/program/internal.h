@@ -73,7 +73,7 @@ struct ComputeFrame {
     bool decision_requested = false, sequence = false;
     bool release_vision = false;
     bool first_sample = false, timer_started = false;
-    bool graph_main = false;
+    bool graph_main = false, lookup = false;
     std::vector<ops::ContextBucket> draft_buckets;
     std::uint32_t tokens = 0, visible = 0, layer = 0;
     std::uint32_t score_at = 0, score_count = 0;
@@ -116,6 +116,11 @@ public:
     void prepare_forward();
     void prepare_mtp();
     void prepare_dflash();
+    void prepare_lookup();
+    void upload_lookup_drafts(int batch, int steps, std::span<const std::vector<TokenId>> drafts);
+    void commit_lookup(const Commit&);
+    void execute_lookup_commit(int batch, int width, bool count_tokens,
+                               const SectionRecorder& count_record = {});
     [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
     void dflash_forward(int batch, ops::ContextBucket, int steps,
                         const execution::DraftSubmit& = {});
@@ -197,6 +202,7 @@ public:
     PleDriver ple_driver;
     CudaCompletionEvent draft_copied;
     PinnedHostBuffer draft_output;
+    PinnedHostBuffer lookup_draft_staging;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
     std::unique_ptr<GraphInputs> graph_inputs;

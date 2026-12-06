@@ -67,6 +67,9 @@ void GraphInputs::prepare() {
             const auto value = r.tensor(*region);
             CUDA_CHECK(cudaMemsetAsync(value.data, 0, value.bytes(), owner_.cuda.stream()));
         }
+    } else if (buffers.speculative) {
+        const auto value = r.tensor(buffers.speculative->drafts);
+        CUDA_CHECK(cudaMemsetAsync(value.data, 0, value.bytes(), owner_.cuda.stream()));
     }
     std::vector<ops::SamplingConfig> configs(owner_.shape.max_concurrency);
     for (auto& config : configs) config.temperature = 0;
@@ -225,8 +228,10 @@ void GraphInputs::stage_commit(std::uint32_t rows, std::uint32_t width) {
         write(io.mtp->active_columns, active);
         write(io.mtp->history_base_positions, bases);
         write(io.mtp->previous_rope, previous_rope);
-    } else {
+    } else if (io.dflash) {
         write(io.dflash->last_columns, last);
+    } else if (io.speculative && io.speculative->last_columns) {
+        write(*io.speculative->last_columns, last);
     }
     write(io.batch.count_columns, std::vector<std::int32_t>(rows, 0));
     const auto destination = r.tensor(io.commit_destination_offsets).slice(0, 0, rows);

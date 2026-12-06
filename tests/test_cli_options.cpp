@@ -548,6 +548,55 @@ void test_swa_and_dspark_options(const Files& files) {
     });
 }
 
+void test_lookup_ngram(const Files& files) {
+    const auto defaults = parse({"ninfer", "m.ninfer", "--prompt", "hi"});
+    require(defaults.launch.engine.speculative.lookup_ngram == 0 &&
+                defaults.launch.engine.speculative.lookup_draft_tokens == 0 &&
+                defaults.launch.engine.speculative.effective_draft_tokens() == 0,
+            "lookup defaults should be disabled");
+    const auto standalone = parse(
+        {"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "none", "--lookup-ngram", "5"});
+    require(standalone.launch.engine.speculative.backend == ninfer::SpeculativeBackend::None &&
+                standalone.launch.engine.speculative.lookup_ngram == 5 &&
+                standalone.launch.engine.speculative.effective_lookup_draft_tokens() == 7 &&
+                standalone.launch.engine.speculative.effective_draft_tokens() == 7,
+            "standalone lookup-ngram default draft window failed");
+    const auto custom =
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "none", "--lookup-ngram", "4",
+               "--lookup-draft-tokens", "11"});
+    require(custom.launch.engine.speculative.effective_draft_tokens() == 11,
+            "standalone lookup-draft-tokens override failed");
+    const auto hybrid =
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "dflash2", "--draft-tokens", "7",
+               "--lookup-ngram", "5", "--lookup-draft-tokens", "5"});
+    require(hybrid.launch.engine.speculative.backend == ninfer::SpeculativeBackend::DFlash2 &&
+                hybrid.launch.engine.speculative.lookup_ngram == 5 &&
+                hybrid.launch.engine.speculative.effective_lookup_draft_tokens() == 5 &&
+                hybrid.launch.engine.speculative.effective_draft_tokens() == 7,
+            "hybrid dflash2 + lookup-ngram failed");
+    const auto toml = files.write(
+        "model.path = 'm.ninfer'\ncli.prompt = 'hi'\n"
+        "[speculative]\nbackend = 'none'\nlookup_ngram = 6\nlookup_draft_tokens = 9\n");
+    const auto from_file = parse({"ninfer", "--config", toml.string()});
+    require(from_file.launch.engine.speculative.lookup_ngram == 6 &&
+                from_file.launch.engine.speculative.effective_draft_tokens() == 9,
+            "TOML lookup_ngram failed");
+    (void)rejection([&] {
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--lookup-ngram", "1"});
+    });
+    (void)rejection([&] {
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--lookup-draft-tokens", "5"});
+    });
+    (void)rejection([&] {
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--lookup-ngram", "5",
+               "--lookup-draft-tokens", "16"});
+    });
+    (void)rejection([&] {
+        parse({"ninfer", "m.ninfer", "--prompt", "hi", "--spec", "dflash2", "--draft-tokens", "4",
+               "--lookup-ngram", "5", "--lookup-draft-tokens", "5"});
+    });
+}
+
 } // namespace
 
 int main() {
@@ -562,6 +611,7 @@ int main() {
         test_deployment(files);
         test_context_display();
         test_swa_and_dspark_options(files);
+        test_lookup_ngram(files);
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

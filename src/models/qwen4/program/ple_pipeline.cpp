@@ -182,6 +182,7 @@ void PlePipeline::submit_append(Window& w, DeviceAppend& transfer, const Tensor&
 }
 
 std::uint32_t PlePipeline::appends_per_slot() const noexcept {
+    if (shape_.speculative == SpeculativeBackend::None) return 0;
     return shape_.speculative == SpeculativeBackend::DFlash2 ? 1 : shape_.draft_tokens;
 }
 

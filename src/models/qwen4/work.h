@@ -78,6 +78,7 @@ struct SpeculativeWork {
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::vector<std::vector<TokenId>> lookup_drafts;
 };
 
 struct ResidencyBinding {

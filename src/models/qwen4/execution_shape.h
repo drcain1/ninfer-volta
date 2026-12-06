@@ -14,8 +14,10 @@ struct ExecutionShape {
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
     LinearStateDType linear_state_dtype   = LinearStateDType::Float32;
 
-    SpeculativeBackend speculative = SpeculativeBackend::None;
-    bool narrow_dflash_targets     = false;
+    SpeculativeBackend speculative     = SpeculativeBackend::None;
+    bool narrow_dflash_targets         = false;
+    std::uint32_t lookup_ngram         = 0;
+    std::uint32_t lookup_draft_tokens  = 0;
 
     bool operator==(const ExecutionShape&) const = default;
 };

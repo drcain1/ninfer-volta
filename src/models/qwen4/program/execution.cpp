@@ -331,13 +331,13 @@ void RankProgramImpl::prepare_main() {
                                   .active_tokens = dimension(f.batch.active_tokens)};
         const bool constrained = std::ranges::any_of(f.rows, &WorkRow::constrained);
         if (f.target_replay.head && !f.first_sample && !constrained &&
-            f.graph->supports_decision()) {
+            !(f.lookup && parameters.draft) && f.graph->supports_decision()) {
             request_decision();
             install_sampling(f.verify.has_value());
             f.target_replay.decision = true;
         }
         if (!ple_driver.requires_handoff()) {
-            if (f.verify) {
+            if (f.verify && !f.lookup) {
                 f.target_replay.readback = constrained;
                 const ProposalReplay proposal{.buckets = f.draft_buckets};
                 if (graphs->topology() == ProposalTopology::SplitProposal)
@@ -353,7 +353,7 @@ void RankProgramImpl::prepare_main() {
         } else {
             f.graph_main = !resources.experts;
             if (!f.graph_main) gpu_timer.begin_target();
-            if (f.verify && graphs->topology() == ProposalTopology::FusedMtpPrefix) {
+            if (f.verify && !f.lookup && graphs->topology() == ProposalTopology::FusedMtpPrefix) {
                 f.target_replay.proposal = {.buckets = f.draft_buckets, .slot = f.ple->slot};
                 (void)graphs->start_target(route, f.target_replay);
                 ple_driver.proposal_submitted(*f.ple, f.verify->extents, route.mtp_steps);
@@ -501,7 +501,7 @@ void RankProgramImpl::request_decision() {
         f.decision.emplace();
         return;
     }
-    if (f.verify && !ple_driver.input_ready(f.ple, draft_copied)) return;
+    if (f.verify && !f.lookup && !ple_driver.input_ready(f.ple, draft_copied)) return;
     runtime::DecisionRequest request;
     request.vocabulary = parameters.profile->public_tokens;
     for (std::uint32_t b = 0; b < f.rows.size(); ++b) {
@@ -509,10 +509,14 @@ void RankProgramImpl::request_decision() {
         runtime::DecisionRequest::Row row;
         row.member = b;
         if (f.verify) {
-            const auto input =
-                ple_driver.verify_input(f.ple, b, static_cast<const TokenId*>(draft_output.data()),
-                                        f.verify->width, f.verify->extents[b] + 1);
-            row.drafts.assign(input.begin() + 1, input.end());
+            if (f.lookup) {
+                row.drafts = std::get<SpeculativeWork>(f.request.work.operation).lookup_drafts[b];
+            } else {
+                const auto input =
+                    ple_driver.verify_input(f.ple, b, static_cast<const TokenId*>(draft_output.data()),
+                                            f.verify->width, f.verify->extents[b] + 1);
+                row.drafts.assign(input.begin() + 1, input.end());
+            }
         }
         request.rows.push_back(std::move(row));
     }
@@ -602,12 +606,15 @@ void RankProgramImpl::prepare_decision() {
     const auto batch    = f.packed     ? dimension(f.packed->sampled_members.size())
                           : f.sequence ? 1
                                        : dimension(f.physical.rows);
-    if (f.graph && !f.first_sample) {
+    if (f.graph && !f.first_sample && !(f.lookup && parameters.draft)) {
         graphs->decide(*f.graph_route);
     } else {
         if (f.verify) {
             const auto& work = std::get<SpeculativeWork>(f.request.work.operation);
-            accept_forward(batch, f.verify->width, work.speculative->head_columns);
+            if (f.lookup)
+                accept_mtp(batch, f.verify->width);
+            else
+                accept_forward(batch, f.verify->width, work.speculative->head_columns);
         } else {
             if (f.first_sample) {
                 Tensor sample;

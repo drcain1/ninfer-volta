@@ -256,6 +256,38 @@ void optional_growth() {
             "optional rights did not transfer to both histories");
     rejects([&] { grant_windows(directory, std::span{growth}.first(1), rows); });
 }
+void lookup_routes() {
+    const BatchExecutionPlan batches(make_batch_execution_spec(4, 1, true));
+    const DecodeGraphRoutes routes(batches, Backend::None, 7);
+    const std::array<RoundMember, 2> members{{{0, 7, 7}, {0, 7, 3}}};
+    for (const auto shape : batches.graph_shapes()) {
+        const auto entries = routes.at(shape);
+        require(entries.size() == 2 && entries[0].width == 1 && entries[1].width == 8 &&
+                    entries[1].mtp_steps == 0 && entries[1].head_columns == 0,
+                "standalone lookup catalog did not create width 1 and k+1 routes");
+        for (const auto& entry : entries) entry.validate(Backend::None, 7);
+        for (unsigned depth = 1; depth <= 7; ++depth) {
+            const auto selected = routes.select_route(shape, Backend::None, depth);
+            require(selected == entries[1] && selected.covers(Backend::None, depth) &&
+                        selected.verification_limit(Backend::None) == 7,
+                    "standalone lookup route did not cover depth");
+            const auto eager = RoundRoute::eager(shape, Backend::None, 7, depth);
+            eager.validate(Backend::None, 7);
+            require(eager.width == depth + 1 && eager.mtp_steps == 0 && eager.head_columns == 0 &&
+                        eager.covers(Backend::None, depth),
+                    "eager standalone lookup route mismatch");
+        }
+    }
+    const auto shape = batches.decode(2, 2);
+    const auto miss  = DecodeRoundPlan::select(Backend::None, 7, 1, shape, ExecutionPath::Graph,
+                                               &routes, members);
+    require(miss.route().width == 1 && miss.valid_target_tokens() == 2,
+            "standalone lookup default selection did not stay ordinary");
+    const auto hit = DecodeRoundPlan::select(Backend::None, 7, 1, shape, ExecutionPath::Graph,
+                                             &routes, members, std::array{5U, 2U});
+    require(hit.route().width == 8 && hit.valid_target_tokens() == 9,
+            "standalone lookup explicit extents did not select verify route");
+}
 } // namespace
 
 int main() {
@@ -265,6 +297,7 @@ int main() {
             for (unsigned k : {1U, 4U, 9U, 15U}) check_routes(backend, k);
         for (unsigned k : {1U, 3U, 7U}) check_routes(Backend::DSpark, k);
         check_routes(Backend::None, 0);
+        lookup_routes();
         invalid_rounds();
         narrow_block_routes();
         optional_growth();

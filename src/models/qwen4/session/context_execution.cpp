@@ -19,6 +19,7 @@ ResidencyBinding SessionImpl::context_binding(BindOperation& operation) {
         sequence.last_intermediate_attempt = previous.last_intermediate_attempt;
         sequence.speculative               = previous.speculative;
         sequence.speculative_state         = previous.speculative_state;
+        sequence.lookup_state              = previous.lookup_state;
     } else {
         sequence.id           = next_sequence++;
         sequence.epoch        = identity_generation;

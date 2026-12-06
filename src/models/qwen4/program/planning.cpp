@@ -63,6 +63,12 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         o.max_context > profile.config.text.max_context)
         throw std::invalid_argument(
             "execution options differ from selected Qwen4 components or domain");
+    if (o.speculative.lookup_ngram == 1)
+        throw std::invalid_argument("Qwen4 lookup_ngram must be 0 or >= 2");
+    if (o.speculative.lookup_draft_tokens != 0 && o.speculative.lookup_ngram == 0)
+        throw std::invalid_argument("Qwen4 lookup_draft_tokens requires lookup_ngram >= 2");
+    if (o.speculative.lookup_draft_tokens > 15)
+        throw std::invalid_argument("Qwen4 lookup_draft_tokens must be in [1,15]");
     if (o.speculative.backend == SpeculativeBackend::None) {
         if (o.speculative.draft_tokens || o.speculative.proposal_head != ProposalHead::Full)
             throw std::invalid_argument(
@@ -72,9 +78,13 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
     } else if (profile.draft && (!o.speculative.draft_tokens || o.speculative.draft_tokens > 15)) {
         throw std::invalid_argument("Qwen4 DFlash2 draft count must be in [1,15]");
     }
+    if (o.speculative.backend != SpeculativeBackend::None && o.speculative.lookup_ngram >= 2 &&
+        o.speculative.lookup_draft_tokens > o.speculative.draft_tokens) {
+        throw std::invalid_argument("Qwen4 lookup_draft_tokens cannot exceed draft_tokens");
+    }
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || o.enable_vision ||
-         o.speculative.backend != SpeculativeBackend::None))
+         o.speculative.backend != SpeculativeBackend::None || o.speculative.lookup_ngram != 0))
         throw std::invalid_argument("scoring requires normalized single-lane text options");
     if (!o.prefill_chunk) o.prefill_chunk = profile.config.text.is_moe() ? 4096 : 1024;
     if (o.prefill_chunk % 128)
@@ -122,11 +132,12 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         ple.max_positions = out.persistent.buffers.batch.max_positions;
     }
     const bool handoff = out.ple && out.profile->ple_placement != ple::Placement::Device;
+    const auto drafts  = out.shape.draft_tokens;
     if (handoff) {
         const ple::RowGeometry row{out.profile->config.text.ple->row_width};
         if (graph_probe) {
             out.ple->max_positions =
-                dimension(std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1));
+                dimension(std::uint64_t(o.max_concurrency) * (drafts + 1));
             out.ple_upload.device_bytes = 2 * row.embedding_bytes() * out.ple->max_positions;
         } else {
             out.ple_upload        = ple::UploadSlots::memory(out.ple->max_positions, 2, row);
@@ -144,12 +155,14 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
-    if (out.persistent.buffers.speculative && handoff)
+    if (out.persistent.buffers.speculative && handoff &&
+        out.shape.speculative != SpeculativeBackend::None)
         out.pinned_ple_handoff_bytes =
-            2ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(TokenId);
+            2ULL * drafts * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.speculative && !handoff)
-        out.pinned_draft_bytes =
-            (o.speculative.draft_tokens + 1) * o.max_concurrency * sizeof(TokenId);
+        out.pinned_draft_bytes = (drafts + 1) * o.max_concurrency * sizeof(TokenId);
+    if (out.shape.lookup_ngram >= 2 && drafts)
+        out.pinned_lookup_bytes = std::size_t(drafts) * o.max_concurrency * sizeof(TokenId);
     if (out.persistent.buffers.sampled_ids) {
         out.pinned_sampling_bytes = out.persistent.buffers.grammar_masks->region.bytes;
         const auto& buffers       = out.persistent.buffers;
@@ -176,7 +189,7 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
     return {o.max_context,
             o.max_concurrency,
             o.prefill_chunk,
-            o.speculative.draft_tokens,
+            o.speculative.effective_draft_tokens(),
             o.kv_cache,
             o.purpose,
             o.context_cache.enabled,
@@ -185,7 +198,9 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.speculative.length_policy,
             o.linear_state_dtype,
             o.speculative.backend,
-            narrow_dflash_targets(o)};
+            narrow_dflash_targets(o),
+            o.speculative.lookup_ngram,
+            o.speculative.effective_lookup_draft_tokens()};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {
@@ -216,7 +231,7 @@ std::size_t ExecutionPlan::pinned_context_counts_bytes() const {
 std::size_t ExecutionPlan::host_reservation_bytes() const {
     const auto expert =
         moe ? moe->description().bridge_pinned_bytes + moe->description().cpu_workspace_bytes : 0;
-    return host_context_bytes + pinned_draft_bytes + ple_prepare_bytes +
+    return host_context_bytes + pinned_draft_bytes + pinned_lookup_bytes + ple_prepare_bytes +
            ple_upload.ordinary_host_bytes + ple_upload.pinned_host_bytes + pinned_io_bytes +
            pinned_output_bytes + pinned_sampling_bytes + pinned_ple_handoff_bytes +
            pinned_context_bytes() + pinned_aux_bytes() + pinned_context_counts_bytes() + expert +
@@ -254,7 +269,7 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
     plan.reference = {o.max_context, 1, maximum.records};
     plan.working_sets.push_back(std::move(maximum));
     const auto short_tokens = std::min<std::uint64_t>(
-        o.max_context, std::uint64_t(o.prefill_chunk) + o.speculative.draft_tokens + 1);
+        o.max_context, std::uint64_t(o.prefill_chunk) + o.speculative.effective_draft_tokens() + 1);
     plan.working_sets.push_back(
         work("concurrent requests", o.max_concurrency, o.max_concurrency * pages(short_tokens),
              o.max_concurrency * pages(short_tokens ? short_tokens - 1 : 0)));
@@ -286,7 +301,8 @@ std::optional<ExecutionPlan> plan_execution(
             ((control_owner && NINFER_SHARED_PHYSICAL_MEMORY != 0) ? budget.control_bytes(capacity)
                                                                    : 0);
         if (required > available) return {};
-        auto geometries = moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
+        auto geometries =
+            moe::decode_geometries(*out.batches, o.speculative.effective_draft_tokens() + 1);
         if (out.shape.narrow_dflash_targets)
             for (auto rows : out.batches->graph_rows())
                 geometries.push_back(moe::decode_geometry(*out.batches, rows, 4));

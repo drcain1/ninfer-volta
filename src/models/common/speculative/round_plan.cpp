@@ -32,6 +32,8 @@ DecodeGraphRoutes::DecodeGraphRoutes(const BatchExecutionPlan& batches, Speculat
         if (backend == SpeculativeBackend::Mtp) {
             for (std::uint32_t depth = 1; depth <= k; ++depth)
                 routes.push_back({shape, k + 1, depth, 0, id++});
+        } else if (k && backend == SpeculativeBackend::None) {
+            routes.push_back({shape, k + 1, 0, 0, id++});
         } else if (k && backend != SpeculativeBackend::None) {
             if (target_widths.empty()) routes.push_back({shape, k + 1, 0, k, id++});
             for (const auto width : target_widths) {
@@ -70,18 +72,21 @@ RoundRoute DecodeGraphRoutes::select_route(PhysicalBatchShape shape, Speculative
 
 RoundRoute RoundRoute::eager(PhysicalBatchShape rows, SpeculativeBackend backend,
                              std::uint32_t /*k*/, std::uint32_t depth) {
-    const bool mtp = backend == SpeculativeBackend::Mtp;
-    return {rows, depth + 1, mtp ? depth : 0, depth && !mtp ? depth : 0, {}};
+    const bool mtp  = backend == SpeculativeBackend::Mtp;
+    const bool none = backend == SpeculativeBackend::None;
+    return {rows, depth + 1, mtp ? depth : 0, depth && !mtp && !none ? depth : 0, {}};
 }
 
 std::uint32_t RoundRoute::verification_limit(SpeculativeBackend backend) const noexcept {
     if (width <= 1) return 0;
+    if (backend == SpeculativeBackend::None) return width - 1;
     return backend == SpeculativeBackend::Mtp ? mtp_steps : std::min(width - 1, head_columns);
 }
 
 bool RoundRoute::covers(SpeculativeBackend backend, std::uint32_t depth) const noexcept {
     if (!depth) return width == 1;
     if (depth >= width || (!graph_entry && width != depth + 1)) return false;
+    if (backend == SpeculativeBackend::None) return mtp_steps == 0 && head_columns == 0;
     return backend == SpeculativeBackend::Mtp ? depth == mtp_steps : depth <= head_columns;
 }
 
@@ -95,6 +100,9 @@ void RoundRoute::validate(SpeculativeBackend backend, std::uint32_t k) const {
         if (!mtp_steps || mtp_steps >= width || head_columns ||
             (graph_entry ? width != k + 1 : mtp_steps + 1 != width))
             throw std::invalid_argument("invalid MTP proposal route");
+    } else if (backend == SpeculativeBackend::None) {
+        if (!k || mtp_steps || head_columns || (graph_entry && width != k + 1))
+            throw std::invalid_argument("invalid lookup proposal route");
     } else if ((backend != SpeculativeBackend::DFlash && backend != SpeculativeBackend::DFlash2 &&
                 backend != SpeculativeBackend::DSpark) ||
                mtp_steps ||
@@ -152,9 +160,12 @@ DecodeRoundPlan DecodeRoundPlan::select(SpeculativeBackend backend, std::uint32_
     widths.reserve(members.size());
     std::uint32_t depth = 0;
     for (std::size_t i = 0; i < members.size(); ++i) {
-        const auto limit =
-            backend == SpeculativeBackend::None ? 0U : std::min(k, members[i].granted_limit);
-        const auto width = requested_drafts.empty() ? limit : requested_drafts[i];
+        const auto limit = (backend == SpeculativeBackend::None && !k)
+                               ? 0U
+                               : std::min(k, members[i].granted_limit);
+        const auto width = requested_drafts.empty()
+                               ? (backend == SpeculativeBackend::None ? 0U : limit)
+                               : requested_drafts[i];
         if (width > limit) throw std::invalid_argument("requested drafts exceed the row grant");
         widths.push_back(width);
         depth = std::max(depth, width);

@@ -101,6 +101,64 @@ void RankProgramImpl::prepare_dflash() {
     prepare_main();
 }
 
+void RankProgramImpl::upload_lookup_drafts(int batch, int steps,
+                                           std::span<const std::vector<TokenId>> drafts) {
+    auto* host          = static_cast<TokenId*>(lookup_draft_staging.data());
+    const TokenId pad   = parameters.profile->config.text.eos;
+    const auto total    = std::size_t(batch) * std::size_t(steps);
+    std::fill_n(host, total, pad);
+    if (parameters.mtp) {
+        for (int step = 0; step < steps; ++step) {
+            for (std::size_t b = 0; b < drafts.size(); ++b) {
+                if (static_cast<std::size_t>(step) < drafts[b].size())
+                    host[std::size_t(step) * batch + b] = drafts[b][step];
+            }
+            auto dst = draft_output_ids(static_cast<std::uint32_t>(step), batch);
+            copy_bytes_async({dst.data, dst.bytes(), cuda.device()},
+                             lookup_draft_staging.span().subspan(
+                                 std::size_t(step) * batch * sizeof(TokenId), dst.bytes()),
+                             cuda);
+        }
+    } else {
+        for (std::size_t b = 0; b < drafts.size(); ++b) {
+            const auto count = std::min<std::size_t>(drafts[b].size(), static_cast<std::size_t>(steps));
+            std::copy_n(drafts[b].begin(), count, host + b * steps);
+        }
+        auto dst = draft_proposals(batch, steps);
+        copy_bytes_async({dst.data, dst.bytes(), cuda.device()},
+                         lookup_draft_staging.span().subspan(0, dst.bytes()), cuda);
+    }
+}
+
+void RankProgramImpl::prepare_lookup() {
+    auto& f          = *compute;
+    const auto& work = std::get<SpeculativeWork>(f.request.work.operation);
+    const auto width = work.speculative->verify_width;
+    const auto batch = dimension(f.physical.rows);
+    const auto steps = dimension(shape.draft_tokens);
+    if (!ple_driver.require_lookup(f.ple, f.request.ticket, f.rows, work.lookup_drafts, width,
+                                   f.physical.rows))
+        return;
+    // Fused proposal+target topologies cannot skip the neural proposal; fall back to eager verify.
+    if (f.graph_route && graphs->topology() != ProposalTopology::SplitProposal)
+        f.graph_route.reset();
+    f.lookup = true;
+    f.verify = VerifyRound{width, work.draft_extents};
+    f.tokens = width;
+    prepare_main_inputs(f.rows, width);
+    install_decode(batch);
+    upload_lookup_drafts(batch, steps, work.lookup_drafts);
+    if (!f.graph_route) {
+        prepare_verify_ids(f.batch, steps);
+        if (!ple_driver.requires_handoff() && std::ranges::any_of(f.rows, &WorkRow::constrained))
+            read_drafts(f.batch);
+        ple_driver.lookup(f.batch, parallel ? &*parallel : nullptr);
+    } else if (parameters.mtp) {
+        prepare_verify_ids(f.batch, steps);
+    }
+    prepare_main();
+}
+
 void RankProgramImpl::accept_forward(int batch, int width, int steps) {
     if (parameters.draft)
         accept_dflash(batch, width, steps);

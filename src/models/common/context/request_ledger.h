@@ -47,6 +47,8 @@ public:
 
     [[nodiscard]] TokenId back() const { return view().back(); }
 
+    [[nodiscard]] std::span<const TokenId> input() const noexcept { return input_; }
+
     [[nodiscard]] std::span<const TokenId> generated() const noexcept { return output_; }
 
     [[nodiscard]] TokenView view(std::span<const TokenId> staged = {}) const noexcept {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/qwen4/session/session.h"
+#include "models/common/speculative/context_lookup.h"
 #include "models/common/speculative/round_plan.h"
 #include "models/qwen4/state/continuation.h"
 #include "models/qwen4/definition.h"
@@ -100,6 +101,7 @@ struct Sequence {
     bool computing                = false;
     SpeculativeStats speculative;
     speculative::SequenceSpeculativeState speculative_state;
+    speculative::ContextLookupState lookup_state;
 };
 
 struct Suspended {
@@ -226,6 +228,7 @@ struct ComputeTransaction {
     std::vector<std::uint8_t> could_speculate;
     std::optional<speculative::CostQuery> cost_query;
     bool record_online_cost = true;
+    bool is_lookup          = false;
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;

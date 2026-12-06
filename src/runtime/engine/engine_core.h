@@ -68,9 +68,7 @@ public:
           max_concurrency_(options.max_concurrency),
           max_outstanding_(static_cast<std::size_t>(options.max_concurrency) +
                            options.max_pending_requests),
-          speculative_positions_(options.speculative.backend == SpeculativeBackend::None
-                                     ? 0
-                                     : options.speculative.draft_tokens),
+          speculative_positions_(options.speculative.effective_draft_tokens()),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           resources_(options.context_cache.enabled, std::move(context_cost)),
           slots_(max_concurrency_), capture_decisions_(max_concurrency_),

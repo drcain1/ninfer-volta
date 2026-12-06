@@ -63,8 +63,9 @@ void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
         (void)routes.select_route(shape, backend_, 0);
         const auto entries = routes.at(shape);
         for (const auto& route : entries) {
-            const bool verify     = route.width > 1;
-            const bool fused      = verify && topology_ != ProposalTopology::SplitProposal;
+            const bool verify       = route.width > 1;
+            const bool has_proposal = proposal_steps(route) > 0;
+            const bool fused = verify && has_proposal && topology_ != ProposalTopology::SplitProposal;
             const bool full_width = !route.mtp_steps || route.mtp_steps == entries.back().mtp_steps;
             if (fused && !full_width) continue;
 
@@ -77,7 +78,7 @@ void DecodeGraphSuite::prepare(const BatchExecutionPlan& batch,
                 full_width && bindings.commit && commits.insert(commit_key).second;
             const auto replay = bindings.stage(route);
 
-            if (verify && !fused &&
+            if (verify && has_proposal && !fused &&
                 proposals.emplace(shape, std::max(route.mtp_steps, route.head_columns)).second) {
                 if (preparation.capturing())
                     prepare_proposal(route, preparation, bindings, replay.proposal);
@@ -209,7 +210,8 @@ bool DecodeGraphSuite::contains(const speculative::RoundRoute& route) const {
         return false;
     if (route.width > 1 && topology_ == ProposalTopology::FusedMtpPrefix)
         return route.mtp_steps && route.mtp_steps <= entry->second.prefix_proposal_depths();
-    return route.width <= 1 || topology_ != ProposalTopology::SplitProposal ||
+    return route.width <= 1 || !proposal_steps(route) ||
+           topology_ != ProposalTopology::SplitProposal ||
            proposals_.contains({route.shape, std::max(route.mtp_steps, route.head_columns)});
 }
 

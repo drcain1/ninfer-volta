@@ -75,6 +75,8 @@ void encode(Encoder& out, const RankExecutionDescription& r) {
     out.u8(static_cast<std::uint8_t>(s.linear_state_dtype));
     out.u8(static_cast<std::uint8_t>(s.speculative));
     out.boolean(s.narrow_dflash_targets);
+    out.u32(s.lookup_ngram);
+    out.u32(s.lookup_draft_tokens);
     out.u8(static_cast<std::uint8_t>(p.decode_path));
     encode_batch_execution_spec(out, p.batches->spec());
     context::encode_directory(out, p.context);
@@ -107,7 +109,9 @@ RankExecutionDescription decode_rank_execution(Decoder& in) {
                        static_cast<SpeculativeLengthPolicy>(in.u8()),
                        static_cast<LinearStateDType>(in.u8()),
                        static_cast<SpeculativeBackend>(in.u8()),
-                       in.boolean()};
+                       in.boolean(),
+                       in.u32(),
+                       in.u32()};
     p.decode_path = static_cast<ExecutionPath>(in.u8());
     p.batches     = std::make_shared<const BatchExecutionPlan>(decode_batch_execution_spec(in));
     p.decode_routes = make_decode_routes(p.shape, *p.batches);

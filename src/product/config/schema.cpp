@@ -66,6 +66,11 @@ constexpr FieldSpec kFields[] = {
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
      "default|adaptive|fixed", "Draft verification length policy; CLI fixed, serve adaptive.",
      Scope::Generation},
+    {Field::LookupNgram, "speculative.lookup_ngram", "--lookup-ngram", "", "N",
+     "Context-lookup n-gram length (0 disables; >= 2 enables lossless prompt/history lookup).",
+     Scope::Generation},
+    {Field::LookupDraftTokens, "speculative.lookup_draft_tokens", "--lookup-draft-tokens", "", "N",
+     "Max draft tokens per n-gram lookup hit (0 auto; 1..15).", Scope::Generation},
     {Field::MediaCache, "media.cache_capacity", "--media-cache-capacity", "", "SIZE",
      "Retained media cache (1GiB); 0B disables reuse.", Scope::Generation,
      ConfigurationUnit::Bytes},
@@ -340,6 +345,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::ThinkingBudget:
         return integer(value, command_line, 1, kU32Max);
     case Field::DraftTokens:
+    case Field::LookupNgram:
+    case Field::LookupDraftTokens:
         return integer(value, command_line, 0, kU32Max);
     case Field::MaxConcurrency:
         return integer(value, command_line, 1, kU32Max);
