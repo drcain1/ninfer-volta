@@ -113,8 +113,25 @@ ninfer_add_test(ninfer_qwen4_dflash2_real_test
 set_tests_properties(ninfer_qwen4_dflash2_real_test PROPERTIES
   SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
 
-ninfer_add_test(ninfer_ple_bf16_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/ple/test_bf16.cpp"
+ninfer_add_test(ninfer_ple_host_budget_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/ple/test_host_budget.cpp"
   LIBRARIES ninfer_model_execution)
-set_tests_properties(ninfer_ple_bf16_test PROPERTIES
+set_tests_properties(ninfer_ple_host_budget_test PROPERTIES
   ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 60)
+
+add_executable(ninfer_qwen4_ngram_override_test "${CMAKE_CURRENT_LIST_DIR}/test_ngram_override.cpp")
+ninfer_test_includes(ninfer_qwen4_ngram_override_test)
+target_link_libraries(ninfer_qwen4_ngram_override_test PRIVATE ninfer_model_execution)
+if(NINFER_ENABLE_DISTRIBUTED)
+  target_compile_definitions(ninfer_qwen4_ngram_override_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
+endif()
+add_test(NAME ninfer_qwen4_ngram_override_host_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_ngram_override.py"
+    $<TARGET_FILE:ninfer_qwen4_ngram_override_test> --host)
+set_tests_properties(ninfer_qwen4_ngram_override_host_test PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+add_test(NAME ninfer_qwen4_ngram_override_gpu_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_ngram_override.py"
+    $<TARGET_FILE:ninfer_qwen4_ngram_override_test> --gpu)
+set_tests_properties(ninfer_qwen4_ngram_override_gpu_test PROPERTIES
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu" TIMEOUT 60)

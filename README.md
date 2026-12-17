@@ -1,6 +1,6 @@
 # NInfer Volta (`sm_70`)
 
-Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `10fed7e8`, release tag `v100-qwen4-20261216-tierb`).
+Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `06013e64`, release tag `v100-qwen4-20261216-tierb`).
 
 Built to push both **MTP / DFlash2 / DSpark speculative decoding with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting **Qwen4-35B-A3B** (262K context, `786K–859K` FP8 KV or **`1.33M` opt-in RHT+INT4 KV**, direct upstream `.ninfer` artifact with zero repacking), **Inkling-2-Mini** (320K context, zero repacking), and **Qwen3.5/3.8 27B** (232K context) inside a single 32 GB card with no Python inference runtime.
 
@@ -46,7 +46,7 @@ Upstream NInfer targets Blackwell / Hopper (`sm_100`/`sm_120`) and drops `sm_70`
   - *Decode*: 6-CTA/SM 8-lane subwarp `M=1` recurrence, fused 4-warp `400`-CTA (`5.0` CTAs/SM) `qpn_conv_control`, and asynchronous `gdn_fold_stream_` overlap via `cudaEventWaitExternal`.
 - **Hyper-Connections, PLE, Drafter SWA & Proposal Heads**:
   - Fused `hc::mix` FP8 (`2`-kernel GEMV for `m <= 2`; `3`-kernel `HMMA.884` for `3 <= m <= 32` with atomic L2 `down_sum` and zero-barrier half-warp shuffle, plus `SplitK=4` prefill and short-prompt fallback polish).
-  - 3-chain dilation-3 PLE conv (`8,340 B` SMEM), ZFS ARC- & cgroup-aware Host RAM PLE (`ple_placement = "auto"` keeps the 10.7 GiB NF4 table in host RAM on 32 GiB hosts), plus optional external full-BF16 Engram tables (`--ngram-table`, adapted from [WaveCut/ninfer-all](https://github.com/iamwavecut/ninfer-all) & PR #1 by `@mylordmonkeyman`).
+  - 3-chain dilation-3 PLE conv (`8,340 B` SMEM), ZFS ARC-, cgroup- & NUMA-aware Host RAM PLE (`ple_placement = "auto"` keeps the 10.7 GiB NF4 table in host RAM on 32 GiB hosts), plus upstream multi-precision companion n-gram table overrides (`--ngram-table` for `Q8` / `BF16` `NInferTableOverride` artifacts via `O_DIRECT` Host loading, Disk fallback, or Device placement).
   - Load-time in-place `VoltaQpn` FP8/Q8/Q4 prepacking (`linear/topk/fp8/v100/`, native `Q4_G64_FP16` optimized proposal head, `SplitK=4` out projections), hardware `HMMA.884` causal drafter SWA (`16–25 µs/call`), and standalone/hybrid **Context-Lookup N-Gram Drafting** (`--lookup-ngram`).
 - **Workspace Slimming & Opt-In RHT+INT4 G32 KV Cache (B4 / P3.2)**:
   - Slimmed transient workspaces (`950.4 MiB` total device workspace) allow **`--prefill-chunk 8192`** with zero KV regression on Qwen4 Unbound (`786,432` FP8 KV tokens, `>= 534 MiB` free).
@@ -181,6 +181,7 @@ Useful Qwen4 options:
 - **MTP-only artifacts (`qwen4_35b_a3b_unbound.ninfer`):** replace `--spec dflash2 --draft-tokens 7` with `--spec mtp --draft-tokens 3`.
 - **Opt-in RHT+INT4 KV cache (+68.9% KV capacity, ~1.33M tokens on Unbound):** change `--kv-dtype fp8` to `--kv-dtype int4`.
 - **Zero-drafter n-gram lookup drafting:** replace `--spec ...` with `--spec none --lookup-ngram 5 --lookup-draft-tokens 15`.
+- **Optional higher-precision companion n-gram tables (64+ GiB RAM):** pass `--ngram-table /path/to/qwen4_35b_a3b.ngram-q8.ninfer` (20.35 GiB) or `.ngram-bf16.ninfer` (38.15 GiB, 96+ GiB RAM).
 
 ### Inkling-2-Mini
 
@@ -217,6 +218,6 @@ See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](
 
 ## Credits & License
 
-Built on [Neroued/NInfer](https://github.com/Neroued/ninfer), with Volta porting work building on [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), [liujun-7788/ninfer-v3-v100](https://github.com/liujun-7788/ninfer-v3-v100), `ninfer-v100-fast`, and Infernix, plus prefill optimization inspiration from `u/ddominico` and optional external BF16 Engram support adapted from [WaveCut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Exact provenance and retained third-party notices are in [third_party/volta/NOTICE](third_party/volta/NOTICE).
+Built on [Neroued/NInfer](https://github.com/Neroued/ninfer), with Volta porting work building on [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), [liujun-7788/ninfer-v3-v100](https://github.com/liujun-7788/ninfer-v3-v100), `ninfer-v100-fast`, and Infernix, plus prefill optimization inspiration from `u/ddominico` and cgroup/NUMA Host-PLE accounting hardened from PR #1 by `@mylordmonkeyman`. Exact provenance and retained third-party notices are in [third_party/volta/NOTICE](third_party/volta/NOTICE).
 
 Licensed under [Apache 2.0](LICENSE).

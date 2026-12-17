@@ -247,18 +247,16 @@ int main() {
     failures +=
         check(tool_output == "engine ready\nerror: failed\n", "tool pretty prefix mismatch");
 
-    // Verify external BF16 PLE log formatting and structured telemetry JSON.
+    // Verify multi-precision PLE log formatting and structured telemetry JSON.
     ninfer::LoadSummary load{};
     load.ple = ninfer::PleLoadSummary{
         .placement       = ninfer::ResolvedPlePlacement::Host,
-        .table_bytes     = 40960921600ULL,
-        .external_path   = "/tmp/engram.ninfer",
-        .payload_bytes   = 40960917504ULL,
-        .rows            = 160003584ULL,
-        .row_width       = 128,
-        .declared_sha256 = std::string(64, 'a'),
+        .table_bytes     = 21764751360ULL,
+        .format          = "q8_g32_fp16",
+        .source          = "qwen4_35b_a3b.ngram-q8.ninfer",
+        .fallback_reason = {},
     };
-    std::string ple_output, ple_debug_output;
+    std::string ple_output;
     {
         StderrCapture capture;
         {
@@ -271,42 +269,47 @@ int main() {
         }
         ple_output = capture.finish();
     }
+    failures +=
+        check(line_count(ple_output) == 1 &&
+                  ple_output.find("PLE placement: host (20.3 GiB, format=q8_g32_fp16, "
+                                  "source=qwen4_35b_a3b.ngram-q8.ninfer)") != std::string::npos,
+              "override PLE log line mismatch");
+    ninfer::LoadSummary fallback_load{};
+    fallback_load.ple = ninfer::PleLoadSummary{
+        .placement       = ninfer::ResolvedPlePlacement::Disk,
+        .table_bytes     = 21846065152ULL,
+        .format          = "q8_g32_fp16",
+        .source          = "qwen4_35b_a3b.ngram-q8.ninfer",
+        .fallback_reason = "host->disk: insufficient RAM",
+    };
+    std::string fallback_output;
     {
         StderrCapture capture;
         {
             ninfer::product::LoggingRuntime logging(
                 {.logger_name  = "ninfer",
-                 .level        = ninfer::product::LogLevel::Debug,
                  .color        = ninfer::product::LogColorMode::Never,
                  .presentation = ninfer::product::LogPresentation::Tool});
-            ninfer::product::log_ple_placement(*logging.logger(), load);
+            ninfer::product::log_ple_placement(*logging.logger(), fallback_load);
             logging.flush();
         }
-        ple_debug_output = capture.finish();
+        fallback_output = capture.finish();
     }
-    failures +=
-        check(line_count(ple_output) == 1 &&
-                  ple_output.find("PLE placement: host (external BF16, payload 38.1 GiB / backing "
-                                  "38.1 GiB, 160003584 rows x 128, /tmp/engram.ninfer)") !=
-                      std::string::npos,
-              "external BF16 PLE log line mismatch");
-    failures += check(line_count(ple_debug_output) == 2 &&
-                          ple_debug_output.find("PLE declared table_sha256: " +
-                                                std::string(64, 'a')) != std::string::npos,
-                      "external BF16 PLE debug digest log mismatch");
+    failures += check(line_count(fallback_output) == 1 &&
+                          fallback_output.find("fallback=host->disk: insufficient RAM)") !=
+                              std::string::npos,
+                      "fallback PLE log line mismatch");
     ninfer::EngineDescription desc{};
     ninfer::StartupReport report{};
-    report.load = load;
+    report.load = fallback_load;
     ninfer::EngineSnapshot snapshot{};
     const auto resources = ninfer::product::startup_resources_json(desc, report, snapshot);
     const auto& ple_json = resources.at("ple");
-    failures += check(ple_json.at("placement") == "host" && ple_json.at("source") == "external" &&
-                          ple_json.at("precision") == "bf16" &&
-                          ple_json.at("external_path") == "/tmp/engram.ninfer" &&
-                          ple_json.at("payload_bytes") == 40960917504ULL &&
-                          ple_json.at("table_bytes") == 40960921600ULL &&
-                          ple_json.at("rows") == 160003584ULL && ple_json.at("row_width") == 128 &&
-                          ple_json.at("declared_sha256") == std::string(64, 'a'),
-                      "external BF16 PLE startup_resources_json mismatch");
+    failures += check(ple_json.at("placement") == "disk" &&
+                          ple_json.at("table_bytes") == 21846065152ULL &&
+                          ple_json.at("format") == "q8_g32_fp16" &&
+                          ple_json.at("source") == "qwen4_35b_a3b.ngram-q8.ninfer" &&
+                          ple_json.at("fallback_reason") == "host->disk: insufficient RAM",
+                      "override PLE startup_resources_json mismatch");
     return failures == 0 ? 0 : 1;
 }

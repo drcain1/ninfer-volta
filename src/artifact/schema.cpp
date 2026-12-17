@@ -252,11 +252,14 @@ void parse_objects(Directory& out, const Json& objects) {
     }
 }
 
-void parse_components(Directory& out, const Json& values, DirectoryRole role) {
-    if (role == DirectoryRole::NgramTable) {
-        if (!values.is_object() || values.size() != 1 || !values.contains("ngram"))
-            throw ArtifactError("expected a standalone ngram component");
-    } else if (!values.is_object() || !values.contains("text")) {
+void parse_components(Directory& out, const Json& values) {
+    if (!values.is_object() || !values.contains("text")) {
+        if (values.is_object() && values.contains("ngram")) {
+            throw ArtifactError(
+                "legacy standalone 'ngram' component format is no longer supported; use an "
+                "official NInferTableOverride artifact (convert with --recipe qwen4_ngram_q8 or "
+                "qwen4_ngram_bf16 --components ngram_table)");
+        }
         throw ArtifactError("components must contain text");
     }
     for (const auto& [name, value] : values.items()) {
@@ -344,13 +347,13 @@ void parse_uses(Directory& out, const Json& values) {
 
 } // namespace
 
-Directory parse_directory(const Json& root, std::string_view entry_name, DirectoryRole role) {
+Directory parse_directory(const Json& root, std::string_view entry_name) {
     require_members(root, {"components", "objects", "bindings", "uses", "files"},
                     {"metadata", "provenance"}, "directory");
     Directory out;
     parse_files(out, root.at("files"), entry_name);
     parse_objects(out, root.at("objects"));
-    parse_components(out, root.at("components"), role);
+    parse_components(out, root.at("components"));
     const auto& bindings = root.at("bindings");
     if (!bindings.is_object()) { throw ArtifactError("bindings must be an object"); }
     for (const auto& [name, value] : bindings.items()) {

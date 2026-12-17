@@ -36,7 +36,8 @@ enum class QuantLayout : std::uint16_t {
     BlockScaleM64K64           = 7,
     Csf32                      = 8,
     RowGroupScale              = 9,
-    VoltaQpn                   = 10,
+    RowPagedG32_4K             = 10,
+    VoltaQpn                   = 11,
 };
 
 enum class MatrixScaleOperation : std::uint8_t { None, Divide, Multiply };

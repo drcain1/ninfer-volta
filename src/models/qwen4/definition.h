@@ -28,6 +28,9 @@ public:
     [[nodiscard]] const qwen::FrontendResources& resources() const;
     [[nodiscard]] const InstanceInfo& info() const;
     [[nodiscard]] const artifact::ArtifactId& artifact_id() const;
+    [[nodiscard]] const artifact::ArtifactId& ple_artifact_id() const;
+    [[nodiscard]] std::string_view ple_source_name() const noexcept;
+    [[nodiscard]] bool has_external_ple() const noexcept;
     [[nodiscard]] const artifact::MaterializationStats& resource_stats() const;
     [[nodiscard]] const artifact::ParameterReference& parameter(WeightId) const;
     [[nodiscard]] std::span<const artifact::ParameterReference> parameters() const;
@@ -43,11 +46,12 @@ private:
     explicit ModelDefinition(std::unique_ptr<Impl>);
     friend std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader&,
                                                                   LoadOptions,
-                                                                  const artifact::Reader*);
+                                                                  const artifact::Reader*,
+                                                                  std::string);
 };
 
 [[nodiscard]] std::shared_ptr<const ModelDefinition>
 read_definition(const artifact::Reader&, LoadOptions = {},
-                const artifact::Reader* external_ple = nullptr);
+                const artifact::Reader* ple_reader = nullptr, std::string ple_source = {});
 
 } // namespace ninfer::models::qwen4

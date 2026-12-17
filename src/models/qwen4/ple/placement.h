@@ -47,7 +47,7 @@ read_numa_node_available_bytes(const std::filesystem::path& node_meminfo_path);
 evaluate_numa_host_bytes(const NumaPolicySnapshot& snapshot,
                          const std::filesystem::path& sys_node_root = "/sys/devices/system/node");
 
-// Upper bound for external tables under the calling thread's cpuset and NUMA policy,
+// Upper bound for Host PLE tables under the calling thread's cpuset and NUMA policy,
 // or nullopt when global system/cgroup memory availability is already authoritative.
 [[nodiscard]] std::optional<std::size_t> numa_host_bytes();
 

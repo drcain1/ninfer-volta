@@ -135,7 +135,7 @@ std::vector<unsigned> resolve_numa_bind_nodes(int mode, std::span<const unsigned
     const bool is_relative = (mode & MPOL_F_RELATIVE_NODES) != 0;
     if (is_static && is_relative)
         throw HostRamBudgetError(
-            "BF16 PLE observed invalid NUMA policy flags (both static and relative)");
+            "Host PLE observed invalid NUMA policy flags (both static and relative)");
     const auto allowed_nodes = mask_to_nodes(allowed_mask);
     if ((mode & ~MPOL_MODE_FLAGS) != MPOL_BIND || allowed_nodes.empty()) return allowed_nodes;
     const auto policy_nodes = mask_to_nodes(policy_mask);
@@ -162,7 +162,7 @@ std::size_t read_numa_node_available_bytes(const std::filesystem::path& node_mem
     std::ifstream file(node_meminfo_path);
     if (!file.is_open()) {
         const int err = errno;
-        throw HostRamBudgetError("BF16 PLE cannot open NUMA node meminfo '" +
+        throw HostRamBudgetError("Host PLE cannot open NUMA node meminfo '" +
                                  node_meminfo_path.string() + "': " + errno_description(err));
     }
     std::size_t free = 0, cache = 0, unavailable = 0;
@@ -183,7 +183,7 @@ std::size_t read_numa_node_available_bytes(const std::filesystem::path& node_mem
         }
     }
     if (!found)
-        throw HostRamBudgetError("BF16 PLE could not parse MemFree from NUMA node meminfo '" +
+        throw HostRamBudgetError("Host PLE could not parse MemFree from NUMA node meminfo '" +
                                  node_meminfo_path.string() + "'");
     // Estimate reclaimable file pages (including a recently downloaded table). The global
     // MemAvailable/cgroup ceiling and the additional 8 GiB PLE reserve both still apply.
@@ -213,7 +213,7 @@ std::optional<std::size_t> evaluate_numa_host_bytes(const NumaPolicySnapshot& sn
                     return read_numa_node_available_bytes(
                         sys_node_root / ("node" + std::to_string(usable.front()) + "/meminfo"));
             }
-            throw HostRamBudgetError("BF16 PLE cannot inspect NUMA policy (get_mempolicy failed: " +
+            throw HostRamBudgetError("Host PLE cannot inspect NUMA policy (get_mempolicy failed: " +
                                      errno_description(snapshot.policy_errno) +
                                      ") on a multi-node host");
         }
@@ -221,7 +221,7 @@ std::optional<std::size_t> evaluate_numa_host_bytes(const NumaPolicySnapshot& sn
         // a container can otherwise return ENOSYS via seccomp while hiding /sys on a NUMA host.
         if (snapshot.policy_errno == ENOSYS && sys_node_absent && !snapshot.status_mems_allowed)
             return std::nullopt;
-        throw HostRamBudgetError("BF16 PLE cannot inspect NUMA policy (get_mempolicy failed: " +
+        throw HostRamBudgetError("Host PLE cannot inspect NUMA policy (get_mempolicy failed: " +
                                  errno_description(snapshot.policy_errno) +
                                  ") and cannot establish a single memory node from '" +
                                  sys_node_root.string() + "'");
@@ -237,7 +237,7 @@ std::optional<std::size_t> evaluate_numa_host_bytes(const NumaPolicySnapshot& sn
         }
     }
     if (effective.empty())
-        throw HostRamBudgetError("BF16 PLE NUMA policy allows no memory-bearing nodes");
+        throw HostRamBudgetError("Host PLE NUMA policy allows no memory-bearing nodes");
 
     std::size_t total = 0;
     for (const unsigned node : effective) {
@@ -270,7 +270,7 @@ std::optional<std::size_t> numa_host_bytes() {
 void require_host_placement() {
     if constexpr (NINFER_SHARED_PHYSICAL_MEMORY != 0)
         throw std::invalid_argument(
-            "PLE host placement is unsupported on unified-memory devices. Use 'auto' or 'disk'.");
+            "PLE host placement is unsupported on unified-memory devices. Use 'auto', 'device', or 'disk'.");
 }
 
 std::size_t host_execution_budget(std::size_t offered, std::size_t required_runtime,

@@ -172,7 +172,7 @@ struct ObservabilityOptions {
     bool gpu_timing = false;
 };
 
-enum class PlePlacement : std::uint8_t { Auto, Host, Disk };
+enum class PlePlacement : std::uint8_t { Auto, Device, Host, Disk };
 
 struct EngineOptions {
     ObservabilityOptions observability;
