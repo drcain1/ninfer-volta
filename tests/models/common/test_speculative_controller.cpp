@@ -1,4 +1,5 @@
 #include "models/common/speculative/calibration.h"
+#include "core/platform.h"
 #include "models/common/speculative/controller.h"
 
 #include <algorithm>
@@ -743,6 +744,71 @@ void dspark_adaptive_recovery_and_cost() {
             "fresh rejection at j=3 did not immediately pull DSpark back to width=4");
 }
 
+#if NINFER_TARGET_V100
+void mtp_v100_adaptive_recovery() {
+    // 1. Untested MTP tail inherits decaying prefix survival (> prior, < masked/DSpark).
+    SequenceSpeculativeState prefix;
+    for (int i = 0; i < 32; ++i) prefix.observe_speculative_round(2, 2);
+    std::array<float, 5> mtp_probs, dspark_probs;
+    prefix.predict_conditional_survival(Backend::Mtp, 5, mtp_probs);
+    prefix.predict_conditional_survival(Backend::DSpark, 5, dspark_probs);
+    constexpr float kPrior = 2.4f / 3.4f;
+    for (std::size_t j = 2; j < mtp_probs.size(); ++j)
+        require(mtp_probs[j] > kPrior && mtp_probs[j] < mtp_probs[j - 1] &&
+                    mtp_probs[j] < dspark_probs[j],
+                "V100 MTP unreached tail failed steeper decaying prefix inheritance");
+
+    // 2. Fit a tight V100 K=3 cost curve where depth=3 costs ~1.18x depth=2 (above the
+    //    fresh-prior ratio ~1.160, which previously locked K=3 at depth=2 forever).
+    const Rounds mtp({Backend::Mtp, 3, 1, 256, 8}, 4);
+    SpeculativeCostModel model(mtp.config);
+    const auto mtp_latency = [](const CostQuery& q) {
+        if (q.width == 1) return 8.7 + 1.4 * double(q.max_owner_target_tokens - 1);
+        const auto experts = distinct_experts(q.max_owner_target_tokens, 256, 8);
+        const auto prop_ex = distinct_experts(q.max_owner_proposal_rows, 256, 8);
+        return 7.6 + 0.13 * experts + 0.25 * q.max_owner_target_tokens +
+               double(q.mtp_steps) * (1.15 + 0.05 * prop_ex);
+    };
+    std::vector<TimedCostAnchor> anchors;
+    for (const auto batch : {1u, 4u}) {
+        for (const auto depth : {0u, 1u, 3u}) {
+            const auto q = mtp.query(Extents(batch, depth));
+            anchors.push_back({q, mtp_latency(q)});
+        }
+    }
+    model.fit(anchors);
+    require(model.predict_ms(mtp.query({3})) / model.predict_ms(mtp.query({2})) > 1.16,
+            "V100 MTP recovery fixture did not reproduce tight d=3/d=2 cost ratio");
+
+    // 3. Low-acceptance thinking phase narrows to depth <= 2 (populating attempts_[2] > 0).
+    SequenceSpeculativeState state;
+    const std::array low_conf{.6f, .5f, .2f};
+    for (int i = 0; i < 40; ++i)
+        state.observe_speculative_round(3, (i % 2 == 0) ? 2u : 1u, low_conf);
+    auto rows     = mtp.inputs(1);
+    rows[0].state = &state;
+    require(mtp.choose(model, rows).route().mtp_steps <= 2,
+            "low-acceptance phase failed to narrow V100 MTP depth");
+
+    // 4. Sustained high acceptance at depth=2 (2/2) decays stale attempts_[2] and recovers depth=3.
+    const std::array high_conf{.96f, .94f};
+    bool promoted = false;
+    for (int step = 0; step < 50; ++step) {
+        state.observe_speculative_round(2, 2, high_conf);
+        if (mtp.choose(model, rows).route().mtp_steps == 3) {
+            promoted = true;
+            break;
+        }
+    }
+    require(promoted, "V100 MTP stayed locked at depth=2 despite sustained 100% prefix acceptance");
+
+    // 5. A single real rejection at j=2 brings attempts_[2] >= 1 and pulls MTP back to depth <= 2.
+    state.observe_speculative_round(3, 2, std::array{.96f, .94f, .05f});
+    require(mtp.choose(model, rows).route().mtp_steps <= 2,
+            "fresh rejection at j=2 did not immediately pull V100 MTP back to depth <= 2");
+}
+#endif
+
 void split_cost_isolation() {
     for (const auto backend : {Backend::Mtp, Backend::DFlash}) {
         const Rounds rounds({backend, 7, 2, 256, 8});
@@ -804,6 +870,9 @@ int main() {
         parallel_draft_confidence();
         unreached_masked_draft_prior();
         dspark_adaptive_recovery_and_cost();
+#if NINFER_TARGET_V100
+        mtp_v100_adaptive_recovery();
+#endif
         split_cost_isolation();
         route_score_ties();
         std::cout << "PASS speculative physical cost, calibration and adaptive rounds\n";

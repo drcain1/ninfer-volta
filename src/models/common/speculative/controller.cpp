@@ -1,5 +1,6 @@
 #include "models/common/speculative/controller.h"
 
+#include "core/platform.h"
 #include "models/common/speculative/cost_query.h"
 #include "models/load_options.h"
 
@@ -23,8 +24,15 @@ float logistic(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
 float clamp_survival(float p) { return std::clamp(p, 0.02f, 0.98f); }
 
-bool inherits_prefix_survival(SpeculativeBackend backend) noexcept {
-    return is_masked_draft_backend(backend) || backend == SpeculativeBackend::DSpark;
+float prefix_inheritance_decay(SpeculativeBackend backend) noexcept {
+    if (is_masked_draft_backend(backend) || backend == SpeculativeBackend::DSpark) return 0.92f;
+#if NINFER_TARGET_V100
+    // Recursive MTP has steeper depth drift than parallel/DSpark drafters, so use a
+    // faster decay toward the prior while still letting untested or stale tail steps
+    // recover after low-acceptance spans or tight startup cost fits.
+    if (backend == SpeculativeBackend::Mtp) return 0.85f;
+#endif
+    return 0.0f;
 }
 
 constexpr auto kFreshBonus = [] {
@@ -511,7 +519,7 @@ void SequenceSpeculativeState::predict_conditional_survival(
     assert(max_drafts <= kMaxSpeculativeDrafts && max_drafts <= out_probs.size());
     const auto emp0           = (kPriorAlpha + accepts_[0]) / (kPriorMass + attempts_[0]);
     const auto deeper_alpha   = emp0 < kPriorMean ? kPriorMass * emp0 : kPriorAlpha;
-    const bool inherit_prefix = inherits_prefix_survival(backend);
+    const float inherit_decay = prefix_inheritance_decay(backend);
     const auto base_logit     = logit(kPriorMean);
     auto previous             = emp0;
     const auto empirical      = [&](std::size_t j) {
@@ -520,9 +528,10 @@ void SequenceSpeculativeState::predict_conditional_survival(
         // inherits decaying evidence from the verified prefix. Recent observations govern
         // without upward prefix inflation; a weak prefix stops inheritance.
         constexpr float kStaleAttemptThreshold = 0.5f;
-        if (inherit_prefix && attempts_[j] < kStaleAttemptThreshold && previous > kPriorMean) {
-            const auto inherited =
-                logistic(base_logit + 0.92f * (logit(clamp_survival(previous)) - base_logit));
+        if (inherit_decay > 0.0f && attempts_[j] < kStaleAttemptThreshold &&
+            previous > kPriorMean) {
+            const auto inherited = logistic(
+                base_logit + inherit_decay * (logit(clamp_survival(previous)) - base_logit));
             const auto blend = 1.0f - attempts_[j] / kStaleAttemptThreshold;
             const auto alpha = deeper_alpha + blend * (kPriorMass * inherited - deeper_alpha);
             previous         = (alpha + accepts_[j]) / (kPriorMass + attempts_[j]);
