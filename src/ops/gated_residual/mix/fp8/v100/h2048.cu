@@ -163,9 +163,10 @@ __device__ __forceinline__ float dot_fp8_bf16_k16(float sum, uint4 codes, uint4 
     return sum;
 }
 
-// Convert 8 BF16s to unscaled FP16 while accumulating exact L1 conversion error (+Inf on overflow/nonfinite).
-// BF16 magnitudes in [2^-17, 65280] ([0x3700, 0x477f]) convert to FP16 bit-exactly with zero loss.
-__device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_err(uint4 raw, float& err_l1) {
+// Convert 8 BF16s scaled by 64 (2^6) to FP16 while accumulating exact unscaled L1 conversion error
+// (+Inf on overflow/nonfinite). BF16 magnitudes in [2^-23, 1020] ([0x3400, 0x447f]) convert to
+// FP16 bit-exactly with zero loss, lowering the RMSNorm underflow floor by 64x with zero extra passes.
+__device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_err_scaled64(uint4 raw, float& err_l1) {
     const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
     uint4 out;
     auto* dst    = reinterpret_cast<half2*>(&out);
@@ -176,9 +177,9 @@ __device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_err(uint4 raw, float& err_l1
         const unsigned lo = w & 0x7fffu;
         const unsigned hi = (w >> 16) & 0x7fffu;
         const float2 fv   = common::bf16x2_bits_to_float2(w);
-        dst[j]            = __floats2half2_rn(fv.x, fv.y);
-        any_bad |= (lo != 0u && (lo - 0x3700u) >= 0x1080u) |
-                   (hi != 0u && (hi - 0x3700u) >= 0x1080u);
+        dst[j]            = __floats2half2_rn(fv.x * 64.0f, fv.y * 64.0f);
+        any_bad |= (lo != 0u && (lo - 0x3400u) >= 0x1080u) |
+                   (hi != 0u && (hi - 0x3400u) >= 0x1080u);
     }
     if (__builtin_expect(any_bad, false)) {
 #pragma unroll
@@ -186,12 +187,13 @@ __device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_err(uint4 raw, float& err_l1
             const unsigned w  = words[j];
             const unsigned lo = w & 0x7fffu;
             const unsigned hi = (w >> 16) & 0x7fffu;
-            if (lo >= 0x4780u || hi >= 0x4780u) {
+            if (lo >= 0x4480u || hi >= 0x4480u) {
                 err_l1 = CUDART_INF_F;
-            } else if ((lo != 0u && lo < 0x3700u) || (hi != 0u && hi < 0x3700u)) {
+            } else if ((lo != 0u && lo < 0x3400u) || (hi != 0u && hi < 0x3400u)) {
                 const float2 fv = common::bf16x2_bits_to_float2(w);
                 const float2 hf = __half22float2(dst[j]);
-                err_l1 += fabsf(fv.x - hf.x) + fabsf(fv.y - hf.y);
+                err_l1 += fabsf(fv.x - hf.x * (1.0f / 64.0f)) +
+                          fabsf(fv.y - hf.y * (1.0f / 64.0f));
             }
         }
     }
@@ -307,7 +309,7 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kerne
     *reinterpret_cast<uint4*>(z_norm_dst + row * kWidth + elem) = norm_u4;
 
     float local_err     = 0.0f;
-    const uint4 fp16_u4 = bf16_u4_to_fp16_u4_err(norm_u4, local_err);
+    const uint4 fp16_u4 = bf16_u4_to_fp16_u4_err_scaled64(norm_u4, local_err);
     *reinterpret_cast<uint4*>(z_fp16_dst + row * kWidth + elem) = fp16_u4;
 
     local_err = common::warp_reduce_sum(local_err);
@@ -448,7 +450,7 @@ __global__ __launch_bounds__(128, 4) void hc_down_hmma_small_v100_kernel(
                     if constexpr (PreFp16) {
                         av = raw;
                     } else {
-                        av = bf16_u4_to_fp16_u4_err(raw, tok_err[t]);
+                        av = bf16_u4_to_fp16_u4_err_scaled64(raw, tok_err[t]);
                     }
                 }
                 volta_qpn_mma(c[t], av.x, av.y, bv.x, bv.y);
@@ -485,7 +487,8 @@ __global__ __launch_bounds__(128, 4) void hc_down_hmma_small_v100_kernel(
         const int tok = e >> 5;
         const int rr  = e & 31;
         const int pe  = tok * 32 + hc_pcol(tok, rr);
-        const float v = smem.sm[0][pe] + smem.sm[1][pe] + smem.sm[2][pe] + smem.sm[3][pe];
+        const float v =
+            (smem.sm[0][pe] + smem.sm[1][pe] + smem.sm[2][pe] + smem.sm[3][pe]) * (1.0f / 64.0f);
         if constexpr (PreFp16) {
             atomicAdd(partials + std::int64_t(tok0 + tok) * kRank + row_block * 32 + rr, v);
         } else {
@@ -681,9 +684,9 @@ __global__ __launch_bounds__(256, 2) void hc_down_prefill_v100_kernel(
         *reinterpret_cast<uint4*>(smem.stage.w_s + phys_w_r * kStride + w_c16 * 16 + 8) =
             *reinterpret_cast<const uint4*>(h1);
         *reinterpret_cast<uint4*>(smem.stage.x_s + x_t0 * kStride + x_k8 * 8) =
-            x_ptr0 ? bf16_u4_to_fp16_u4_err(rx0, err0) : uint4{};
+            x_ptr0 ? bf16_u4_to_fp16_u4_err_scaled64(rx0, err0) : uint4{};
         *reinterpret_cast<uint4*>(smem.stage.x_s + x_t1 * kStride + x_k8 * 8) =
-            x_ptr1 ? bf16_u4_to_fp16_u4_err(rx1, err1) : uint4{};
+            x_ptr1 ? bf16_u4_to_fp16_u4_err_scaled64(rx1, err1) : uint4{};
         __syncthreads();
 
         if (kt + 1 < kt_end) {
@@ -728,7 +731,7 @@ __global__ __launch_bounds__(256, 2) void hc_down_prefill_v100_kernel(
             const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
             const int local_t = warp_n * 16 + ni * 8 + tok_idx;
             const int local_r = warp_m * 32 + qp * 8 + col_idx;
-            smem.out_s[local_t * kBM + local_r] = c[ni][i];
+            smem.out_s[local_t * kBM + local_r] = c[ni][i] * (1.0f / 64.0f);
         }
     }
     __syncthreads();

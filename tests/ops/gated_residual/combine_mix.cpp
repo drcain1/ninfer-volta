@@ -198,6 +198,26 @@ void add_combine_mix_cases(OpSuite& suite) {
                   {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
     }
     suite.add(
+        "combine-norm-mix/fp8/scaled64-boundary",
+        [] {
+            mix::fp8::Weights weights(mix::fp8::Pattern::Dense, 2048, 256);
+            int failed = 0;
+            for (float gain : {1.F / 1048576.F, 1.F / 67108864.F, 2048.F}) {
+                hc::Fixture catalog(Form::CombineNorm, Catalog, false, 2048);
+                catalog.set(hc::Pattern::Random);
+                // Put adversarial gain on a subset of channels so normal + boundary values coexist.
+                for (int c = 0; c < 8192; c += 257) catalog.weight[c] = gain;
+                catalog.upload(cuda_environment().context.execution_view().stream());
+                const auto norm = reference(catalog);
+                const auto ref  = mix::fp8::reference(weights, normalized_words(norm));
+                for (int m : {4, 8, 16, 33})
+                    failed += fp8_case(weights, catalog, norm, ref,
+                                       {m, false, false, true, AllowA8});
+            }
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
         "combine-norm-mix/fp8/contract",
         [] {
             namespace f = mix::fp8;

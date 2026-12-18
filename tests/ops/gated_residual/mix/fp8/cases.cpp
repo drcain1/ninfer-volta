@@ -253,6 +253,59 @@ void add_fp8_mix_cases(OpSuite& suite) {
                 return failed;
             },
             {{"format", "fp8"}, {"width", std::to_string(width)}});
+        if (width == 2048) {
+            suite.add(
+                "block-mix/fp8/h2048/scaled64-boundary",
+                [=] {
+                    f::Weights w(f::Pattern::Dense, width, rank);
+                    auto values = f::input(w);
+                    const auto set_word = [&](int tok, int k, std::uint16_t bits) {
+                        values[std::size_t(tok) * w.total + k] = bf16_to_f32(bits);
+                    };
+                    // Token 0: [2^-23, 2^-17) exact under scaled64 (previously fell back)
+                    for (int k = 0; k < 256; ++k)
+                        set_word(0, k * 31, std::uint16_t(0x3400u + (k & 0x2ffu)));
+                    // Token 1: exact boundary extremes 2^-23 (0x3400) and 1020 (0x447f)
+                    set_word(1, 0, 0x3400u);
+                    set_word(1, 1, 0x347fu);
+                    set_word(1, 2, 0x447fu);
+                    set_word(1, 3, 0xc47fu);
+                    // Token 2: upper overflow boundary 1024 (0x4480 -> +Inf fallback)
+                    set_word(2, 17, 0x4480u);
+                    // Token 3: lower subnormal boundary < 2^-23 (0x33ff, 0x3381, 0x0001)
+                    set_word(3, 5, 0x33ffu);
+                    set_word(3, 19, 0x3381u);
+                    set_word(3, 1024, 0x0001u);
+                    // Token 4: large + tiny mix
+                    set_word(4, 33, 0x4580u); // 4096
+                    set_word(4, 99, 0x3301u);
+                    // Token 5: all tiny elements in [2^-23, 2^-20]
+                    for (int k = 0; k < w.total; ++k)
+                        set_word(5, k,
+                                 std::uint16_t(((k & 1) ? 0x8000u : 0u) |
+                                               (0x3400u + unsigned(k & 0x1ff))));
+                    // Token 6: negative upper overflow boundary -1024 (0xc480)
+                    set_word(6, 4097, 0xc480u);
+
+                    const auto ref = f::reference(w, values);
+                    auto e         = cuda_environment().context.execution_view();
+                    int failed     = 0;
+                    for (bool final : {false, true}) {
+                        for (int m : {4, 8, 16, 33}) {
+                            f::Fixture fixture(w, m, final, AllowA8);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            failed += fixture.check(
+                                values, ref,
+                                std::string(final ? "Final" : "Block") +
+                                    " FP8 HC h2048 scaled64-boundary M=" + std::to_string(m));
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
+        }
     }
 }
 } // namespace ninfer::test::hc
