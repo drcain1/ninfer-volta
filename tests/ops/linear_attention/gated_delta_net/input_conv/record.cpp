@@ -249,6 +249,9 @@ int run_v100_qpn_adversarial() {
         quantized_weight::detail::store_u16_le(packed.payload, packed.scale_plane_offset + 2 * r,
                                                f32_to_bf16(1.0F));
     }
+    // Query row 0: Turn 2 #3 conv-amplified FP16 flush-to-zero (x=[1, 0, 2^-35], w[2]=1,
+    // row_scale=1, conv w3=2^35 -> conv_out=1.0 -> SiLU(1.0) ~= 0.731059).
+    packed.payload[std::size_t(0) * kHidden + 2] = 0x38u;
     // Z row 0 (row 8192): weight[k=1] = +1.0 (0x38), scale = 2^26 (Finding 3: mixed 1.0 + 2^-26)
     const int z0 = kChannels + 0;
     packed.payload[std::size_t(z0) * kHidden + 1] = 0x38u;
@@ -269,6 +272,20 @@ int run_v100_qpn_adversarial() {
     packed.payload[std::size_t(z3) * kHidden + 2] = 0x38u;
     quantized_weight::detail::store_u16_le(packed.payload, packed.scale_plane_offset + 2 * z3,
                                            f32_to_bf16(std::ldexp(1.0F, 35)));
+    // Z row 4 (row 8196): Turn 2 #1 repeated 16-element intra-chunk cancellation across K=2048
+    // (128 chunks * 2 * 2^-18 * 3.75 = 15/4096 ~= 0.00366211).
+    const int z4 = kChannels + 4;
+    for (int k = 0; k < kHidden; k += 16) {
+        packed.payload[std::size_t(z4) * kHidden + k + 0]  = 0x7eu; // 448.0
+        packed.payload[std::size_t(z4) * kHidden + k + 4]  = 0x47u; // 3.75
+        packed.payload[std::size_t(z4) * kHidden + k + 8]  = 0x47u; // 3.75
+        packed.payload[std::size_t(z4) * kHidden + k + 12] = 0x7eu; // 448.0
+    }
+    // Z row 5 (row 8197): Turn 2 #2 extreme exponent span (x[0]=2^60, x[1]=-2^60, x[32]=1 -> 1.0)
+    const int z5 = kChannels + 5;
+    packed.payload[std::size_t(z5) * kHidden + 0]  = 0x38u;
+    packed.payload[std::size_t(z5) * kHidden + 1]  = 0x38u;
+    packed.payload[std::size_t(z5) * kHidden + 32] = 0x38u;
 
     DevicePackedWeight w(std::move(packed), /*volta_packed=*/true);
     const ops::ProjectionWeights projection = ops::SingleProjectionWeight{w.view(),
@@ -290,12 +307,13 @@ int run_v100_qpn_adversarial() {
 
     auto& context = cuda_environment().context;
     const auto execution = context.execution_view();
-    for (int batch : {1, 2}) {
-        constexpr int width   = 2;
+    for (int batch : {1, 2, 4}) {
+        constexpr int width   = 4;
         const int columns     = batch * width;
+        const float tiny18    = std::ldexp(1.0F, -18);
         std::vector<float> x_host(std::size_t(columns) * kHidden, 0.0F);
         for (int b = 0; b < batch; ++b) {
-            // Token 0: x[0]=1.0, x[1]=2^-26, x[2]=2^-35 -> Z[0]=1.0, Z[1]=NaN, Z[3]=1.0
+            // Token 0: x[0]=1.0, x[1]=2^-26, x[2]=2^-35 -> Q[0]=SiLU(1.0), Z[0]=1, Z[1]=NaN, Z[3]=1
             const std::size_t t0 = std::size_t(b * width + 0) * kHidden;
             x_host[t0 + 0]       = 1.0F;
             x_host[t0 + 1]       = std::ldexp(1.0F, -26);
@@ -305,9 +323,24 @@ int run_v100_qpn_adversarial() {
             x_host[t1 + 0]       = 512.0F;
             x_host[t1 + 1]       = std::ldexp(1.0F, -23);
             x_host[t1 + 2]       = -512.0F;
+            // Token 2: repeated 16-element intra-chunk cancellation -> Z[4] = 15/4096
+            const std::size_t t2 = std::size_t(b * width + 2) * kHidden;
+            for (int k = 0; k < kHidden; k += 16) {
+                x_host[t2 + k + 0]  = 1.0F;
+                x_host[t2 + k + 4]  = tiny18;
+                x_host[t2 + k + 8]  = tiny18;
+                x_host[t2 + k + 12] = -1.0F;
+            }
+            // Token 3: extreme exponent span x[0]=2^60, x[1]=-2^60, x[32]=1 -> Z[5] = 1.0
+            const std::size_t t3 = std::size_t(b * width + 3) * kHidden;
+            x_host[t3 + 0]       = std::ldexp(1.0F, 60);
+            x_host[t3 + 1]       = -std::ldexp(1.0F, 60);
+            x_host[t3 + 32]      = 1.0F;
         }
-        std::vector<int> valid_host = (batch == 1) ? std::vector<int>{2} : std::vector<int>{2, 0};
+        std::vector<int> valid_host(batch, width);
+        if (batch == 2) valid_host = {width, 0};
         std::vector<std::uint16_t> conv_bits(4 * kChannels, 0u);
+        conv_bits[3 * kChannels + 0] = f32_to_bf16(std::ldexp(1.0F, 35)); // w3=2^35 on Q ch 0
         std::vector<std::uint16_t> state_bits(std::size_t(kChannels) * 3 * 4, 0u);
         auto dx     = to_device_bf16(x_host);
         auto dconv  = to_device(conv_bits);
@@ -318,6 +351,7 @@ int run_v100_qpn_adversarial() {
         const Tensor hist_t(dstate.span(), DType::BF16, {kChannels, 3, 4});
         RecordStateFixture history(hist_t, 2);
         std::vector<int> slots(batch, 0);
+        for (int b = 0; b < batch; ++b) slots[b] = b;
         auto offsets = history.record_offsets(slots);
         if (batch == 2) offsets[1] = -1;
         auto doff = to_device(offsets);
@@ -342,16 +376,26 @@ int run_v100_qpn_adversarial() {
             zero_workspace, execution);
         cuda_synchronize();
 
-        const auto zb = z.bits();
-        const float got_z0 = bf16_to_f32(zb[0 * kValueRows + 0]);
-        const float got_z1 = bf16_to_f32(zb[0 * kValueRows + 1]);
-        const float got_z2 = bf16_to_f32(zb[1 * kValueRows + 2]);
-        const float got_z3 = bf16_to_f32(zb[0 * kValueRows + 3]);
-        if (!std::isfinite(got_z0) || std::fabs(got_z0 - 1.0F) > 1e-2F || !std::isnan(got_z1) ||
+        const auto qb       = query.bits();
+        const auto zb       = z.bits();
+        const float got_q0  = bf16_to_f32(qb[0 * kQkRows + 0]);
+        const float got_z0  = bf16_to_f32(zb[0 * kValueRows + 0]);
+        const float got_z1  = bf16_to_f32(zb[0 * kValueRows + 1]);
+        const float got_z2  = bf16_to_f32(zb[1 * kValueRows + 2]);
+        const float got_z3  = bf16_to_f32(zb[0 * kValueRows + 3]);
+        const float got_z4  = bf16_to_f32(zb[2 * kValueRows + 4]);
+        const float got_z5  = bf16_to_f32(zb[3 * kValueRows + 5]);
+        const float exp_q0  = 1.0F / (1.0F + std::exp(-1.0F));
+        const float exp_z4  = 15.0F / 4096.0F;
+        if (!std::isfinite(got_q0) || std::fabs(got_q0 - exp_q0) > 1e-2F ||
+            !std::isfinite(got_z0) || std::fabs(got_z0 - 1.0F) > 1e-2F || !std::isnan(got_z1) ||
             !std::isfinite(got_z2) || std::fabs(got_z2 - 1.0F) > 1e-2F ||
-            !std::isfinite(got_z3) || std::fabs(got_z3 - 1.0F) > 1e-2F) {
-            std::cerr << "v100 qpn adversarial batch=" << batch << " got_z0=" << got_z0
-                      << " got_z1=" << got_z1 << " got_z2=" << got_z2 << " got_z3=" << got_z3
+            !std::isfinite(got_z3) || std::fabs(got_z3 - 1.0F) > 1e-2F ||
+            !std::isfinite(got_z4) || std::fabs(got_z4 - exp_z4) > exp_z4 * 0.02F ||
+            !std::isfinite(got_z5) || std::fabs(got_z5 - 1.0F) > 1e-2F) {
+            std::cerr << "v100 qpn adversarial batch=" << batch << " got_q0=" << got_q0
+                      << " got_z0=" << got_z0 << " got_z1=" << got_z1 << " got_z2=" << got_z2
+                      << " got_z3=" << got_z3 << " got_z4=" << got_z4 << " got_z5=" << got_z5
                       << '\n';
             ++failures;
         }

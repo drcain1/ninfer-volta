@@ -444,13 +444,126 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                                 linear_suite::Execution::Eager, "volta-adversarial"),
         [] {
             int failures = 0;
-            // Finding 7: compact 2048x2048 T=48 (MTP C=4 history) must stay zero-weight-scratch.
-            const std::size_t cap_2048_t48 = ops::linear_workspace_capacity_bytes(
-                QType::FP8_E4M3FN_ROW_BF16, 2048, 2048, ops::LinearPolicy::A16Only, 48, 48);
-            if (cap_2048_t48 >= 512u * 1024u) {
-                std::cerr << "volta compact 2048x2048 T=48 workspace regressed to " << cap_2048_t48
-                          << " bytes\n";
-                ++failures;
+            // Finding 7 / Turn 2 #5: compact 2048x2048 at T={48,64,80,96} (MTP C=4 history +
+            // decode) must stay zero-weight-scratch (< 512 KiB vs ~8.9 MiB cuBLAS decode).
+            for (int t_compact : {48, 64, 80, 96}) {
+                const std::size_t cap_2048 = ops::linear_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, 2048, 2048, ops::LinearPolicy::A16Only, t_compact,
+                    t_compact);
+                if (cap_2048 >= 512u * 1024u) {
+                    std::cerr << "volta compact 2048x2048 T=" << t_compact
+                              << " workspace regressed to " << cap_2048 << " bytes\n";
+                    ++failures;
+                }
+            }
+
+            // Turn 2 #4/#5: compact 2048x2048 (direct_qpn T=5/T=48) & 2048x4096 (split-K T=5)
+            // must guard intermediate overflow, subnormal/FP16 flush-to-zero, extreme exponent
+            // span (2^60/-2^60/1), and repeated 16-element intra-chunk cancellation.
+            for (int CK : {2048, 4096}) {
+                constexpr int CN = 2048;
+                auto cpacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, CN, CK, CK == 2048 ? 9403U : 9405U);
+                std::fill(cpacked.payload.begin(),
+                          cpacked.payload.begin() + std::size_t(CN) * CK, std::uint8_t(0));
+                for (int r = 0; r < CN; ++r) {
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        cpacked.payload, cpacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(1.0F));
+                }
+                // Row 0: w[0]=4.0 (0x48), scale=0.25 -> 2^126 * 4 * 0.25 = 2^126
+                cpacked.payload[0] = 0x48u;
+                ninfer::test::quantized_weight::detail::store_u16_le(
+                    cpacked.payload, cpacked.scale_plane_offset + 0,
+                    ninfer::test::f32_to_bf16(0.25F));
+                // Row 1: w[1]=1.0 (0x38), scale=2^26 -> (1, 2^-26) dot (0, 1) * 2^26 = 1.0
+                cpacked.payload[std::size_t(1) * CK + 1] = 0x38u;
+                ninfer::test::quantized_weight::detail::store_u16_le(
+                    cpacked.payload, cpacked.scale_plane_offset + 2,
+                    ninfer::test::f32_to_bf16(std::ldexp(1.0F, 26)));
+                // Row 2: w[{0,1,32}]=1.0, scale=1.0 -> (2^60, -2^60, 1) = 1.0
+                for (int k : {0, 1, 32}) cpacked.payload[std::size_t(2) * CK + k] = 0x38u;
+                // Row 3: repeated 16-element intra-chunk cancellation across CK
+                for (int k = 0; k < CK; k += 16) {
+                    cpacked.payload[std::size_t(3) * CK + k + 0]  = 0x7eu; // 448.0
+                    cpacked.payload[std::size_t(3) * CK + k + 4]  = 0x47u; // 3.75
+                    cpacked.payload[std::size_t(3) * CK + k + 8]  = 0x47u; // 3.75
+                    cpacked.payload[std::size_t(3) * CK + k + 12] = 0x7eu; // 448.0
+                }
+                // Row 4: w[1]=1.0 (0x38), scale=2^35 -> true FP16 flush-to-zero (1, 2^-35)*2^35 = 1
+                cpacked.payload[std::size_t(4) * CK + 1] = 0x38u;
+                ninfer::test::quantized_weight::detail::store_u16_le(
+                    cpacked.payload, cpacked.scale_plane_offset + 8,
+                    ninfer::test::f32_to_bf16(std::ldexp(1.0F, 35)));
+
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer cdw(env.context.device(), cpacked.payload.size());
+                cdw.copy_from_host(cpacked.payload.data(), cpacked.payload.size());
+                Weight cw = cpacked.device_weight(cdw.span());
+                ops::volta_prepack_fp8_qpn(cw, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                const std::vector<int> cts = (CK == 2048) ? std::vector<int>{5, 48}
+                                                          : std::vector<int>{5};
+                for (int CT : cts) {
+                    std::vector<std::uint16_t> chx(std::size_t(CT) * CK,
+                                                   ninfer::test::f32_to_bf16(0.0F));
+                    // Token 0: x[0]=2^126 -> row 0 = 2^126
+                    chx[0] = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 126));
+                    // Token 1: x[0]=1, x[1]=2^-26 -> row 1 = 1.0
+                    chx[1 * CK + 0] = ninfer::test::f32_to_bf16(1.0F);
+                    chx[1 * CK + 1] = ninfer::test::f32_to_bf16(std::ldexp(1.0F, -26));
+                    // Token 2: x[0]=2^60, x[1]=-2^60, x[32]=1.0 -> row 2 = 1.0
+                    chx[2 * CK + 0]  = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 60));
+                    chx[2 * CK + 1]  = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 60));
+                    chx[2 * CK + 32] = ninfer::test::f32_to_bf16(1.0F);
+                    // Token 3: repeated 16-element intra-chunk cancellation -> row 3
+                    const float tiny18 = std::ldexp(1.0F, -18);
+                    for (int k = 0; k < CK; k += 16) {
+                        chx[3 * CK + k + 0]  = ninfer::test::f32_to_bf16(1.0F);
+                        chx[3 * CK + k + 4]  = ninfer::test::f32_to_bf16(tiny18);
+                        chx[3 * CK + k + 8]  = ninfer::test::f32_to_bf16(tiny18);
+                        chx[3 * CK + k + 12] = ninfer::test::f32_to_bf16(-1.0F);
+                    }
+                    // Token 4: true FP16 flush-to-zero x[0]=1, x[1]=2^-35 -> row 4 = 1.0
+                    chx[4 * CK + 0] = ninfer::test::f32_to_bf16(1.0F);
+                    chx[4 * CK + 1] = ninfer::test::f32_to_bf16(std::ldexp(1.0F, -35));
+
+                    const std::size_t cws = ops::linear_workspace_capacity_bytes(
+                        QType::FP8_E4M3FN_ROW_BF16, CN, CK, ops::LinearPolicy::A16Only, CT, CT);
+                    DeviceBuffer cdx(env.context.device(), chx.size() * 2);
+                    DeviceBuffer cdout(env.context.device(), std::size_t(CN) * CT * 2);
+                    DeviceBuffer cdws(env.context.device(), std::max<std::size_t>(256, cws));
+                    cdx.copy_from_host(chx.data(), cdx.size());
+                    Tensor ctx(cdx.span(), DType::BF16, {CK, CT});
+                    Tensor ctout(cdout.span(), DType::BF16, {CN, CT});
+                    MemoryArena carena(cdws.span());
+                    ops::linear(ctx, cw, ctout, ops::LinearPolicy::A16Only, carena, exec);
+                    ninfer::test::cuda_synchronize(exec.stream());
+
+                    std::vector<std::uint16_t> cgot(std::size_t(CN) * CT);
+                    CUDA_CHECK(cudaMemcpy(cgot.data(), cdout.data(), cdout.size(),
+                                          cudaMemcpyDeviceToHost));
+                    const float exp126 = std::ldexp(1.0F, 126);
+                    const float exp_r3 = float(CK / 16) * 2.0F * tiny18 * 3.75F;
+                    const float r0_t0  = ninfer::test::bf16_to_f32(cgot[0 * CN + 0]);
+                    const float r1_t1  = ninfer::test::bf16_to_f32(cgot[1 * CN + 1]);
+                    const float r2_t2  = ninfer::test::bf16_to_f32(cgot[2 * CN + 2]);
+                    const float r3_t3  = ninfer::test::bf16_to_f32(cgot[3 * CN + 3]);
+                    const float r4_t4  = ninfer::test::bf16_to_f32(cgot[4 * CN + 4]);
+                    if (!std::isfinite(r0_t0) || std::fabs(r0_t0 - exp126) > exp126 * 0.01F ||
+                        !std::isfinite(r1_t1) || std::fabs(r1_t1 - 1.0F) > 1e-2F ||
+                        !std::isfinite(r2_t2) || std::fabs(r2_t2 - 1.0F) > 1e-2F ||
+                        !std::isfinite(r3_t3) || std::fabs(r3_t3 - exp_r3) > exp_r3 * 0.02F ||
+                        !std::isfinite(r4_t4) || std::fabs(r4_t4 - 1.0F) > 1e-2F) {
+                        std::cerr << "volta compact 2048x" << CK << " T=" << CT
+                                  << " r0_t0=" << r0_t0 << " r1_t1=" << r1_t1
+                                  << " r2_t2=" << r2_t2 << " r3_t3=" << r3_t3
+                                  << " r4_t4=" << r4_t4 << '\n';
+                        ++failures;
+                    }
+                }
             }
 
             constexpr int N = 16384;
@@ -474,6 +587,14 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
             ninfer::test::quantized_weight::detail::store_u16_le(
                 packed.payload, packed.scale_plane_offset + 2 * 3,
                 ninfer::test::f32_to_bf16(0.25F));
+            // Row 4: Turn 2 #1 repeated 16-element intra-chunk cancellation across K=5120
+            // (320 chunks * 2 * 2^-18 * 3.75 = 75/8192 ~= 0.00915527).
+            for (int k = 0; k < K; k += 16) {
+                packed.payload[std::size_t(4) * K + k + 0]  = 0x7eu; // 448.0
+                packed.payload[std::size_t(4) * K + k + 4]  = 0x47u; // 3.75
+                packed.payload[std::size_t(4) * K + k + 8]  = 0x47u; // 3.75
+                packed.payload[std::size_t(4) * K + k + 12] = 0x7eu; // 448.0
+            }
 
             auto& env       = ninfer::test::cuda_environment();
             const auto exec = env.context.execution_view();
@@ -492,6 +613,18 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                 hx[0 * K + 32] = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 30));
                 // Token 1: intermediate overflow x[0]=2^126 -> row 3 = 2^126, rows 1,2 = NaN
                 hx[1 * K + 0] = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 126));
+                // Token 2: Turn 2 #1 repeated 16-element intra-chunk cancellation -> row 4 = 75/8192
+                const float tiny18 = std::ldexp(1.0F, -18);
+                for (int k = 0; k < K; k += 16) {
+                    hx[2 * K + k + 0]  = ninfer::test::f32_to_bf16(1.0F);
+                    hx[2 * K + k + 4]  = ninfer::test::f32_to_bf16(tiny18);
+                    hx[2 * K + k + 8]  = ninfer::test::f32_to_bf16(tiny18);
+                    hx[2 * K + k + 12] = ninfer::test::f32_to_bf16(-1.0F);
+                }
+                // Token 3: Turn 2 #2 extreme exponent span x[0]=2^60, x[1]=-2^60, x[32]=1 -> row 0 = 1
+                hx[3 * K + 0]  = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 60));
+                hx[3 * K + 1]  = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 60));
+                hx[3 * K + 32] = ninfer::test::f32_to_bf16(1.0F);
                 // Token T-1: intra-chunk cancellation x[0]=2^30, x[1]=1, x[2]=-2^30 -> row 0 = 1
                 const std::size_t tl = std::size_t(T - 1) * K;
                 hx[tl + 0]           = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 30));
@@ -516,15 +649,21 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                 const float g1_t0  = ninfer::test::bf16_to_f32(got[0 * N + 1]);
                 const float g2_t0  = ninfer::test::bf16_to_f32(got[0 * N + 2]);
                 const float g3_t1  = ninfer::test::bf16_to_f32(got[1 * N + 3]);
+                const float g4_t2  = ninfer::test::bf16_to_f32(got[2 * N + 4]);
+                const float g0_t3  = ninfer::test::bf16_to_f32(got[3 * N + 0]);
                 const float g0_tl  = ninfer::test::bf16_to_f32(got[std::size_t(T - 1) * N + 0]);
                 const float exp126 = std::ldexp(1.0F, 126);
+                const float exp_r4 = 75.0F / 8192.0F;
                 if (!std::isfinite(g0_t0) || std::fabs(g0_t0 - 1.0F) > 1e-2F || !std::isnan(g1_t0) ||
                     !std::isnan(g2_t0) || !std::isfinite(g3_t1) ||
-                    std::fabs(g3_t1 - exp126) > exp126 * 0.01F || !std::isfinite(g0_tl) ||
+                    std::fabs(g3_t1 - exp126) > exp126 * 0.01F || !std::isfinite(g4_t2) ||
+                    std::fabs(g4_t2 - exp_r4) > exp_r4 * 0.02F || !std::isfinite(g0_t3) ||
+                    std::fabs(g0_t3 - 1.0F) > 1e-2F || !std::isfinite(g0_tl) ||
                     std::fabs(g0_tl - 1.0F) > 1e-2F) {
                     std::cerr << "volta fp8 adversarial T=" << T << " g0_t0=" << g0_t0
                               << " g1_t0=" << g1_t0 << " g2_t0=" << g2_t0 << " g3_t1=" << g3_t1
-                              << " g0_tl=" << g0_tl << '\n';
+                              << " g4_t2=" << g4_t2 << " g0_t3=" << g0_t3 << " g0_tl=" << g0_tl
+                              << '\n';
                     ++failures;
                 }
             }

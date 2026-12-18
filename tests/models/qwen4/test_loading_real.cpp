@@ -6,6 +6,7 @@
 #include "artifact/fixture.h"
 #include "core/transfer.h"
 #include "core/platform.h"
+#include "ninfer/ops/gdn_input_conv.h"
 
 #include <chrono>
 #include <cerrno>
@@ -514,6 +515,21 @@ int main(int argc, char** argv) {
                     auto load       = q4::resolve_load(reader, definition, device.device(),
                                                  host ? Device::cpu() : device.device());
                     profile         = q4::execution::describe_model(*definition);
+#if NINFER_TARGET_V100
+                    for (const auto& layer : profile->text.layers) {
+                        if (const auto* gdn = std::get_if<q4::execution::GdnProfile>(&layer.mixer)) {
+                            if (gdn->input.first.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+                                !gdn->input.second && gdn->input.first.n == 12288 &&
+                                gdn->input.first.k == 2048) {
+                                require(gdn->input.first.layout == QuantLayout::VoltaQpn,
+                                        "V100 startup profile must reflect VoltaQpn prepack");
+                                require(ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                                            gdn->input, gdn->control, 5, 1, 8) == 0,
+                                        "V100 startup GDN decode workspace must be 0");
+                            }
+                        }
+                    }
+#endif
                     placement(load, host);
                     const auto weights   = load.materialization().device_capacity_bytes;
                     const auto available = host ? 16 * GiB - weights - 256 * 1024 * 1024 : 16 * GiB;

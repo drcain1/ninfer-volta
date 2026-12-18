@@ -1,25 +1,55 @@
 #include "models/qwen4/execution/profile.h"
+#include "core/platform.h"
 #include "models/qwen4/definition.h"
 #include "models/qwen4/parallel/plan.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/linear_split.h"
 
+#if NINFER_TARGET_V100
+#    include "models/qwen4/v100/prepack_policy.h"
+#endif
+
 #include <array>
+#include <unordered_set>
 
 namespace ninfer::models::qwen4::execution {
 namespace {
 class Describe {
 public:
     Describe(const ModelDefinition& source, std::span<const BoundWeight> weights,
-             std::span<const moe::ExpertDescription> experts)
-        : source_(source), weights_(weights), experts_(experts) {}
+             std::span<const moe::ExpertDescription> experts, bool predict_volta_prepack)
+        : source_(source), weights_(weights), experts_(experts) {
+#if NINFER_TARGET_V100
+        if (predict_volta_prepack) {
+            v100::visit_volta_prepack_parents(
+                source.weights(), weights, [&](const WeightParent* parent, v100::VoltaPrepackKind) {
+                    prepacked_.insert(parent);
+                });
+        }
+#else
+        (void)predict_volta_prepack;
+#endif
+    }
 
     ops::WeightInput input(WeightId id) const { return weight_input(weights_, id); }
+
+    ops::LinearProfile apply_prepack(std::span<const ops::WeightInput> inputs,
+                                     ops::LinearProfile p) const {
+#if NINFER_TARGET_V100
+        if (!inputs.empty() && !inputs.front().weight.parts.empty()) {
+            const auto* parent = inputs.front().weight.parts.front().parent;
+            if (parent && prepacked_.count(parent)) p.layout = QuantLayout::VoltaQpn;
+        }
+#else
+        (void)inputs;
+#endif
+        return p;
+    }
 
     ops::LinearProfile linear(std::initializer_list<WeightId> ids) const {
         std::vector<ops::WeightInput> inputs;
         for (const auto id : ids) inputs.push_back(input(id));
-        return ops::describe_linear_weight(inputs);
+        return apply_prepack(inputs, ops::describe_linear_weight(inputs));
     }
 
     ops::HcMixProfile hc(const HcWeights& w) const {
@@ -33,7 +63,25 @@ public:
     ops::ProjectionProfile projection(std::initializer_list<WeightId> ids) const {
         std::vector<ops::WeightInput> inputs;
         for (const auto id : ids) inputs.push_back(input(id));
-        return ops::describe_projection_weights(inputs);
+        auto out = ops::describe_projection_weights(inputs);
+#if NINFER_TARGET_V100
+        std::vector<const WeightParent*> banks;
+        const WeightParent* last_parent = nullptr;
+        std::uint64_t last_end          = 0;
+        for (const auto& in : inputs) {
+            for (const auto& part : in.weight.parts) {
+                if (!last_parent || part.parent != last_parent || part.begin != last_end)
+                    banks.push_back(part.parent);
+                last_parent = part.parent;
+                last_end    = part.end;
+            }
+        }
+        if (!banks.empty() && banks[0] && prepacked_.count(banks[0]))
+            out.first.layout = QuantLayout::VoltaQpn;
+        if (out.second && banks.size() > 1 && banks[1] && prepacked_.count(banks[1]))
+            out.second->layout = QuantLayout::VoltaQpn;
+#endif
+        return out;
     }
 
     std::int32_t rows(WeightId id) const { return dimension(input(id).weight.shape[0]); }
@@ -64,7 +112,7 @@ public:
             const std::array all{input(q.key),   input(q.value), input(q.index_key),
                                  input(q.query), input(q.gate),  input(q.index_query)};
             if (ops::linear_rows_are_contiguous(all))
-                profile.input = ops::describe_linear_weight(all);
+                profile.input = apply_prepack(all, ops::describe_linear_weight(all));
             else
                 profile.input = SplitQsaProjectionProfile{
                     linear({q.query, q.gate}),
@@ -104,6 +152,9 @@ private:
     const ModelDefinition& source_;
     std::span<const BoundWeight> weights_;
     std::span<const moe::ExpertDescription> experts_;
+#if NINFER_TARGET_V100
+    std::unordered_set<const WeightParent*> prepacked_;
+#endif
 };
 
 std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
@@ -130,7 +181,7 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
     out->local.qsa.kv_heads    = rank.qsa_kv.size;
     out->public_tokens         = source.resources().text.public_token_count;
     out->control_token_limit   = source.resources().text.control_tokens->size();
-    const Describe d(source, weights, experts);
+    const Describe d(source, weights, experts, rank.size == 1);
     const auto& w = source.weights();
     for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer));
     out->text.final_hc = d.final_hc(w.text.final_hc);

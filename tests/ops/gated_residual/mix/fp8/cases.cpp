@@ -349,6 +349,83 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
+            suite.add(
+                "block-mix/fp8/h2048/repeated-chunk-amplification",
+                [=] {
+                    // Repeated 16-element intra-chunk cancellation across K=8192 with large
+                    // up_scale amplification (and extreme exponent span on token 1):
+                    // k%16==0: +1*448, k%16==4,8: 2^-18*3.75, k%16==12: -1*448, dn_sc=1/8,
+                    // up[0,0]=0.25 with up_scale=4096 -> sigmoid(~0.938) ~= 0.719 (vs 0.5).
+                    f::Weights w(f::Pattern::Zero, width, rank);
+                    for (int k = 0; k < w.total; k += 16) {
+                        w.down.payload[k + 0]  = 0x7eu; // 448.0 E4M3
+                        w.down.payload[k + 4]  = 0x47u; // 3.75 E4M3
+                        w.down.payload[k + 8]  = 0x47u; // 3.75 E4M3
+                        w.down.payload[k + 12] = 0x7eu; // 448.0 E4M3
+                    }
+                    quantized_weight::detail::store_u16_le(w.down.payload,
+                                                           w.down.scale_plane_offset,
+                                                           f32_to_bf16(0.125F));
+                    // Row 1: extreme exponent span (z[0]=2^60, z[1]=-2^60, z[32]=1 -> 1.0)
+                    w.down.payload[std::size_t(1) * w.total + 0]  = 0x38u;
+                    w.down.payload[std::size_t(1) * w.total + 1]  = 0x38u;
+                    w.down.payload[std::size_t(1) * w.total + 32] = 0x38u;
+                    quantized_weight::detail::store_u16_le(w.down.payload,
+                                                           w.down.scale_plane_offset + 2,
+                                                           f32_to_bf16(1.F));
+                    w.up.payload[0] = 0x28u; // 0.25 E4M3
+                    quantized_weight::detail::store_u16_le(w.up.payload, w.up.scale_plane_offset,
+                                                           f32_to_bf16(4096.F));
+                    w.up.payload[std::size_t(1) * rank + 1] = 0x38u; // +1.0 E4M3
+                    quantized_weight::detail::store_u16_le(w.up.payload,
+                                                           w.up.scale_plane_offset + 2,
+                                                           f32_to_bf16(1.F));
+                    for (int r = 0; r < 2; ++r) {
+                        for (int k = 0; k < w.total; ++k)
+                            w.wd[std::size_t(r) * w.total + k] =
+                                quantized_weight::logical_weight_fp64(w.down, r, k);
+                    }
+                    w.wu[0]                    = quantized_weight::logical_weight_fp64(w.up, 0, 0);
+                    w.wu[std::size_t(1) * rank + 1] =
+                        quantized_weight::logical_weight_fp64(w.up, 1, 1);
+                    w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                    w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+
+                    std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                    const float tiny18 = std::ldexp(1.F, -18);
+                    for (int tok = 0; tok < f::Catalog; ++tok) {
+                        if ((tok & 1) == 0) {
+                            for (int k = 0; k < w.total; k += 16) {
+                                values[std::size_t(tok) * w.total + k + 0]  = 1.F;
+                                values[std::size_t(tok) * w.total + k + 4]  = tiny18;
+                                values[std::size_t(tok) * w.total + k + 8]  = tiny18;
+                                values[std::size_t(tok) * w.total + k + 12] = -1.F;
+                            }
+                        } else {
+                            values[std::size_t(tok) * w.total + 0]  = std::ldexp(1.F, 60);
+                            values[std::size_t(tok) * w.total + 1]  = -std::ldexp(1.F, 60);
+                            values[std::size_t(tok) * w.total + 32] = 1.F;
+                        }
+                    }
+                    const auto ref = f::reference(w, values);
+                    auto e         = cuda_environment().context.execution_view();
+                    int failed     = 0;
+                    for (bool final : {false, true}) {
+                        for (int m : {4, 16, 33}) {
+                            f::Fixture fixture(w, m, final, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            failed += fixture.check(
+                                values, ref,
+                                std::string(final ? "Final" : "Block") +
+                                    " FP8 HC h2048 repeated-chunk-amplification M=" +
+                                    std::to_string(m));
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
         }
     }
 }

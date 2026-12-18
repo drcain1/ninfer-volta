@@ -14,22 +14,23 @@ struct VoltaLinearScratch {
     void* metadata    = nullptr;
     void* weights     = nullptr;
     float* results    = nullptr;
+    float* weight_l2  = nullptr;
 };
 
 inline constexpr int kVoltaTokenCapacity = 2048;
 
-// Keep compact <=2048x2048 projections (e.g., Qwen4 MTP C=4 history repair: 4 HC streams x 12
-// columns = 48 tokens on 2048x2048) on the zero-weight-scratch decode route; route wide/large
-// matrices at T >= 33 and general prefills at T >= 64 to predecoded Tensor Core GEMM.
+// Keep compact <=2048x2048 projections (e.g., Qwen4 MTP C=4 history repair up to 4 drafts x 4
+// HC streams = 64+ tokens on 2048x2048) on the zero-weight-scratch decode route; route wide/large
+// matrices at T >= 33 and compact prefills at T >= 128 to predecoded Tensor Core GEMM.
 inline constexpr int volta_cublas_min_tokens(int n, int k) {
-    return (n <= 2048 && k <= 2048) ? 64 : 33;
+    return (n <= 2048 && k <= 2048) ? 128 : 33;
 }
 
 inline constexpr int volta_row_capacity(int rows) { return rows > 34816 ? 8192 : rows; }
 
 inline constexpr int volta_token_capacity(int rows) { return rows <= 4096 ? 4096 : 2048; }
 
-inline constexpr std::size_t kVoltaActivationTileBytes = 532;
+inline constexpr std::size_t kVoltaActivationTileBytes = 528;
 
 template <class Allocator>
 VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tokens) {
@@ -40,8 +41,9 @@ VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tok
     out.activations = arena.alloc_bytes(std::size_t(k) * tokens * 2, 256).data;
     out.metadata    = arena.alloc_bytes(std::size_t(tokens) * kVoltaActivationTileBytes, 256).data;
     if (tokens >= cublas_min) {
-        out.weights = arena.alloc_bytes(std::size_t(n) * k * 2, 256).data;
-        out.results = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4, 256).data);
+        out.weights   = arena.alloc_bytes(std::size_t(n) * k * 2, 256).data;
+        out.results   = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4, 256).data);
+        out.weight_l2 = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * 4, 256).data);
     } else if (tokens <= 8 && n <= 2048 && k >= 4096) {
         out.results =
             static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4 * 4, 256).data);

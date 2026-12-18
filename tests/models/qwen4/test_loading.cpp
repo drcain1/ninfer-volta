@@ -1,9 +1,13 @@
 #include "artifact/fixture.h"
+#include "core/platform.h"
 #include "models/common/moe/weights.h"
 #include "models/qwen4/config.h"
 #include "models/registry.h"
 #include "ninfer/ops/gated_residual.h"
 #include "ninfer/ops/weight_input.h"
+#if NINFER_TARGET_V100
+#    include "models/qwen4/v100/prepack_policy.h"
+#endif
 
 #include <array>
 #include <bit>
@@ -308,6 +312,72 @@ void hc_and_qsa_layouts() {
                                                      {g, ops::LinearPolicy::AllowA8},
                                                      {iq, ops::LinearPolicy::AllowA8}}};
     require(!ops::linear_rows_are_contiguous(split_qsa), "2-parent QSA split detection");
+
+#if NINFER_TARGET_V100
+    {
+        // Turn 2 #6: single authoritative VoltaQpn prepack policy must select RowScale GDN/head
+        // parents while excluding embeddings, HC weights, and misaligned slices.
+        const auto gdn_qkvz =
+            make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 12288, 2048);
+        const auto gdn_out =
+            make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 2048, 4096);
+        const auto head_p =
+            make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 248320, 2048);
+        const auto emb_p =
+            make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 248320, 2048);
+        const auto mis_p =
+            make_parent(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 4096, 2048);
+
+        std::vector<models::BoundWeight> bound;
+        auto add_bound = [&](const WeightParent* parent, std::uint64_t r0, std::uint64_t rows,
+                             std::uint64_t cols) -> models::WeightId {
+            const models::WeightId id{bound.size()};
+            models::BoundWeight bw{};
+            bw.view = WeightView{{rows, cols}, {{parent, r0 * cols, (r0 + rows) * cols}}};
+            bound.push_back(bw);
+            return id;
+        };
+
+        models::qwen4::ModelWeights mw{};
+        mw.text.embedding    = add_bound(&emb_p, 0, 248320, 2048);
+        mw.text.head         = add_bound(&head_p, 0, 248320, 2048);
+        mw.text.final_hc.down = add_bound(&fp8_down, 0, 256, 8192);
+        mw.text.final_hc.up   = add_bound(&fp8_up, 0, 8192, 256);
+
+        models::qwen4::BlockWeights blk{};
+        blk.attention_hc.down = mw.text.final_hc.down;
+        blk.attention_hc.up   = mw.text.final_hc.up;
+        blk.ffn_hc.down       = mw.text.final_hc.down;
+        blk.ffn_hc.up         = mw.text.final_hc.up;
+        models::qwen4::GdnWeights gdn{};
+        gdn.query  = add_bound(&gdn_qkvz, 0, 2048, 2048);
+        gdn.key    = add_bound(&gdn_qkvz, 2048, 2048, 2048);
+        gdn.value  = add_bound(&gdn_qkvz, 4096, 4096, 2048);
+        gdn.z      = add_bound(&gdn_qkvz, 8192, 4096, 2048);
+        gdn.output = add_bound(&gdn_out, 0, 2048, 4096);
+        blk.mixer  = gdn;
+        models::DenseWeights dense{};
+        dense.gate = add_bound(&mis_p, 0, 16, 2048); // misaligned (< 32 rows) -> excluded
+        dense.up   = add_bound(&mis_p, 16, 4080, 2048);
+        dense.down = gdn.output;
+        blk.ffn    = dense;
+        mw.text.layers.push_back(blk);
+
+        std::unordered_set<const WeightParent*> selected;
+        models::qwen4::v100::visit_volta_prepack_parents(
+            mw, bound, [&](const WeightParent* parent, models::qwen4::v100::VoltaPrepackKind kind) {
+                require(kind == models::qwen4::v100::VoltaPrepackKind::Fp8,
+                        "expected FP8 VoltaQpn prepack kind");
+                selected.insert(parent);
+            });
+        require(selected.count(&gdn_qkvz) == 1 && selected.count(&gdn_out) == 1 &&
+                    selected.count(&head_p) == 1,
+                "VoltaQpn prepack policy missed eligible RowScale parents");
+        require(selected.count(&emb_p) == 0 && selected.count(&fp8_down) == 0 &&
+                    selected.count(&fp8_up) == 0 && selected.count(&mis_p) == 0,
+                "VoltaQpn prepack policy selected excluded parent");
+    }
+#endif
 }
 } // namespace
 

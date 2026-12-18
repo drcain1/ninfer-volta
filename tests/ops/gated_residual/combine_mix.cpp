@@ -221,7 +221,8 @@ void add_combine_mix_cases(OpSuite& suite) {
         "combine-norm-mix/fp8/scaled64-cancellation",
         [] {
             // Exact-conversion split-K cancellation through fused combine-norm + HC down/up:
-            // RMS=1.0 on stream 0 produces z_norm[0]=16, z_norm[512]=0x3401, z_norm[1024]=-16.
+            // RMS=1.0 on stream 0 with weight = (1+gain) produces exact BF16 words
+            // z_norm[0]=16 (0x4180), z_norm[512]=0x3401, z_norm[1024]=-16 (0xc180).
             mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
             weights.down.payload[0]    = 0x38u; // +1.0 E4M3
             weights.down.payload[512]  = 0x38u;
@@ -243,16 +244,99 @@ void add_combine_mix_cases(OpSuite& suite) {
             catalog.set(hc::Pattern::Zero);
             catalog.epsilon = 1e-12F;
             std::fill(catalog.h.begin(), catalog.h.end(), 1.F);
-            for (int c = 0; c < Catalog; ++c)
-                catalog.h[std::size_t(c) * 8192 + 1024] = -1.F;
+            for (int c = 0; c < Catalog; ++c) {
+                const std::size_t base = std::size_t(c) * 8192;
+                // Keep sum(h^2) on stream 0 exactly 2048 (+ 2^-46) so inv_rms == 1.0:
+                // replace 4 unit entries (1,2,3,512) with (2, 0, 0, 0x3401): 4+0+0 == 1+1+1+1.
+                catalog.h[base + 1]    = 2.F;
+                catalog.h[base + 2]    = 0.F;
+                catalog.h[base + 3]    = 0.F;
+                catalog.h[base + 512]  = bf16_to_f32(0x3401u);
+                catalog.h[base + 1024] = -1.F;
+            }
             std::fill(catalog.weight.begin(), catalog.weight.end(), 0.F);
-            catalog.weight[0]    = 16.F;
-            catalog.weight[512]  = bf16_to_f32(0x3401u);
-            catalog.weight[1024] = 16.F;
+            // Grouped RMSNorm applies (1.0 + weight), so weight=15 gives scale 16 and weight=0
+            // preserves h[512] = 0x3401 verbatim.
+            catalog.weight[0]    = 15.F;
+            catalog.weight[512]  = 0.F;
+            catalog.weight[1024] = 15.F;
             catalog.upload(cuda_environment().context.execution_view().stream());
             const auto norm = reference(catalog);
-            const auto ref  = mix::fp8::reference(weights, normalized_words(norm));
-            int failed      = 0;
+            if (rounded_word(norm.normalized[0]) != 0x4180u ||
+                rounded_word(norm.normalized[512]) != 0x3401u ||
+                rounded_word(norm.normalized[1024]) != 0xc180u) {
+                std::cerr << "combine-norm-mix/fp8/scaled64-cancellation fixture mismatch: "
+                          << std::hex << rounded_word(norm.normalized[0]) << ' '
+                          << rounded_word(norm.normalized[512]) << ' '
+                          << rounded_word(norm.normalized[1024]) << std::dec << '\n';
+                return 1;
+            }
+            const auto ref = mix::fp8::reference(weights, normalized_words(norm));
+            int failed     = 0;
+            for (int m : {4, 16})
+                failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only});
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
+        "combine-norm-mix/fp8/repeated-chunk-amplification",
+        [] {
+            // Repeated 16-element intra-chunk cancellation across K=8192 with large up_scale:
+            // k%16==0: (+1 * 448), k%16==4,8: (2^-18 * 3.75), k%16==12: (-1 * 448),
+            // down scale = 1/8, up[0,0] = 0.25 with up_scale = 4096 -> sigmoid(~0.938) ~= 0.719
+            // (vs 0.5 if chunk-boundary peak_acc misses the intra-chunk cancellation).
+            mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
+            for (int k = 0; k < 8192; k += 16) {
+                weights.down.payload[k + 0]  = 0x7eu; // 448.0 E4M3
+                weights.down.payload[k + 4]  = 0x47u; // 3.75 E4M3
+                weights.down.payload[k + 8]  = 0x47u; // 3.75 E4M3
+                weights.down.payload[k + 12] = 0x7eu; // 448.0 E4M3
+            }
+            quantized_weight::detail::store_u16_le(weights.down.payload,
+                                                   weights.down.scale_plane_offset,
+                                                   f32_to_bf16(0.125F));
+            weights.up.payload[0] = 0x28u; // 0.25 E4M3
+            quantized_weight::detail::store_u16_le(weights.up.payload,
+                                                   weights.up.scale_plane_offset,
+                                                   f32_to_bf16(4096.F));
+            for (int k = 0; k < 8192; ++k)
+                weights.wd[k] = quantized_weight::logical_weight_fp64(weights.down, 0, k);
+            weights.wu[0] = quantized_weight::logical_weight_fp64(weights.up, 0, 0);
+            weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
+            weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
+
+            hc::Fixture catalog(Form::CombineNorm, Catalog, false, 2048);
+            catalog.set(hc::Pattern::Zero);
+            catalog.epsilon = 1e-12F;
+            const float tiny18 = std::ldexp(1.F, -18);
+            for (int c = 0; c < Catalog; ++c) {
+                for (int s = 0; s < 4; ++s) {
+                    const std::size_t sbase = (std::size_t(c) * 4 + s) * 2048;
+                    for (int d = 0; d < 2048; d += 16) {
+                        // Sum of squares per 16 elems = 1+4+4+4+1+1+1 = 16 -> exact RMS=1.0.
+                        catalog.h[sbase + d + 0]  = 1.F;
+                        catalog.h[sbase + d + 1]  = 2.F;
+                        catalog.h[sbase + d + 2]  = 2.F;
+                        catalog.h[sbase + d + 3]  = 2.F;
+                        catalog.h[sbase + d + 4]  = tiny18;
+                        catalog.h[sbase + d + 5]  = 1.F;
+                        catalog.h[sbase + d + 6]  = 1.F;
+                        catalog.h[sbase + d + 8]  = tiny18;
+                        catalog.h[sbase + d + 12] = -1.F;
+                    }
+                }
+            }
+            std::fill(catalog.weight.begin(), catalog.weight.end(), 0.F);
+            catalog.upload(cuda_environment().context.execution_view().stream());
+            const auto norm = reference(catalog);
+            if (rounded_word(norm.normalized[0]) != f32_to_bf16(1.F) ||
+                rounded_word(norm.normalized[4]) != f32_to_bf16(tiny18) ||
+                rounded_word(norm.normalized[12]) != f32_to_bf16(-1.F)) {
+                std::cerr << "combine-norm-mix/fp8/repeated-chunk-amplification fixture mismatch\n";
+                return 1;
+            }
+            const auto ref = mix::fp8::reference(weights, normalized_words(norm));
+            int failed     = 0;
             for (int m : {4, 16})
                 failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only});
             return failed;

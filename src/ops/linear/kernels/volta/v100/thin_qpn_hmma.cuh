@@ -11,7 +11,7 @@ namespace ninfer::ops::detail {
 // while preserving exact FP32 warp fallback and Paired SwiGLU (via lane^8 warp shuffle).
 template <int TilesPerWarp, bool Paired, bool UsePrepared, class Operands, class Output,
           class Epilogue>
-__global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn_hmma(
+__global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
     Operands p, Output output, Epilogue epilogue, VoltaPreparedActivation prepared) {
     static_assert(volta_packed_v<Operands>);
     static_assert(TilesPerWarp == 1 || TilesPerWarp == 2 || TilesPerWarp == 4);
@@ -33,7 +33,7 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
     const int k_blocks           = (chunks + 3) >> 2;
 
     float acc[TilesPerWarp][8]{};
-    float peak_acc[TilesPerWarp][8]{};
+    float abs_acc_sum[TilesPerWarp][8]{};
     unsigned tok_max[TilesPerWarp]{};
 
     if constexpr (volta_nvfp4_v<Operands>) {
@@ -89,11 +89,12 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
                     }
                     const auto* av = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
-                    for (int j = 0; j < 8; j += 2)
+                    for (int j = 0; j < 8; j += 2) {
                         volta_qpn_mma(acc[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
 #pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        peak_acc[tile][j] = fmaxf(peak_acc[tile][j], fabsf(acc[tile][j]));
+                        for (int ii = 0; ii < 8; ++ii)
+                            abs_acc_sum[tile][ii] += fabsf(acc[tile][ii]);
+                    }
                 }
             }
             if (kb + 1 < k_blocks) __syncthreads();
@@ -143,11 +144,12 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
                     }
                     const auto* av = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
-                    for (int j = 0; j < 8; j += 2)
+                    for (int j = 0; j < 8; j += 2) {
                         volta_qpn_mma(acc[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
 #pragma unroll
-                    for (int j = 0; j < 8; ++j)
-                        peak_acc[tile][j] = fmaxf(peak_acc[tile][j], fabsf(acc[tile][j]));
+                        for (int ii = 0; ii < 8; ++ii)
+                            abs_acc_sum[tile][ii] += fabsf(acc[tile][ii]);
+                    }
                 }
             }
             if (kb + 1 < k_blocks) __syncthreads();
@@ -191,8 +193,7 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
     }
 
     constexpr float kWeightMax = volta_nvfp4_v<Operands> ? 2688.0f : 448.0f;
-    const float k_err_coeff    = static_cast<float>(p.k) * 6.02e-8f;
-    constexpr float kChunkErr  = 64.0f * 5.9604645e-8f * kWeightMax;
+    constexpr float kErrTwoU   = 2.0f * 5.9604645e-8f;
 
 #pragma unroll
     for (int tile = 0; tile < TilesPerWarp; ++tile) {
@@ -217,16 +218,17 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
                     } else {
                         val = volta_apply_scales_safe_256(acc[tile][i], inv, wf[ri]);
                     }
-                    // Higham FP32 accumulation bound:
-                    // |s_K - exact| <= (K*u)*peak_chunk_acc + (64*u)*W_max*x_max.
-                    const float peak_out =
-                        fabsf(volta_apply_scales_safe_256(peak_acc[tile][i], inv, wf[ri]));
+                    // Proven Higham HMMA.884 bound summed over every k=4 MMA step:
+                    // |s_K - exact| <= 2*u * (sum_m |s_m| + W_max * ||x||_1).
+                    const float abs_sum_out =
+                        fabsf(volta_apply_scales_safe_256(abs_acc_sum[tile][i], inv, wf[ri]));
                     const float e_bound =
-                        k_err_coeff * peak_out + (kChunkErr * fabsf(wf[ri])) * pt.x_max;
+                        kErrTwoU * (abs_sum_out + (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt));
                     need_row_fb = !isfinite(val) || !isfinite(e_bound) ||
+                                  (val == 0.0f && e_bound > 0.0f) ||
                                   (e_bound > 0.0025f * fmaxf(fabsf(val), 1.0f));
                 } else {
-                    val = volta_apply_scales_safe(acc[tile][i], 256.f, wf[ri]);
+                    val         = volta_apply_scales_safe(acc[tile][i], 256.f, wf[ri]);
                     need_row_fb = !isfinite(val);
                 }
             }
