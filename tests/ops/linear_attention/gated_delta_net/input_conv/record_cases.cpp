@@ -26,6 +26,24 @@ void append_batch_cases(std::vector<RecordCase>& result, Profile profile) {
 
 std::vector<RecordCase> cases(Profile p) {
     if (p.volta_packed) {
+        if (p.format == QType::FP8_E4M3FN_ROW_BF16 && p.hidden == 2048) {
+            std::vector<RecordCase> v100;
+            for (int t : {2, 3, 4, 5, 6, 7, 8})
+                v100.push_back({t, 1, {t}, 9200U + t, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({2, 2, {2, 1}, 9211U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({2, 3, {2, 0, 1}, 9212U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({2, 4, {2, 1, 0, 2}, 9213U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({4, 2, {4, 3}, 9214U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({4, 3, {4, 0, 2}, 9215U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({4, 4, {4, 3, 2, 1}, 9216U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({4, 8, ragged(4, 8), 9217U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({4, 9, ragged(4, 9), 9218U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({7, 3, {7, 0, 5}, 9219U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({8, 2, {8, 5}, 9220U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({8, 4, {8, 0, 7, 3}, 9221U, ops::LinearPolicy::AllowA8, true});
+            v100.push_back({8, 5, {8, 7, 0, 4, 2}, 9222U, ops::LinearPolicy::AllowA8, true});
+            return v100;
+        }
         const auto policy =
             p.format == QType::NVFP4 ? ops::LinearPolicy::AllowA4 : ops::LinearPolicy::A16Only;
         return {{2, 2, {2, 1}, 9193, policy},
@@ -124,6 +142,7 @@ int main(int argc, char** argv) {
 #if NINFER_TARGET_V100
     selected_profiles.push_back({QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8-volta", 2048, true});
     selected_profiles.push_back({QType::NVFP4, 5120, "nvfp4-volta", 2048, true});
+    selected_profiles.push_back({QType::FP8_E4M3FN_ROW_BF16, 2048, "fp8-n12288-volta", 2048, true});
 #endif
     selected_profiles.push_back(fp8_n12288_k2048);
 #if NINFER_TARGET_SPARK

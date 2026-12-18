@@ -41,6 +41,20 @@ std::vector<SnapshotCase> cases(Profile p) {
     using Policy = ops::LinearPolicy;
     std::vector<SnapshotCase> result;
     if (p.volta_packed) {
+        if (p.format == QType::FP8_E4M3FN_ROW_BF16 && p.hidden == 2048) {
+            for (int b : {1, 2, 3, 4, 8, 9, 17, 32}) {
+                std::vector<int> valid(b, 1);
+                if (b >= 3) valid[1] = 0;
+                result.push_back({.width     = 1,
+                                  .policy    = Policy::AllowA8,
+                                  .graph     = (b == 1 || b == 4 || b == 17),
+                                  .batch     = b,
+                                  .valid     = std::move(valid),
+                                  .conv_seed = 9230U + static_cast<unsigned>(b),
+                                  .combined  = true});
+            }
+            return result;
+        }
         const auto policy = p.format == QType::NVFP4 ? Policy::AllowA4 : Policy::A16Only;
         for (int t : {1, 5, 17, 129, 2048})
             result.push_back({.width = t, .policy = policy, .graph = t == 5});
@@ -373,6 +387,7 @@ int main(int argc, char** argv) {
 #if NINFER_TARGET_V100
     selected_profiles.push_back({QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8-volta", 2048, true});
     selected_profiles.push_back({QType::NVFP4, 5120, "nvfp4-volta", 2048, true});
+    selected_profiles.push_back({QType::FP8_E4M3FN_ROW_BF16, 2048, "fp8-n12288-volta", 2048, true});
 #endif
     selected_profiles.push_back(fp8_n12288_k2048);
 #if NINFER_TARGET_SPARK
