@@ -138,6 +138,11 @@ int main(int argc, char** argv) {
         return failures;
     });
 #endif
+#if NINFER_TARGET_V100
+    suite.add("gdn_input_record/fp8-n12288-volta/adversarial",
+              [] { return run_v100_qpn_adversarial(); },
+              {{"format", "fp8-n12288-volta"}, {"execution", "eager"}});
+#endif
     std::vector<Profile> selected_profiles(std::begin(profiles), std::end(profiles));
 #if NINFER_TARGET_V100
     selected_profiles.push_back({QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8-volta", 2048, true});

@@ -91,5 +91,8 @@ struct RecordCase {
 int run_snapshot(Weights& weights, const SnapshotCase& c);
 int snapshot_capacity_contract();
 int run_record(Weights& weights, const RecordCase& c);
+#if NINFER_TARGET_V100
+int run_v100_qpn_adversarial();
+#endif
 
 } // namespace ninfer::test::gdn_input_conv

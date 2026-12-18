@@ -2368,6 +2368,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
         constexpr int kBatch = 4;
         const auto* cp =
             reinterpret_cast<const uint4*>(shared_gu.codes) + tile_base + std::int64_t(begin) * 32;
+        unsigned weight_nan = 0u;
         for (int cb = begin; cb < end; cb += kBatch) {
             uint4 cw[kBatch];
 #pragma unroll
@@ -2375,7 +2376,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
 #pragma unroll
             for (int u = 0; u < kBatch; ++u) {
                 half2 b[8];
-                volta_decode_packed_group<VoltaPackedFp8>(cw[u], 0u, b);
+                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
                 const auto* bv = reinterpret_cast<const unsigned*>(b);
                 uint4 raw[2]{};
                 if (r < local_tokens) {
@@ -2391,6 +2392,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
             }
             cp += kBatch * 32;
         }
+        volta_qpn_propagate_fp8_nan_1(weight_nan, lane, qp, c);
 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -2595,10 +2597,11 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
         uint4 cw[kChunksPerWarp];
 #pragma unroll
         for (int u = 0; u < kChunksPerWarp; ++u) cw[u] = __ldcs(cp + u * 32);
+        unsigned weight_nan = 0u;
 #pragma unroll
         for (int u = 0; u < kChunksPerWarp; ++u) {
             half2 b[8];
-            volta_decode_packed_group<VoltaPackedFp8>(cw[u], 0u, b);
+            volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
             const auto* bv = reinterpret_cast<const unsigned*>(b);
             uint4 raw[2]{};
             if (r < local_tokens) {
@@ -2612,6 +2615,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
 #pragma unroll
             for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
         }
+        volta_qpn_propagate_fp8_nan_1(weight_nan, lane, qp, c);
 
 #pragma unroll
         for (int i = 0; i < 8; ++i) {

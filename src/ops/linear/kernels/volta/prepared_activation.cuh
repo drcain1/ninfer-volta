@@ -7,6 +7,7 @@ namespace ninfer::ops::detail {
 // correction list preserves the original BF16 input range without host reads.
 struct VoltaActivationTile {
     float scale;
+    float x_max;
     bool fallback;
     VoltaActivationResiduals residuals;
 };
@@ -15,6 +16,70 @@ struct VoltaPreparedActivation {
     half* values               = nullptr;
     VoltaActivationTile* tiles = nullptr;
 };
+
+__device__ __forceinline__ double volta_warp_reduce_sum_f64(double v) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const int lo = __shfl_xor_sync(0xffffffffu, __double2loint(v), d);
+        const int hi = __shfl_xor_sync(0xffffffffu, __double2hiint(v), d);
+        v += __hiloint2double(hi, lo);
+    }
+    return v;
+}
+
+// Exponent-safe scale composition: fast FP32 path when intermediate stays in normal FP32 range,
+// FP64 fallback on intermediate overflow or subnormal/zero underflow before applying row_scale.
+__device__ __forceinline__ float volta_apply_scales_safe(float acc, float factor, float wf) {
+    const float mid   = acc * factor;
+    const unsigned mb = __float_as_uint(mid) & 0x7f800000u;
+    if (__builtin_expect((mb != 0u && mb != 0x7f800000u) || acc == 0.0f, true)) {
+        return mid * wf;
+    }
+    return static_cast<float>((static_cast<double>(acc) * static_cast<double>(factor)) *
+                              static_cast<double>(wf));
+}
+
+__device__ __forceinline__ float volta_apply_scales_safe_256(float acc, float inv_scale, float wf) {
+    const float s1     = acc * 256.0f;
+    const float mid    = s1 * inv_scale;
+    const unsigned s1b = __float_as_uint(s1) & 0x7f800000u;
+    const unsigned mb  = __float_as_uint(mid) & 0x7f800000u;
+    if (__builtin_expect((s1b != 0u && s1b != 0x7f800000u && mb != 0u && mb != 0x7f800000u) ||
+                             acc == 0.0f,
+                         true)) {
+        return mid * wf;
+    }
+    return static_cast<float>(
+        ((static_cast<double>(acc) * 256.0) * static_cast<double>(inv_scale)) *
+        static_cast<double>(wf));
+}
+
+template <class Operands>
+__device__ __forceinline__ double volta_correct_f64(Operands p, int row, int token, double value,
+                                                    const VoltaActivationResiduals& residuals) {
+    const int begin = token * p.k;
+    for (unsigned i = 0; i < residuals.count; ++i) {
+        const int k = residuals.index[i] - begin;
+        if (k >= 0 && k < p.k) {
+            value = fma(static_cast<double>(residuals.value[i]),
+                        static_cast<double>(volta_weight(p, row, k)), value);
+        }
+    }
+    return value;
+}
+
+// Warp-cooperative FP64 exact fallback dot product (handles catastrophic cancellation,
+// extreme scale/activation products, and NaN/Inf preservation without intermediate FP32 overflow).
+template <class Operands>
+__device__ __forceinline__ float volta_fallback_dot_f64(Operands p, int row, int token) {
+    double value = 0.0;
+    for (int k = threadIdx.x & 31; k < p.k; k += 32) {
+        value = fma(static_cast<double>(__bfloat162float(p.x[std::int64_t(token) * p.k + k])),
+                    static_cast<double>(volta_weight(p, row, k)), value);
+    }
+    value = volta_warp_reduce_sum_f64(value) * static_cast<double>(volta_weight_factor(p, row));
+    return static_cast<float>(value);
+}
 
 // Single-pass register-cached activation prep for K <= Vecs * 1024 (K divisible by 8).
 // Reads BF16 input from HBM once on the exact fast path (zero second pass, vectorized half2).
@@ -62,11 +127,13 @@ __global__ __launch_bounds__(128, 4) void volta_prepare_activation_fast(
     const bool exact =
         largest < 0x7f80u && smallest >= 128u && int(smallest >> 7) + exponent >= 110;
     const float scale = __uint_as_float(unsigned(exponent + 127) << 23);
+    const float x_max = __uint_as_float(largest << 16);
 
     auto& tile = prepared.tiles[blockIdx.x];
     if (__builtin_expect(exact, true)) {
         if (tid == 0) {
             tile.scale               = scale;
+            tile.x_max               = x_max;
             tile.fallback            = false;
             tile.residuals.count     = 0u;
             tile.residuals.nonfinite = 0u;
@@ -75,6 +142,7 @@ __global__ __launch_bounds__(128, 4) void volta_prepare_activation_fast(
         const bool fallback = volta_activation_residuals(x + begin, k, scale, residuals, false);
         if (tid == 0) {
             tile.scale               = scale;
+            tile.x_max               = x_max;
             tile.fallback            = fallback;
             tile.residuals.count     = residuals.count;
             tile.residuals.nonfinite = residuals.nonfinite;
@@ -110,10 +178,13 @@ __global__ void volta_prepare_activation(const __nv_bfloat16* x, int k, int toke
     const int count = min(Tokens, tokens - int(blockIdx.x) * Tokens) * k;
     bool exact;
     const float scale   = volta_activation_scale(x + begin, count, extrema, exact);
+    const unsigned largest =
+        max(max(extrema[0], extrema[1]), max(extrema[2], extrema[3]));
     const bool fallback = volta_activation_residuals(x + begin, count, scale, residuals, exact);
     auto& tile          = prepared.tiles[blockIdx.x];
     if (threadIdx.x == 0) {
         tile.scale               = scale;
+        tile.x_max               = __uint_as_float(largest << 16);
         tile.fallback            = fallback;
         tile.residuals.count     = residuals.count;
         tile.residuals.nonfinite = residuals.nonfinite;

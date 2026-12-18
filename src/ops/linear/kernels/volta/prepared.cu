@@ -9,44 +9,88 @@ namespace {
 static_assert(sizeof(VoltaActivationTile) == kVoltaActivationTileBytes);
 
 template <int Count>
+struct SegmentList {
+    __nv_bfloat16* data = nullptr;
+    int rows            = 0;
+    SegmentList<Count - 1> rest;
+
+    __host__ void set(int i, __nv_bfloat16* ptr, int r) {
+        if (i == 0) {
+            data = ptr;
+            rows = r;
+        } else {
+            rest.set(i - 1, ptr, r);
+        }
+    }
+
+    __host__ bool aligned8() const noexcept { return (rows & 7) == 0 && rest.aligned8(); }
+
+    __device__ __forceinline__ void resolve(int row, __nv_bfloat16*& base, std::int64_t& ld,
+                                            int& local_row) const {
+        if (row < rows) {
+            base      = data;
+            ld        = rows;
+            local_row = row;
+            return;
+        }
+        rest.resolve(row - rows, base, ld, local_row);
+    }
+
+    __device__ __forceinline__ void store(int row, int tok_off, float value) const {
+        if (row < rows) {
+            data[std::int64_t(tok_off) * rows + row] = common::bf16_rn(value);
+            return;
+        }
+        rest.store(row - rows, tok_off, value);
+    }
+};
+
+template <>
+struct SegmentList<1> {
+    __nv_bfloat16* data = nullptr;
+    int rows            = 0;
+
+    __host__ void set(int, __nv_bfloat16* ptr, int r) {
+        data = ptr;
+        rows = r;
+    }
+
+    __host__ bool aligned8() const noexcept { return (rows & 7) == 0; }
+
+    __device__ __forceinline__ void resolve(int row, __nv_bfloat16*& base, std::int64_t& ld,
+                                            int& local_row) const {
+        if (row < rows) {
+            base      = data;
+            ld        = rows;
+            local_row = row;
+        }
+    }
+
+    __device__ __forceinline__ void store(int row, int tok_off, float value) const {
+        if (row < rows) data[std::int64_t(tok_off) * rows + row] = common::bf16_rn(value);
+    }
+};
+
+template <int Count>
 struct SegmentedOutput {
-    __nv_bfloat16* data[Count]{};
-    int rows[Count]{}, offset = 0, row_offset = 0;
+    SegmentList<Count> list;
+    int offset = 0, row_offset = 0;
+
+    __host__ void set(int i, __nv_bfloat16* ptr, int r) { list.set(i, ptr, r); }
 
     __host__ bool aligned8() const noexcept {
-        if ((row_offset & 7) != 0) return false;
-        for (int i = 0; i < Count; ++i)
-            if ((rows[i] & 7) != 0) return false;
-        return true;
+        return (row_offset & 7) == 0 && list.aligned8();
     }
 
     __device__ __forceinline__ void resolve_segment(int row, __nv_bfloat16*& base,
                                                     std::int64_t& ld, int& local_row,
                                                     int& tok_offset) const {
-        row += row_offset;
         tok_offset = offset;
-#pragma unroll
-        for (int i = 0; i < Count; ++i) {
-            if (row < rows[i]) {
-                base      = data[i];
-                ld        = rows[i];
-                local_row = row;
-                return;
-            }
-            row -= rows[i];
-        }
+        list.resolve(row + row_offset, base, ld, local_row);
     }
 
     __device__ __forceinline__ void store(int row, int token, float value) const {
-        row += row_offset;
-#pragma unroll
-        for (int i = 0; i < Count; ++i) {
-            if (row < rows[i]) {
-                data[i][std::int64_t(token + offset) * rows[i] + row] = common::bf16_rn(value);
-                return;
-            }
-            row -= rows[i];
-        }
+        list.store(row + row_offset, token + offset, value);
     }
 };
 
@@ -143,8 +187,8 @@ void decode_weight_once(const Tensor& x, const Weight& w, half* decoded, cudaStr
 template <bool Paired, class Operands, class Output, class Epilogue>
 void launch_operands(Operands p, Output output, Epilogue epilogue,
                      VoltaPreparedActivation prepared, VoltaLinearScratch scratch,
-                     cudaStream_t stream) {
-    if (p.tokens >= kVoltaCublasMinTokens) {
+                     bool use_predecoded, cudaStream_t stream) {
+    if (use_predecoded) {
         launch_volta_prepared_gemm_predecoded<Paired>(
             p, output, epilogue, prepared, static_cast<const half*>(scratch.weights),
             scratch.results, stream);
@@ -162,22 +206,22 @@ void launch_operands(Operands p, Output output, Epilogue epilogue,
 
 template <bool Paired, class Output, class Epilogue>
 void launch(const Tensor& x, const Weight& w, Output output, Epilogue epilogue,
-            VoltaLinearScratch scratch, cudaStream_t stream) {
+            VoltaLinearScratch scratch, bool use_predecoded, cudaStream_t stream) {
     VoltaPreparedActivation prepared{static_cast<half*>(scratch.activations),
                                      static_cast<VoltaActivationTile*>(scratch.metadata)};
     if (w.layout == QuantLayout::VoltaQpn) {
         if (w.qtype == QType::NVFP4)
             launch_operands<Paired>(VoltaPackedNvfp4{nvfp4_a16_operands(x, w)}, output, epilogue,
-                                    prepared, scratch, stream);
+                                    prepared, scratch, use_predecoded, stream);
         else
             launch_operands<Paired>(VoltaPackedFp8{fp8_a16_operands(x, w)}, output, epilogue,
-                                    prepared, scratch, stream);
+                                    prepared, scratch, use_predecoded, stream);
     } else if (w.qtype == QType::NVFP4) {
         launch_operands<Paired>(nvfp4_a16_operands(x, w), output, epilogue, prepared, scratch,
-                                stream);
+                                use_predecoded, stream);
     } else {
         launch_operands<Paired>(fp8_a16_operands(x, w), output, epilogue, prepared, scratch,
-                                stream);
+                                use_predecoded, stream);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -187,12 +231,11 @@ template <int Count>
 void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> outputs,
                      VoltaLinearScratch scratch, cudaStream_t stream) {
     SegmentedOutput<Count> output;
-    for (int i = 0; i < Count; ++i) {
-        output.data[i] = static_cast<__nv_bfloat16*>(outputs[i].data);
-        output.rows[i] = outputs[i].ne[0];
-    }
-    const int row_capacity = x.ne[1] >= kVoltaCublasMinTokens ? volta_row_capacity(w.n) : w.n;
-    const int token_cap    = volta_token_capacity(volta_row_capacity(w.n));
+    for (int i = 0; i < Count; ++i)
+        output.set(i, static_cast<__nv_bfloat16*>(outputs[i].data), outputs[i].ne[0]);
+    const bool use_predecoded = x.ne[1] >= volta_cublas_min_tokens(w.n, w.k);
+    const int row_capacity    = use_predecoded ? volta_row_capacity(w.n) : w.n;
+    const int token_cap       = volta_token_capacity(volta_row_capacity(w.n));
     for (int first = 0; first < w.n; first += row_capacity) {
         Weight weight     = w;
         weight.n          = std::min(w.n - first, row_capacity);
@@ -202,12 +245,13 @@ void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> o
             weight.qdata  = static_cast<const unsigned char*>(w.qdata) + std::int64_t(first) * w.k;
             weight.scales = static_cast<const __nv_bfloat16*>(w.scales) + first;
         }
-        if (x.ne[1] >= kVoltaCublasMinTokens)
+        if (use_predecoded)
             decode_weight_once(x, weight, static_cast<half*>(scratch.weights), stream);
         for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
             const Tensor tile = x.slice(1, begin, std::min(x.ne[1] - begin, token_cap));
             output.offset     = begin;
-            launch<false>(tile, weight, output, LinearIdentityEpilogue{}, scratch, stream);
+            launch<false>(tile, weight, output, LinearIdentityEpilogue{}, scratch, use_predecoded,
+                          stream);
         }
     }
 }
@@ -234,15 +278,15 @@ void volta_linear_projection(const Tensor& x, const Weight& w, std::span<const T
 
 void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                       cudaStream_t stream) {
-    if (x.ne[1] >= kVoltaCublasMinTokens)
-        decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
+    const bool use_predecoded = x.ne[1] >= volta_cublas_min_tokens(w.n, w.k);
+    if (use_predecoded) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
     for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
         const int count   = std::min(x.ne[1] - begin, token_cap);
         const Tensor tile = x.slice(1, begin, count);
         auto* data        = static_cast<__nv_bfloat16*>(out.data) + std::int64_t(begin) * w.n;
         launch<false>(tile, w, LinearBf16Output{data, w.n}, LinearResidualAddEpilogue{{data, w.n}},
-                      scratch, stream);
+                      scratch, use_predecoded, stream);
     }
 }
 
@@ -257,15 +301,15 @@ bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t 
 
 void volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                          cudaStream_t stream) {
-    if (x.ne[1] >= kVoltaCublasMinTokens)
-        decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
+    const bool use_predecoded = x.ne[1] >= volta_cublas_min_tokens(w.n, w.k);
+    if (use_predecoded) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
     for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
         const int count   = std::min(x.ne[1] - begin, token_cap);
         const Tensor tile = x.slice(1, begin, count);
         auto* data        = static_cast<__nv_bfloat16*>(out.data) + std::int64_t(begin) * (w.n / 2);
         launch<true>(tile, w, LinearBf16Output{data, w.n / 2}, SwiGluPairEpilogue{}, scratch,
-                     stream);
+                     use_predecoded, stream);
     }
 }
 } // namespace ninfer::ops::detail

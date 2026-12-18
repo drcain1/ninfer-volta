@@ -107,21 +107,17 @@ template <class Operands>
 __device__ __forceinline__ float volta_finish_value(Operands p, VoltaPreparedActivation prepared,
                                                     const float* values, int row, int token) {
     const auto& tile = prepared.tiles[token];
-    float value      = values[std::int64_t(token) * p.rows + row] * volta_inverse_scale(tile.scale);
-    value            = volta_correct(p, row, 0, value, tile.residuals);
-    return value * volta_weight_factor(p, row);
+    double value     = static_cast<double>(values[std::int64_t(token) * p.rows + row]) *
+                   static_cast<double>(volta_inverse_scale(tile.scale));
+    value = volta_correct_f64(p, row, 0, value, tile.residuals);
+    return static_cast<float>(value * static_cast<double>(volta_weight_factor(p, row)));
 }
 
-// Exceptional rows keep full BF16 range. A warp cooperates on each dot product
+// Exceptional rows keep full BF16 range in FP64. A warp cooperates on each dot product
 // so a dense correction does not serialize the entire K dimension in one thread.
 template <class Operands>
 __device__ __forceinline__ float volta_fallback_dot(Operands p, int row, int token) {
-    float value = 0.f;
-    for (int k = threadIdx.x % 32; k < p.k; k += 32)
-        value = fmaf(__bfloat162float(p.x[std::int64_t(token) * p.k + k]), volta_weight(p, row, k),
-                     value);
-    for (int step = 16; step; step /= 2) value += __shfl_down_sync(0xffffffffu, value, step);
-    return value * volta_weight_factor(p, row);
+    return volta_fallback_dot_f64(p, row, token);
 }
 
 template <class Operands>
@@ -143,7 +139,7 @@ __device__ __forceinline__ void volta_weight_factor8(Operands p, int row, float4
 // Vectorized 8-row x 2-token FP32-output finisher for all aligned V100 projections,
 // residual additions, and paired SwiGLU outputs (zero FP16 output quantization loss).
 template <bool Paired, class Operands, class Output, class Epilogue>
-__global__ __launch_bounds__(256, Paired ? 2 : 4) void volta_finish_gemm_vec8(
+__global__ __launch_bounds__(256, Paired ? 2 : 3) void volta_finish_gemm_vec8(
     Operands p, VoltaPreparedActivation prepared, const float* __restrict__ values, Output output,
     Epilogue epilogue) {
     const int rows       = Paired ? p.rows / 2 : p.rows;
@@ -165,6 +161,9 @@ __global__ __launch_bounds__(256, Paired ? 2 : 4) void volta_finish_gemm_vec8(
         if (in_bounds) output.resolve_segment(row, seg_base, seg_ld, seg_row, seg_tok_off);
     }
 
+    constexpr float kWeightMax = volta_nvfp4_v<Operands> ? 2688.0f : 448.0f;
+    constexpr float kErrCoeff  = 64.0f * 5.9604645e-8f * kWeightMax;
+
 #pragma unroll
     for (int dt = 0; dt < 2; ++dt) {
         const int token = t0 + dt;
@@ -184,80 +183,173 @@ __global__ __launch_bounds__(256, Paired ? 2 : 4) void volta_finish_gemm_vec8(
             }
             continue;
         }
-        if (!in_bounds) continue;
+        const float err_scale = kErrCoeff * tile.x_max;
         if (__builtin_expect(tile.residuals.count != 0, false)) {
+            unsigned bad_bits = 0u;
+            const float wfg[8]{wf0_lo.x, wf0_lo.y, wf0_lo.z, wf0_lo.w,
+                               wf0_hi.x, wf0_hi.y, wf0_hi.z, wf0_hi.w};
+            const float wfu[8]{wf1_lo.x, wf1_lo.y, wf1_lo.z, wf1_lo.w,
+                               wf1_hi.x, wf1_hi.y, wf1_hi.z, wf1_hi.w};
+            if (in_bounds) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float value = volta_finish_value(p, prepared, values, row + j, token);
-                if constexpr (Paired) {
-                    const float up = volta_finish_value(p, prepared, values, row + j + rows, token);
-                    epilogue.apply_pair(output, row + j, token, value, up);
-                } else {
-                    output.store(row + j, token, epilogue.apply(row + j, token, value));
+                for (int j = 0; j < 8; ++j) {
+                    const float value = volta_finish_value(p, prepared, values, row + j, token);
+                    const float eb    = fabsf(wfg[j]) * err_scale;
+                    bool bad = !isfinite(value) || !isfinite(eb) ||
+                               (eb > 0.0025f * fmaxf(fabsf(value), 1.0f));
+                    if constexpr (Paired) {
+                        const float up =
+                            volta_finish_value(p, prepared, values, row + j + rows, token);
+                        const float ebu = fabsf(wfu[j]) * err_scale;
+                        bad |= !isfinite(up) || !isfinite(ebu) ||
+                               (ebu > 0.0025f * fmaxf(fabsf(up), 1.0f));
+                        if (bad)
+                            bad_bits |= (1u << j);
+                        else
+                            epilogue.apply_pair(output, row + j, token, value, up);
+                    } else {
+                        if (bad)
+                            bad_bits |= (1u << j);
+                        else
+                            output.store(row + j, token, epilogue.apply(row + j, token, value));
+                    }
+                }
+            }
+            unsigned bad_mask = __ballot_sync(0xffffffffu, in_bounds && bad_bits != 0u);
+            if (__builtin_expect(bad_mask != 0u, false)) {
+                while (bad_mask != 0u) {
+                    const int src_lane = __ffs(bad_mask) - 1;
+                    bad_mask &= bad_mask - 1u;
+                    const int src_row = __shfl_sync(0xffffffffu, row, src_lane);
+                    unsigned bits     = __shfl_sync(0xffffffffu, bad_bits, src_lane);
+                    while (bits != 0u) {
+                        const int bi      = __ffs(bits) - 1;
+                        bits &= bits - 1u;
+                        const int fb_row  = src_row + bi;
+                        const float value = volta_fallback_dot(p, fb_row, token);
+                        if constexpr (Paired) {
+                            const float up = volta_fallback_dot(p, fb_row + rows, token);
+                            if ((threadIdx.x & 31) == 0)
+                                epilogue.apply_pair(output, fb_row, token, value, up);
+                        } else if ((threadIdx.x & 31) == 0) {
+                            output.store(fb_row, token, epilogue.apply(fb_row, token, value));
+                        }
+                    }
                 }
             }
             continue;
         }
 
-        const float inv         = volta_inverse_scale(tile.scale);
-        const std::int64_t base = std::int64_t(token) * p.rows + row;
-        const float4 v0         = __ldg(reinterpret_cast<const float4*>(values + base));
-        const float4 v1         = __ldg(reinterpret_cast<const float4*>(values + base + 4));
-        const float g0          = v0.x * inv * wf0_lo.x;
-        const float g1          = v0.y * inv * wf0_lo.y;
-        const float g2          = v0.z * inv * wf0_lo.z;
-        const float g3          = v0.w * inv * wf0_lo.w;
-        const float g4          = v1.x * inv * wf0_hi.x;
-        const float g5          = v1.y * inv * wf0_hi.y;
-        const float g6          = v1.z * inv * wf0_hi.z;
-        const float g7          = v1.w * inv * wf0_hi.w;
-
-        uint4 packed;
-        auto* out_h2 = reinterpret_cast<__nv_bfloat162*>(&packed);
-        if constexpr (Paired) {
-            const float4 u0 = __ldg(reinterpret_cast<const float4*>(values + base + rows));
-            const float4 u1 = __ldg(reinterpret_cast<const float4*>(values + base + rows + 4));
-            const auto fast_silu = [](float v) -> float {
-                if (__builtin_expect(v > -87.0f && v < 88.0f, true)) {
-                    return __fdividef(v, 1.0f + __expf(-v));
+        const float inv = volta_inverse_scale(tile.scale);
+        float g[8]{};
+        float u[8]{};
+        unsigned bad_bits = 0u;
+        if (in_bounds) {
+            const std::int64_t base = std::int64_t(token) * p.rows + row;
+            const float4 v0         = __ldg(reinterpret_cast<const float4*>(values + base));
+            const float4 v1         = __ldg(reinterpret_cast<const float4*>(values + base + 4));
+            const float vv[8]{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+            const float wfg[8]{wf0_lo.x, wf0_lo.y, wf0_lo.z, wf0_lo.w,
+                               wf0_hi.x, wf0_hi.y, wf0_hi.z, wf0_hi.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                g[j]           = volta_apply_scales_safe(vv[j], inv, wfg[j]);
+                const float eb = fabsf(wfg[j]) * err_scale;
+                if (!isfinite(g[j]) || !isfinite(eb) || (eb > 0.0025f * fmaxf(fabsf(g[j]), 1.0f)))
+                    bad_bits |= (1u << j);
+            }
+            if constexpr (Paired) {
+                const float4 u0 = __ldg(reinterpret_cast<const float4*>(values + base + rows));
+                const float4 u1 = __ldg(reinterpret_cast<const float4*>(values + base + rows + 4));
+                const float uv[8]{u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+                const float wfu[8]{wf1_lo.x, wf1_lo.y, wf1_lo.z, wf1_lo.w,
+                                   wf1_hi.x, wf1_hi.y, wf1_hi.z, wf1_hi.w};
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    u[j]           = volta_apply_scales_safe(uv[j], inv, wfu[j]);
+                    const float eb = fabsf(wfu[j]) * err_scale;
+                    if (!isfinite(u[j]) || !isfinite(eb) ||
+                        (eb > 0.0025f * fmaxf(fabsf(u[j]), 1.0f)))
+                        bad_bits |= (1u << j);
                 }
-                return common::silu(v);
-            };
-            out_h2[0] = common::bf16x2_rn(fast_silu(g0) * (u0.x * inv * wf1_lo.x),
-                                          fast_silu(g1) * (u0.y * inv * wf1_lo.y));
-            out_h2[1] = common::bf16x2_rn(fast_silu(g2) * (u0.z * inv * wf1_lo.z),
-                                          fast_silu(g3) * (u0.w * inv * wf1_lo.w));
-            out_h2[2] = common::bf16x2_rn(fast_silu(g4) * (u1.x * inv * wf1_hi.x),
-                                          fast_silu(g5) * (u1.y * inv * wf1_hi.y));
-            out_h2[3] = common::bf16x2_rn(fast_silu(g6) * (u1.z * inv * wf1_hi.z),
-                                          fast_silu(g7) * (u1.w * inv * wf1_hi.w));
-            common::store_vec(output.at(row, token), packed);
-        } else if constexpr (std::is_same_v<Epilogue, LinearResidualAddEpilogue>) {
-            const auto* res_ptr = epilogue.residual.data +
-                                  std::int64_t(token) * epilogue.residual.leading_dim +
-                                  epilogue.residual.row_begin + row;
-            const uint4 cur = __ldg(reinterpret_cast<const uint4*>(res_ptr));
-            const float2 c0 = common::bf16x2_bits_to_float2(cur.x);
-            const float2 c1 = common::bf16x2_bits_to_float2(cur.y);
-            const float2 c2 = common::bf16x2_bits_to_float2(cur.z);
-            const float2 c3 = common::bf16x2_bits_to_float2(cur.w);
-            out_h2[0]       = common::bf16x2_rn(g0 + c0.x, g1 + c0.y);
-            out_h2[1]       = common::bf16x2_rn(g2 + c1.x, g3 + c1.y);
-            out_h2[2]       = common::bf16x2_rn(g4 + c2.x, g5 + c2.y);
-            out_h2[3]       = common::bf16x2_rn(g6 + c3.x, g7 + c3.y);
-            common::store_vec(output.at(row, token), packed);
-        } else {
-            out_h2[0] = common::bf16x2_rn(g0, g1);
-            out_h2[1] = common::bf16x2_rn(g2, g3);
-            out_h2[2] = common::bf16x2_rn(g4, g5);
-            out_h2[3] = common::bf16x2_rn(g6, g7);
-            if constexpr (requires {
-                              output.resolve_segment(row, seg_base, seg_ld, seg_row, seg_tok_off);
-                          }) {
-                common::store_vec(seg_base + std::int64_t(token + seg_tok_off) * seg_ld + seg_row,
-                                  packed);
-            } else {
+            }
+        }
+
+        unsigned bad_mask = __ballot_sync(0xffffffffu, in_bounds && bad_bits != 0u);
+        if (in_bounds && __builtin_expect(bad_bits == 0u, true)) {
+            uint4 packed;
+            auto* out_h2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+            if constexpr (Paired) {
+                const auto fast_silu = [](float v) -> float {
+                    if (__builtin_expect(v > -87.0f && v < 88.0f, true)) {
+                        return __fdividef(v, 1.0f + __expf(-v));
+                    }
+                    return common::silu(v);
+                };
+                out_h2[0] = common::bf16x2_rn(fast_silu(g[0]) * u[0], fast_silu(g[1]) * u[1]);
+                out_h2[1] = common::bf16x2_rn(fast_silu(g[2]) * u[2], fast_silu(g[3]) * u[3]);
+                out_h2[2] = common::bf16x2_rn(fast_silu(g[4]) * u[4], fast_silu(g[5]) * u[5]);
+                out_h2[3] = common::bf16x2_rn(fast_silu(g[6]) * u[6], fast_silu(g[7]) * u[7]);
                 common::store_vec(output.at(row, token), packed);
+            } else if constexpr (std::is_same_v<Epilogue, LinearResidualAddEpilogue>) {
+                const auto* res_ptr = epilogue.residual.data +
+                                      std::int64_t(token) * epilogue.residual.leading_dim +
+                                      epilogue.residual.row_begin + row;
+                const uint4 cur = __ldg(reinterpret_cast<const uint4*>(res_ptr));
+                const float2 c0 = common::bf16x2_bits_to_float2(cur.x);
+                const float2 c1 = common::bf16x2_bits_to_float2(cur.y);
+                const float2 c2 = common::bf16x2_bits_to_float2(cur.z);
+                const float2 c3 = common::bf16x2_bits_to_float2(cur.w);
+                out_h2[0]       = common::bf16x2_rn(g[0] + c0.x, g[1] + c0.y);
+                out_h2[1]       = common::bf16x2_rn(g[2] + c1.x, g[3] + c1.y);
+                out_h2[2]       = common::bf16x2_rn(g[4] + c2.x, g[5] + c2.y);
+                out_h2[3]       = common::bf16x2_rn(g[6] + c3.x, g[7] + c3.y);
+                common::store_vec(output.at(row, token), packed);
+            } else {
+                out_h2[0] = common::bf16x2_rn(g[0], g[1]);
+                out_h2[1] = common::bf16x2_rn(g[2], g[3]);
+                out_h2[2] = common::bf16x2_rn(g[4], g[5]);
+                out_h2[3] = common::bf16x2_rn(g[6], g[7]);
+                if constexpr (requires {
+                                  output.resolve_segment(row, seg_base, seg_ld, seg_row,
+                                                         seg_tok_off);
+                              }) {
+                    common::store_vec(
+                        seg_base + std::int64_t(token + seg_tok_off) * seg_ld + seg_row, packed);
+                } else {
+                    common::store_vec(output.at(row, token), packed);
+                }
+            }
+        } else if (in_bounds) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                if ((bad_bits & (1u << j)) == 0u) {
+                    if constexpr (Paired)
+                        epilogue.apply_pair(output, row + j, token, g[j], u[j]);
+                    else
+                        output.store(row + j, token, epilogue.apply(row + j, token, g[j]));
+                }
+            }
+        }
+        if (__builtin_expect(bad_mask != 0u, false)) {
+            while (bad_mask != 0u) {
+                const int src_lane = __ffs(bad_mask) - 1;
+                bad_mask &= bad_mask - 1u;
+                const int src_row = __shfl_sync(0xffffffffu, row, src_lane);
+                unsigned bits     = __shfl_sync(0xffffffffu, bad_bits, src_lane);
+                while (bits != 0u) {
+                    const int bi      = __ffs(bits) - 1;
+                    bits &= bits - 1u;
+                    const int fb_row  = src_row + bi;
+                    const float value = volta_fallback_dot(p, fb_row, token);
+                    if constexpr (Paired) {
+                        const float up = volta_fallback_dot(p, fb_row + rows, token);
+                        if ((threadIdx.x & 31) == 0)
+                            epilogue.apply_pair(output, fb_row, token, value, up);
+                    } else if ((threadIdx.x & 31) == 0) {
+                        output.store(fb_row, token, epilogue.apply(fb_row, token, value));
+                    }
+                }
             }
         }
     }
@@ -266,10 +358,12 @@ __global__ __launch_bounds__(256, Paired ? 2 : 4) void volta_finish_gemm_vec8(
 template <bool Paired, class Operands, class Output, class Epilogue>
 __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared, const float* values,
                                   Output output, Epilogue epilogue) {
-    constexpr int Items = Paired ? 1 : 8;
-    const int token     = blockIdx.y;
-    const int rows      = Paired ? p.rows / 2 : p.rows;
-    const auto& tile    = prepared.tiles[token];
+    constexpr int Items        = Paired ? 1 : 8;
+    constexpr float kWeightMax = volta_nvfp4_v<Operands> ? 2688.0f : 448.0f;
+    constexpr float kErrCoeff  = 64.0f * 5.9604645e-8f * kWeightMax;
+    const int token            = blockIdx.y;
+    const int rows             = Paired ? p.rows / 2 : p.rows;
+    const auto& tile           = prepared.tiles[token];
     if (tile.fallback) {
         for (int row = int(blockIdx.x) * (256 * Items) + threadIdx.x / 32;
              row < min(rows, int(blockIdx.x + 1) * (256 * Items)); row += 8) {
@@ -284,20 +378,55 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared, 
     }
     const float inv          = volta_inverse_scale(tile.scale);
     const bool has_residuals = tile.residuals.count != 0;
+    const float err_scale    = kErrCoeff * tile.x_max;
     const std::int64_t tbase = std::int64_t(token) * p.rows;
     for (int item = 0; item < Items; ++item) {
-        const int row = int(blockIdx.x) * (256 * Items) + threadIdx.x + item * 256;
-        if (row >= rows) return;
-        float value = values[tbase + row] * inv;
-        if (has_residuals) value = volta_correct(p, row, 0, value, tile.residuals);
-        value *= volta_weight_factor(p, row);
-        if constexpr (Paired) {
-            float up = values[tbase + row + rows] * inv;
-            if (has_residuals) up = volta_correct(p, row + rows, 0, up, tile.residuals);
-            up *= volta_weight_factor(p, row + rows);
-            epilogue.apply_pair(output, row, token, value, up);
-        } else {
-            output.store(row, token, epilogue.apply(row, token, value));
+        const int row       = int(blockIdx.x) * (256 * Items) + threadIdx.x + item * 256;
+        const bool in_range = row < rows;
+        float value         = 0.f;
+        float up            = 0.f;
+        bool bad            = false;
+        if (in_range) {
+            const float wf = volta_weight_factor(p, row);
+            if (has_residuals) {
+                value = volta_finish_value(p, prepared, values, row, token);
+            } else {
+                value = volta_apply_scales_safe(values[tbase + row], inv, wf);
+            }
+            const float eb = fabsf(wf) * err_scale;
+            bad = !isfinite(value) || !isfinite(eb) || (eb > 0.0025f * fmaxf(fabsf(value), 1.0f));
+            if constexpr (Paired) {
+                const float wfu = volta_weight_factor(p, row + rows);
+                if (has_residuals) {
+                    up = volta_finish_value(p, prepared, values, row + rows, token);
+                } else {
+                    up = volta_apply_scales_safe(values[tbase + row + rows], inv, wfu);
+                }
+                const float ebu = fabsf(wfu) * err_scale;
+                bad |= !isfinite(up) || !isfinite(ebu) || (ebu > 0.0025f * fmaxf(fabsf(up), 1.0f));
+            }
+        }
+        unsigned bad_mask = __ballot_sync(0xffffffffu, in_range && bad);
+        if (in_range && !bad) {
+            if constexpr (Paired)
+                epilogue.apply_pair(output, row, token, value, up);
+            else
+                output.store(row, token, epilogue.apply(row, token, value));
+        }
+        if (__builtin_expect(bad_mask != 0u, false)) {
+            while (bad_mask != 0u) {
+                const int src_lane = __ffs(bad_mask) - 1;
+                bad_mask &= bad_mask - 1u;
+                const int fb_row  = __shfl_sync(0xffffffffu, row, src_lane);
+                const float exact = volta_fallback_dot(p, fb_row, token);
+                if constexpr (Paired) {
+                    const float exact_up = volta_fallback_dot(p, fb_row + rows, token);
+                    if ((threadIdx.x & 31) == 0)
+                        epilogue.apply_pair(output, fb_row, token, exact, exact_up);
+                } else if ((threadIdx.x & 31) == 0) {
+                    output.store(fb_row, token, epilogue.apply(fb_row, token, exact));
+                }
+            }
         }
     }
 }

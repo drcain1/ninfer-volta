@@ -4,7 +4,12 @@
 #include "cuda_fixture.h"
 #include "core/buffer.h"
 #include "ops/linear/projection/runner.h"
+#if NINFER_TARGET_V100
+#    include "ninfer/ops/volta_fused.h"
+#    include "ops/quantized_weight.h"
+#endif
 #include <array>
+#include <cmath>
 #include <exception>
 #include <iostream>
 #include <utility>
@@ -434,6 +439,97 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
         add_shape(suite, QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks, make_fp8_weight,
                   wc);
     }
+    suite.add(
+        linear_suite::make_case("fp8", 16384, 5120, 17, ops::LinearPolicy::A16Only,
+                                linear_suite::Execution::Eager, "volta-adversarial"),
+        [] {
+            int failures = 0;
+            // Finding 7: compact 2048x2048 T=48 (MTP C=4 history) must stay zero-weight-scratch.
+            const std::size_t cap_2048_t48 = ops::linear_workspace_capacity_bytes(
+                QType::FP8_E4M3FN_ROW_BF16, 2048, 2048, ops::LinearPolicy::A16Only, 48, 48);
+            if (cap_2048_t48 >= 512u * 1024u) {
+                std::cerr << "volta compact 2048x2048 T=48 workspace regressed to " << cap_2048_t48
+                          << " bytes\n";
+                ++failures;
+            }
+
+            constexpr int N = 16384;
+            constexpr int K = 5120;
+            auto packed = ninfer::test::quantized_weight::make_patterned_weight(
+                QType::FP8_E4M3FN_ROW_BF16, N, K, 9401U);
+            std::fill(packed.payload.begin(), packed.payload.begin() + std::size_t(N) * K,
+                      std::uint8_t(0));
+            for (int r = 0; r < N; ++r) {
+                ninfer::test::quantized_weight::detail::store_u16_le(
+                    packed.payload, packed.scale_plane_offset + 2 * r,
+                    ninfer::test::f32_to_bf16(1.0F));
+            }
+            // Row 0: unit weights (+1.0 = 0x38) at k={0, 1, 2, 17, 32}, scale = 1.0 (Finding 2)
+            for (int k : {0, 1, 2, 17, 32}) packed.payload[std::size_t(0) * K + k] = 0x38u;
+            // Row 1 & 2: FP8 NaN codes 0x7f / 0xff at k=0, scale = 1.0 (Finding 4)
+            packed.payload[std::size_t(1) * K + 0] = 0x7fu;
+            packed.payload[std::size_t(2) * K + 0] = 0xffu;
+            // Row 3: FP8 4.0 (0x48) at k=0, row_scale = 0.25 (Finding 5: 2^126 * 4 * 0.25 = 2^126)
+            packed.payload[std::size_t(3) * K + 0] = 0x48u;
+            ninfer::test::quantized_weight::detail::store_u16_le(
+                packed.payload, packed.scale_plane_offset + 2 * 3,
+                ninfer::test::f32_to_bf16(0.25F));
+
+            auto& env       = ninfer::test::cuda_environment();
+            const auto exec = env.context.execution_view();
+            DeviceBuffer dw(env.context.device(), packed.payload.size());
+            dw.copy_from_host(packed.payload.data(), packed.payload.size());
+            Weight w = packed.device_weight(dw.span());
+            ops::volta_prepack_fp8_qpn(w, exec);
+            ninfer::test::cuda_synchronize(exec.stream());
+
+            for (int T : {17, 33}) {
+                std::vector<std::uint16_t> hx(std::size_t(T) * K,
+                                              ninfer::test::f32_to_bf16(0.0F));
+                // Token 0: inter-chunk cancellation x[0]=2^30, x[17]=1, x[32]=-2^30 -> row 0 = 1
+                hx[0 * K + 0]  = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 30));
+                hx[0 * K + 17] = ninfer::test::f32_to_bf16(1.0F);
+                hx[0 * K + 32] = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 30));
+                // Token 1: intermediate overflow x[0]=2^126 -> row 3 = 2^126, rows 1,2 = NaN
+                hx[1 * K + 0] = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 126));
+                // Token T-1: intra-chunk cancellation x[0]=2^30, x[1]=1, x[2]=-2^30 -> row 0 = 1
+                const std::size_t tl = std::size_t(T - 1) * K;
+                hx[tl + 0]           = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 30));
+                hx[tl + 1]           = ninfer::test::f32_to_bf16(1.0F);
+                hx[tl + 2]           = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 30));
+
+                const std::size_t ws_bytes = ops::linear_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, N, K, ops::LinearPolicy::A16Only, T, T);
+                DeviceBuffer dx(env.context.device(), hx.size() * 2);
+                DeviceBuffer dout(env.context.device(), std::size_t(N) * T * 2);
+                DeviceBuffer dws(env.context.device(), std::max<std::size_t>(256, ws_bytes));
+                dx.copy_from_host(hx.data(), dx.size());
+                Tensor tx(dx.span(), DType::BF16, {K, T});
+                Tensor tout(dout.span(), DType::BF16, {N, T});
+                MemoryArena arena(dws.span());
+                ops::linear(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> got(std::size_t(N) * T);
+                CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
+                const float g0_t0  = ninfer::test::bf16_to_f32(got[0 * N + 0]);
+                const float g1_t0  = ninfer::test::bf16_to_f32(got[0 * N + 1]);
+                const float g2_t0  = ninfer::test::bf16_to_f32(got[0 * N + 2]);
+                const float g3_t1  = ninfer::test::bf16_to_f32(got[1 * N + 3]);
+                const float g0_tl  = ninfer::test::bf16_to_f32(got[std::size_t(T - 1) * N + 0]);
+                const float exp126 = std::ldexp(1.0F, 126);
+                if (!std::isfinite(g0_t0) || std::fabs(g0_t0 - 1.0F) > 1e-2F || !std::isnan(g1_t0) ||
+                    !std::isnan(g2_t0) || !std::isfinite(g3_t1) ||
+                    std::fabs(g3_t1 - exp126) > exp126 * 0.01F || !std::isfinite(g0_tl) ||
+                    std::fabs(g0_tl - 1.0F) > 1e-2F) {
+                    std::cerr << "volta fp8 adversarial T=" << T << " g0_t0=" << g0_t0
+                              << " g1_t0=" << g1_t0 << " g2_t0=" << g2_t0 << " g3_t1=" << g3_t1
+                              << " g0_tl=" << g0_tl << '\n';
+                    ++failures;
+                }
+            }
+            return failures;
+        });
 #endif
 
     run_fp8_a16(suite);

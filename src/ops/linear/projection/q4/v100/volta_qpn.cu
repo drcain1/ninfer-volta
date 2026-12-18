@@ -180,39 +180,47 @@ __device__ __noinline__ float q4_warp_exact_dot_prepacked(
 #pragma unroll
     for (int d = 16; d; d >>= 1) nf_acc += __shfl_down_sync(0xffffffffu, nf_acc, d);
     __syncwarp();
-    if (lane != 0) return 0.0f;
-    if (!isfinite(nf_acc) || nf_acc != 0.0) return static_cast<float>(nf_acc);
-
-    int len = 0;
-    for (int b = 0; b < 20; ++b) {
-        double q = buckets[b];
-        if (q == 0.0) continue;
-        int out_len = 0;
-        for (int i = 0; i < len; ++i) {
-            const double s   = q + exp_buf[i];
-            const double bv  = s - q;
-            const double err = (q - (s - bv)) + (exp_buf[i] - bv);
-            if (err != 0.0) exp_buf[out_len++] = err;
-            q = s;
-        }
-        if (q != 0.0) exp_buf[out_len++] = q;
-        len = out_len;
-    }
-    if (len == 0) return 0.0f;
-    const double hi = exp_buf[len - 1];
-    const double lo = (len >= 2) ? exp_buf[len - 2] : 0.0;
-    float f         = static_cast<float>(hi);
-    // Preserve sticky direction of non-overlapping tail `lo` when `hi` is an exact FP32 value
-    // (including exact BF16 midpoints) so subsequent bf16_rn(f) matches exact real rounding.
-    if (lo != 0.0 && isfinite(f) && static_cast<double>(f) == hi && f != 0.0f) {
-        const unsigned bits  = __float_as_uint(f);
-        const bool same_sign = ((f > 0.0f) == (lo > 0.0));
-        if (same_sign) {
-            if ((bits & 0x7fffffffu) < 0x7f7fffffu) f = __uint_as_float(bits + 1u);
+    float f = 0.0f;
+    if (lane == 0) {
+        if (!isfinite(nf_acc) || nf_acc != 0.0) {
+            f = static_cast<float>(nf_acc);
         } else {
-            f = __uint_as_float(bits - 1u);
+            int len = 0;
+            for (int b = 0; b < 20; ++b) {
+                double q = buckets[b];
+                if (q == 0.0) continue;
+                int out_len = 0;
+                for (int i = 0; i < len; ++i) {
+                    const double s   = q + exp_buf[i];
+                    const double bv  = s - q;
+                    const double err = (q - (s - bv)) + (exp_buf[i] - bv);
+                    if (err != 0.0) exp_buf[out_len++] = err;
+                    q = s;
+                }
+                if (q != 0.0) exp_buf[out_len++] = q;
+                len = out_len;
+            }
+            if (len != 0) {
+                const double hi = exp_buf[len - 1];
+                const double lo = (len >= 2) ? exp_buf[len - 2] : 0.0;
+                f               = static_cast<float>(hi);
+                // Preserve sticky direction of non-overlapping tail `lo` when `hi` is an exact FP32
+                // value (including exact BF16 midpoints) so bf16_rn(f) matches exact real rounding.
+                if (lo != 0.0 && isfinite(f) && static_cast<double>(f) == hi && f != 0.0f) {
+                    const unsigned bits  = __float_as_uint(f);
+                    const bool same_sign = ((f > 0.0f) == (lo > 0.0));
+                    if (same_sign) {
+                        if ((bits & 0x7fffffffu) < 0x7f7fffffu) f = __uint_as_float(bits + 1u);
+                    } else {
+                        f = __uint_as_float(bits - 1u);
+                    }
+                }
+            }
         }
     }
+    // Keep all 32 lanes synchronized until lane 0 finishes reading shared buckets[] so back-to-back
+    // fallback rows under Volta independent thread scheduling cannot race on bucket zeroing.
+    __syncwarp();
     return f;
 }
 

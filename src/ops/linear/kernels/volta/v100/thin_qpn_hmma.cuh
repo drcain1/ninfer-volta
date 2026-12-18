@@ -33,6 +33,7 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
     const int k_blocks           = (chunks + 3) >> 2;
 
     float acc[TilesPerWarp][8]{};
+    float peak_acc[TilesPerWarp][8]{};
     unsigned tok_max[TilesPerWarp]{};
 
     if constexpr (volta_nvfp4_v<Operands>) {
@@ -90,6 +91,9 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
 #pragma unroll
                     for (int j = 0; j < 8; j += 2)
                         volta_qpn_mma(acc[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        peak_acc[tile][j] = fmaxf(peak_acc[tile][j], fabsf(acc[tile][j]));
                 }
             }
             if (kb + 1 < k_blocks) __syncthreads();
@@ -141,6 +145,9 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
 #pragma unroll
                     for (int j = 0; j < 8; j += 2)
                         volta_qpn_mma(acc[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        peak_acc[tile][j] = fmaxf(peak_acc[tile][j], fabsf(acc[tile][j]));
                 }
             }
             if (kb + 1 < k_blocks) __syncthreads();
@@ -183,6 +190,10 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
         wf[ri]       = (out_rows[ri] < p.rows) ? volta_weight_factor(p, out_rows[ri]) : 0.f;
     }
 
+    constexpr float kWeightMax = volta_nvfp4_v<Operands> ? 2688.0f : 448.0f;
+    const float k_err_coeff    = static_cast<float>(p.k) * 6.02e-8f;
+    constexpr float kChunkErr  = 64.0f * 5.9604645e-8f * kWeightMax;
+
 #pragma unroll
     for (int tile = 0; tile < TilesPerWarp; ++tile) {
 #pragma unroll
@@ -193,15 +204,41 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
             const int row         = out_rows[ri];
             const bool active     = (tok < p.tokens) && (s_tok_fb[tok] == 0u) && (row < p.rows);
             float val             = 0.f;
+            bool need_row_fb      = false;
             if (active) {
                 if constexpr (UsePrepared) {
-                    const auto& pt = prepared.tiles[tok];
-                    float v        = acc[tile][i] * 256.f * volta_inverse_scale(pt.scale);
-                    if (__builtin_expect(pt.residuals.count != 0u, false))
-                        v = volta_correct(p, row, 0, v, pt.residuals);
-                    val = v * wf[ri];
+                    const auto& pt      = prepared.tiles[tok];
+                    const float inv     = volta_inverse_scale(pt.scale);
+                    if (__builtin_expect(pt.residuals.count != 0u, false)) {
+                        double v = (static_cast<double>(acc[tile][i]) * 256.0) *
+                                   static_cast<double>(inv);
+                        v   = volta_correct_f64(p, row, 0, v, pt.residuals);
+                        val = static_cast<float>(v * static_cast<double>(wf[ri]));
+                    } else {
+                        val = volta_apply_scales_safe_256(acc[tile][i], inv, wf[ri]);
+                    }
+                    // Higham FP32 accumulation bound:
+                    // |s_K - exact| <= (K*u)*peak_chunk_acc + (64*u)*W_max*x_max.
+                    const float peak_out =
+                        fabsf(volta_apply_scales_safe_256(peak_acc[tile][i], inv, wf[ri]));
+                    const float e_bound =
+                        k_err_coeff * peak_out + (kChunkErr * fabsf(wf[ri])) * pt.x_max;
+                    need_row_fb = !isfinite(val) || !isfinite(e_bound) ||
+                                  (e_bound > 0.0025f * fmaxf(fabsf(val), 1.0f));
                 } else {
-                    val = acc[tile][i] * 256.f * wf[ri];
+                    val = volta_apply_scales_safe(acc[tile][i], 256.f, wf[ri]);
+                    need_row_fb = !isfinite(val);
+                }
+            }
+            unsigned row_fb_mask = __ballot_sync(0xffffffffu, need_row_fb);
+            if (__builtin_expect(row_fb_mask != 0u, false)) {
+                while (row_fb_mask != 0u) {
+                    const int fb_lane     = __ffs(row_fb_mask) - 1;
+                    row_fb_mask &= row_fb_mask - 1u;
+                    const int fb_row      = __shfl_sync(0xffffffffu, row, fb_lane);
+                    const int fb_tok      = __shfl_sync(0xffffffffu, tok, fb_lane);
+                    const float exact_val = volta_fallback_dot_f64(p, fb_row, fb_tok);
+                    if (lane == fb_lane) val = exact_val;
                 }
             }
             if constexpr (Paired) {
@@ -219,42 +256,21 @@ __global__ __launch_bounds__(128, TilesPerWarp == 1 ? 6 : 4) void volta_thin_qpn
         for (int ltok = 0; ltok < warp_tokens; ++ltok) {
             const int tok = warp_tok0 + ltok;
             if (!s_tok_fb[tok]) continue;
-            const auto* xt = p.x + std::int64_t(tok) * p.k;
             if constexpr (Paired) {
                 for (int local = 0; local < 16; ++local) {
                     const int g_row = volta_qpn_row<true>(local, p.rows);
                     const int u_row = volta_qpn_row<true>(local + 16, p.rows);
                     if (g_row >= p.rows / 2) continue;
-                    float gv = 0.f, uv = 0.f;
-                    for (int k = lane; k < p.k; k += 32) {
-                        const float xv = __bfloat162float(xt[k]);
-                        gv             = fmaf(xv, volta_weight(p, g_row, k), gv);
-                        uv             = fmaf(xv, volta_weight(p, u_row, k), uv);
-                    }
-#pragma unroll
-                    for (int step = 16; step; step >>= 1) {
-                        gv += __shfl_down_sync(0xffffffffu, gv, step);
-                        uv += __shfl_down_sync(0xffffffffu, uv, step);
-                    }
-                    if (lane == 0) {
-                        epilogue.apply_pair(output, g_row, tok, gv * volta_weight_factor(p, g_row),
-                                            uv * volta_weight_factor(p, u_row));
-                    }
+                    const float gv = volta_fallback_dot_f64(p, g_row, tok);
+                    const float uv = volta_fallback_dot_f64(p, u_row, tok);
+                    if (lane == 0) epilogue.apply_pair(output, g_row, tok, gv, uv);
                 }
             } else {
                 for (int local = 0; local < 32; ++local) {
                     const int row = volta_qpn_row<false>(local, p.rows);
                     if (row >= p.rows) continue;
-                    float value = 0.f;
-                    for (int k = lane; k < p.k; k += 32)
-                        value = fmaf(__bfloat162float(xt[k]), volta_weight(p, row, k), value);
-#pragma unroll
-                    for (int step = 16; step; step >>= 1)
-                        value += __shfl_down_sync(0xffffffffu, value, step);
-                    if (lane == 0) {
-                        value *= volta_weight_factor(p, row);
-                        output.store(row, tok, epilogue.apply(row, tok, value));
-                    }
+                    const float value = volta_fallback_dot_f64(p, row, tok);
+                    if (lane == 0) output.store(row, tok, epilogue.apply(row, tok, value));
                 }
             }
         }

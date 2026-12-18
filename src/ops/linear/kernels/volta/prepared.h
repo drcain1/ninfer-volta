@@ -16,23 +16,30 @@ struct VoltaLinearScratch {
     float* results    = nullptr;
 };
 
-inline constexpr int kVoltaTokenCapacity   = 2048;
-inline constexpr int kVoltaCublasMinTokens = 33;
+inline constexpr int kVoltaTokenCapacity = 2048;
+
+// Keep compact <=2048x2048 projections (e.g., Qwen4 MTP C=4 history repair: 4 HC streams x 12
+// columns = 48 tokens on 2048x2048) on the zero-weight-scratch decode route; route wide/large
+// matrices at T >= 33 and general prefills at T >= 64 to predecoded Tensor Core GEMM.
+inline constexpr int volta_cublas_min_tokens(int n, int k) {
+    return (n <= 2048 && k <= 2048) ? 64 : 33;
+}
 
 inline constexpr int volta_row_capacity(int rows) { return rows > 34816 ? 8192 : rows; }
 
 inline constexpr int volta_token_capacity(int rows) { return rows <= 4096 ? 4096 : 2048; }
 
-inline constexpr std::size_t kVoltaActivationTileBytes = 528;
+inline constexpr std::size_t kVoltaActivationTileBytes = 532;
 
 template <class Allocator>
 VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tokens) {
-    n      = volta_row_capacity(n);
-    tokens = std::min(tokens, volta_token_capacity(n));
+    const int cublas_min = volta_cublas_min_tokens(n, k);
+    n                    = volta_row_capacity(n);
+    tokens               = std::min(tokens, volta_token_capacity(n));
     VoltaLinearScratch out;
     out.activations = arena.alloc_bytes(std::size_t(k) * tokens * 2, 256).data;
     out.metadata    = arena.alloc_bytes(std::size_t(tokens) * kVoltaActivationTileBytes, 256).data;
-    if (tokens >= kVoltaCublasMinTokens) {
+    if (tokens >= cublas_min) {
         out.weights = arena.alloc_bytes(std::size_t(n) * k * 2, 256).data;
         out.results = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4, 256).data);
     } else if (tokens <= 8 && n <= 2048 && k >= 4096) {
@@ -43,10 +50,11 @@ VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tok
 }
 
 inline std::size_t volta_linear_capacity(int n, int k, int tokens) {
+    const int cublas_min = volta_cublas_min_tokens(n, k);
     WorkspaceLayoutBuilder layout;
     (void)allocate_volta_linear(layout, n, k, tokens);
     std::size_t peak = layout.peak_bytes(1);
-    if (tokens > 8 && tokens < kVoltaCublasMinTokens && n <= 2048 && k >= 4096) {
+    if (tokens > 8 && tokens < cublas_min && n <= 2048 && k >= 4096) {
         WorkspaceLayoutBuilder small_layout;
         (void)allocate_volta_linear(small_layout, n, k, 8);
         peak = std::max(peak, small_layout.peak_bytes(1));

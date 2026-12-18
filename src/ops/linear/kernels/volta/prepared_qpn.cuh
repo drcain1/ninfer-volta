@@ -3,15 +3,100 @@
 
 namespace ninfer::ops::detail {
 
-// Branchless E4M3 quad decode: 4 adjacent E4M3 codes -> 2 half2 scaled by 2^-8.
-// Exact for every finite E4M3 code including all 14 subnormals.
-__device__ __forceinline__ void volta_fp8_decode_quad_fast(unsigned word, half2& lo, half2& hi) {
+// Raw branchless E4M3 quad decode: 4 adjacent E4M3 codes -> 2 half2 scaled by 2^-8.
+// Exact for every finite E4M3 code (including all 14 subnormals); maps 0x7f/0xff to 0x3f80/0xbf80
+// which callers promote to quiet FP16 NaN (0x7f80/0xff80) on the cold NaN path.
+__device__ __forceinline__ void volta_fp8_decode_quad_raw(unsigned word, half2& lo, half2& hi) {
     const unsigned p0 = __byte_perm(word, word, 0x0110);
     const unsigned p1 = __byte_perm(word, word, 0x2332);
     const unsigned v0 = ((p0 << 8) & 0x80008000u) | ((p0 << 7) & 0x3f803f80u);
     const unsigned v1 = ((p1 << 8) & 0x80008000u) | ((p1 << 7) & 0x3f803f80u);
     lo                = *reinterpret_cast<const half2*>(&v0);
     hi                = *reinterpret_cast<const half2*>(&v1);
+}
+
+// SWAR NaN detector across 4 E4M3 bytes: bit 7 of byte i is 1 iff (byte_i & 0x7f) == 0x7f.
+__device__ __forceinline__ unsigned volta_fp8_word_nan_bits(unsigned word) {
+    return (word & 0x7f7f7f7fu) + 0x01010101u;
+}
+
+// Promote any raw-decoded 0x7f/0xff lane (0x3f80/0xbf80) to quiet FP16 NaN (0x7f80/0xff80).
+__device__ __forceinline__ void volta_fp8_patch_nan_half2(half2& h) {
+    unsigned v = *reinterpret_cast<const unsigned*>(&h);
+    v |= (((v & 0x7fffu) == 0x3f80u) ? 0x4000u : 0u) |
+         (((v & 0x7fff0000u) == 0x3f800000u) ? 0x40000000u : 0u);
+    h = *reinterpret_cast<const half2*>(&v);
+}
+
+__device__ __forceinline__ void volta_fp8_decode_quad_fast(unsigned word, half2& lo, half2& hi) {
+    volta_fp8_decode_quad_raw(word, lo, hi);
+    if (__builtin_expect((volta_fp8_word_nan_bits(word) & 0x80808080u) != 0u, false)) {
+        volta_fp8_patch_nan_half2(lo);
+        volta_fp8_patch_nan_half2(hi);
+    }
+}
+
+// Decode 16 packed FP8 weights on the zero-branch raw path while accumulating SWAR NaN bits
+// across the K-loop (bit 7 of any byte in nan_acc is 1 iff a 0x7f/0xff E4M3 NaN was loaded).
+// Callers call volta_qpn_propagate_fp8_nan* once AFTER the K-loop (0 BRA/BSSY/BSYNC in inner loop).
+__device__ __forceinline__ void volta_decode_fp8_u4_track_nan(const uint4& cw, half2 (&b)[8],
+                                                              unsigned& nan_acc) {
+    volta_fp8_decode_quad_raw(cw.x, b[0], b[1]);
+    volta_fp8_decode_quad_raw(cw.y, b[2], b[3]);
+    volta_fp8_decode_quad_raw(cw.z, b[4], b[5]);
+    volta_fp8_decode_quad_raw(cw.w, b[6], b[7]);
+    nan_acc |= volta_fp8_word_nan_bits(cw.x) | volta_fp8_word_nan_bits(cw.y) |
+               volta_fp8_word_nan_bits(cw.z) | volta_fp8_word_nan_bits(cw.w);
+}
+
+template <int Tiles, int Accumulators>
+__device__ __forceinline__ void volta_qpn_propagate_fp8_nan_acc(unsigned nan_acc, int lane, int qp,
+                                                                float (&c)[Tiles][Accumulators][8]) {
+    const unsigned nan_lanes = __ballot_sync(0xffffffffu, (nan_acc & 0x80808080u) != 0u);
+    if (__builtin_expect(nan_lanes != 0u, false)) {
+        const float qnan = __int_as_float(0x7fc00000);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col        = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            const int owner_lane = (qp << 2) | (col & 3) | ((col & 4) << 2);
+            if ((nan_lanes & (1u << owner_lane)) != 0u) {
+#pragma unroll
+                for (int t = 0; t < Tiles; ++t) c[t][0][i] = qnan;
+            }
+        }
+    }
+}
+
+template <int Tiles>
+__device__ __forceinline__ void volta_qpn_propagate_fp8_nan(unsigned nan_acc, int lane, int qp,
+                                                            float (&c)[Tiles][8]) {
+    const unsigned nan_lanes = __ballot_sync(0xffffffffu, (nan_acc & 0x80808080u) != 0u);
+    if (__builtin_expect(nan_lanes != 0u, false)) {
+        const float qnan = __int_as_float(0x7fc00000);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col        = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            const int owner_lane = (qp << 2) | (col & 3) | ((col & 4) << 2);
+            if ((nan_lanes & (1u << owner_lane)) != 0u) {
+#pragma unroll
+                for (int t = 0; t < Tiles; ++t) c[t][i] = qnan;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void volta_qpn_propagate_fp8_nan_1(unsigned nan_acc, int lane, int qp,
+                                                              float (&c)[8]) {
+    const unsigned nan_lanes = __ballot_sync(0xffffffffu, (nan_acc & 0x80808080u) != 0u);
+    if (__builtin_expect(nan_lanes != 0u, false)) {
+        const float qnan = __int_as_float(0x7fc00000);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int col        = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            const int owner_lane = (qp << 2) | (col & 3) | ((col & 4) << 2);
+            if ((nan_lanes & (1u << owner_lane)) != 0u) c[i] = qnan;
+        }
+    }
 }
 
 // Decode one E4M3 NVFP4 group scale and fold the E2M1 2^14 rebias once per 16 weights:
@@ -40,10 +125,18 @@ __device__ __forceinline__ void volta_decode_packed_group(const uint4& code_word
             b[j] = __hmul2(*reinterpret_cast<const half2*>(&bits), sc);
         }
     } else {
-        volta_fp8_decode_quad_fast(words[0], b[0], b[1]);
-        volta_fp8_decode_quad_fast(words[1], b[2], b[3]);
-        volta_fp8_decode_quad_fast(words[2], b[4], b[5]);
-        volta_fp8_decode_quad_fast(words[3], b[6], b[7]);
+        volta_fp8_decode_quad_raw(words[0], b[0], b[1]);
+        volta_fp8_decode_quad_raw(words[1], b[2], b[3]);
+        volta_fp8_decode_quad_raw(words[2], b[4], b[5]);
+        volta_fp8_decode_quad_raw(words[3], b[6], b[7]);
+        const unsigned nan_any =
+            (volta_fp8_word_nan_bits(words[0]) | volta_fp8_word_nan_bits(words[1]) |
+             volta_fp8_word_nan_bits(words[2]) | volta_fp8_word_nan_bits(words[3])) &
+            0x80808080u;
+        if (__builtin_expect(nan_any != 0u, false)) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) volta_fp8_patch_nan_half2(b[j]);
+        }
     }
 }
 
@@ -156,7 +249,8 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
                 constexpr int kBatch = 4;
                 const auto* cp       = reinterpret_cast<const uint4*>(p.codes) + tile_base +
                                  std::int64_t(begin) * 32;
-                int cb = begin;
+                unsigned weight_nan = 0u;
+                int cb              = begin;
                 for (; cb + kBatch <= end; cb += kBatch) {
                     uint4 cw[kBatch];
 #pragma unroll
@@ -164,17 +258,18 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
 #pragma unroll
                     for (int u = 0; u < kBatch; ++u) {
                         half2 b[8];
-                        volta_decode_packed_group<Operands>(cw[u], 0u, b);
+                        volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
                         consume_prep(cb + u, b);
                     }
                     cp += kBatch * 32;
                 }
                 for (; cb < end; ++cb) {
                     half2 b[8];
-                    volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
+                    volta_decode_fp8_u4_track_nan(__ldcs(cp), b, weight_nan);
                     consume_prep(cb, b);
                     cp += 32;
                 }
+                volta_qpn_propagate_fp8_nan_acc<Tiles, Accumulators>(weight_nan, lane, qp, c);
             }
         } else {
             constexpr int Chunk = 64;
@@ -407,7 +502,8 @@ void volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Ep
         constexpr int kBatch = 4;
         const auto* cp =
             reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
-        int cb = begin;
+        unsigned weight_nan = 0u;
+        int cb              = begin;
         for (; cb + kBatch <= end; cb += kBatch) {
             uint4 cw[kBatch];
 #pragma unroll
@@ -415,7 +511,7 @@ void volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Ep
 #pragma unroll
             for (int u = 0; u < kBatch; ++u) {
                 half2 b[8];
-                volta_decode_packed_group<Operands>(cw[u], 0u, b);
+                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
                 consume_gm_ptr(gp + u * (Tiles * 16), b);
             }
             cp += kBatch * 32;
@@ -423,11 +519,12 @@ void volta_gm_qpn(Operands p, const uint4* __restrict__ gm_u4, Output output, Ep
         }
         for (; cb < end; ++cb) {
             half2 b[8];
-            volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
+            volta_decode_fp8_u4_track_nan(__ldcs(cp), b, weight_nan);
             consume_gm_ptr(gp, b);
             cp += 32;
             gp += Tiles * 16;
         }
+        volta_qpn_propagate_fp8_nan_acc<Tiles, Accumulators>(weight_nan, lane, qp, c);
     }
 
 #pragma unroll
@@ -612,7 +709,8 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
             constexpr int kBatch = 4;
             const auto* cp =
                 reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
-            int cb = begin;
+            unsigned weight_nan = 0u;
+            int cb              = begin;
             for (; cb + kBatch <= end; cb += kBatch) {
                 uint4 cw[kBatch];
 #pragma unroll
@@ -620,17 +718,18 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
 #pragma unroll
                 for (int u = 0; u < kBatch; ++u) {
                     half2 b[8];
-                    volta_decode_packed_group<Operands>(cw[u], 0u, b);
+                    volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
                     consume_bf16(cb + u, b);
                 }
                 cp += kBatch * 32;
             }
             for (; cb < end; ++cb) {
                 half2 b[8];
-                volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
+                volta_decode_fp8_u4_track_nan(__ldcs(cp), b, weight_nan);
                 consume_bf16(cb, b);
                 cp += 32;
             }
+            volta_qpn_propagate_fp8_nan<Tiles>(weight_nan, lane, qp, c);
         }
 
 #pragma unroll
@@ -766,7 +865,8 @@ volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
         constexpr int kBatch = 4;
         const auto* cp =
             reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
-        int cb = begin;
+        unsigned weight_nan = 0u;
+        int cb              = begin;
         for (; cb + kBatch <= end; cb += kBatch) {
             uint4 cw[kBatch];
 #pragma unroll
@@ -774,17 +874,18 @@ volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
 #pragma unroll
             for (int u = 0; u < kBatch; ++u) {
                 half2 b[8];
-                volta_decode_packed_group<Operands>(cw[u], 0u, b);
+                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
                 consume_bf16(cb + u, b);
             }
             cp += kBatch * 32;
         }
         for (; cb < end; ++cb) {
             half2 b[8];
-            volta_decode_packed_group<Operands>(__ldcs(cp), 0u, b);
+            volta_decode_fp8_u4_track_nan(__ldcs(cp), b, weight_nan);
             consume_bf16(cb, b);
             cp += 32;
         }
+        volta_qpn_propagate_fp8_nan_1(weight_nan, lane, qp, c);
     };
 
     if (blockIdx.x == 0)

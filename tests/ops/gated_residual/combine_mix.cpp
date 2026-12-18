@@ -218,6 +218,47 @@ void add_combine_mix_cases(OpSuite& suite) {
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
     suite.add(
+        "combine-norm-mix/fp8/scaled64-cancellation",
+        [] {
+            // Exact-conversion split-K cancellation through fused combine-norm + HC down/up:
+            // RMS=1.0 on stream 0 produces z_norm[0]=16, z_norm[512]=0x3401, z_norm[1024]=-16.
+            mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
+            weights.down.payload[0]    = 0x38u; // +1.0 E4M3
+            weights.down.payload[512]  = 0x38u;
+            weights.down.payload[1024] = 0x38u;
+            quantized_weight::detail::store_u16_le(weights.down.payload,
+                                                   weights.down.scale_plane_offset,
+                                                   f32_to_bf16(std::ldexp(1.F, 25)));
+            weights.up.payload[0] = 0x38u;
+            quantized_weight::detail::store_u16_le(weights.up.payload,
+                                                   weights.up.scale_plane_offset,
+                                                   f32_to_bf16(1.F));
+            for (int k : {0, 512, 1024})
+                weights.wd[k] = quantized_weight::logical_weight_fp64(weights.down, 0, k);
+            weights.wu[0] = quantized_weight::logical_weight_fp64(weights.up, 0, 0);
+            weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
+            weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
+
+            hc::Fixture catalog(Form::CombineNorm, Catalog, false, 2048);
+            catalog.set(hc::Pattern::Zero);
+            catalog.epsilon = 1e-12F;
+            std::fill(catalog.h.begin(), catalog.h.end(), 1.F);
+            for (int c = 0; c < Catalog; ++c)
+                catalog.h[std::size_t(c) * 8192 + 1024] = -1.F;
+            std::fill(catalog.weight.begin(), catalog.weight.end(), 0.F);
+            catalog.weight[0]    = 16.F;
+            catalog.weight[512]  = bf16_to_f32(0x3401u);
+            catalog.weight[1024] = 16.F;
+            catalog.upload(cuda_environment().context.execution_view().stream());
+            const auto norm = reference(catalog);
+            const auto ref  = mix::fp8::reference(weights, normalized_words(norm));
+            int failed      = 0;
+            for (int m : {4, 16})
+                failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only});
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
         "combine-norm-mix/fp8/contract",
         [] {
             namespace f = mix::fp8;

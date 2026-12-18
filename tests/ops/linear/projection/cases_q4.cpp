@@ -504,8 +504,9 @@ void q4_a16_conformance(Suite& suite) {
                         }
                     }
                 }
-                // 10. Per-group K<=2048 heterogeneous scales, subnormal rounding, and non-finite
-                //     row scale isolation across RowTiles=1 (3456x1152) and RowTiles=4 (131072x2048).
+                // 10. Per-group K<=2048 heterogeneous scales, final-K subnormal activations,
+                //     tile-to-tile metadata isolation, non-finite row NaN verification, and
+                //     repeated warp exact-dot fallback rows across RowTiles=1 and RowTiles=4.
                 for (const auto [N2, K2] :
                      std::initializer_list<std::pair<int, int>>{{3456, 1152}, {131072, 2048}}) {
                     const int G2     = K2 / 64;
@@ -516,21 +517,38 @@ void q4_a16_conformance(Suite& suite) {
                     std::vector<std::uint8_t> codes(std::size_t(N2) * G2 * 32, 0u);
                     std::vector<std::uint16_t> scales(std::size_t(N2) * G2, to_fp16(1.f));
                     for (int r = 0; r < N2; ++r) {
+                        const int tile  = r >> 5;
                         const int local = r & 31;
-                        if (local == 0) {
-                            // Row 0: large scale cancellation in groups 0 & 1 -> exact 0.0625
-                            codes[std::size_t(r) * G2 * 32 + 0]  = 0x11u;
-                            codes[std::size_t(r) * G2 * 32 + 32] = 0x01u;
-                            codes[std::size_t(r) * G2 * 32 + 64] = 0x01u;
-                            scales[std::size_t(r) * G2 + 0]      = to_fp16(32800.f);
-                            scales[std::size_t(r) * G2 + 1]      = to_fp16(32800.f);
-                        } else if (local == 1) {
-                            // Row 1: Inf scale in group 3 with zero activation -> NaN isolated to row 1
-                            codes[std::size_t(r) * G2 * 32 + 96] = 0x01u;
-                            scales[std::size_t(r) * G2 + 3]      = 0x7c00u; // +Inf
+                        if (tile == 0) {
+                            if (local == 0) {
+                                // Row 0: large scale cancellation in groups 0 & 1 -> exact 0.0625
+                                codes[std::size_t(r) * G2 * 32 + 0]  = 0x11u;
+                                codes[std::size_t(r) * G2 * 32 + 32] = 0x01u;
+                                codes[std::size_t(r) * G2 * 32 + 64] = 0x01u;
+                                scales[std::size_t(r) * G2 + 0]      = to_fp16(32800.f);
+                                scales[std::size_t(r) * G2 + 1]      = to_fp16(32800.f);
+                            } else if (local == 1) {
+                                // Row 1: Inf scale in group 3 with zero activation -> NaN isolated to row 1
+                                codes[std::size_t(r) * G2 * 32 + 96] = 0x01u;
+                                scales[std::size_t(r) * G2 + 3]      = 0x7c00u; // +Inf
+                            } else {
+                                // Rows 2..31: ordinary finite dot product (k=128: q=1, x=-64 -> -64.0)
+                                codes[std::size_t(r) * G2 * 32 + 64] = 0x01u;
+                            }
+                        } else if (tile == 1) {
+                            if (local == 0) {
+                                // Row 32: final K group with below-FP16-subnormal x=2^-26 * 32768 -> 2^-11
+                                codes[std::size_t(r) * G2 * 32 + (G2 - 1) * 32] = 0x01u;
+                                scales[std::size_t(r) * G2 + (G2 - 1)]          = to_fp16(32768.f);
+                            } else if (local == 1) {
+                                // Row 33: finite row in tile 1 (must not inherit tile 0 row 1's Inf scale)
+                                codes[std::size_t(r) * G2 * 32 + 64] = 0x02u; // q=2 * -64 = -128
+                            } else {
+                                codes[std::size_t(r) * G2 * 32 + 64] = 0x03u; // q=3 * -64 = -192
+                            }
                         } else {
-                            // Rows 2..31: ordinary finite dot product (k=128: q=1, x=-64 -> -64.0)
-                            codes[std::size_t(r) * G2 * 32 + 64] = 0x01u;
+                            // Tile >= 2: distinct finite pattern in final K group (q=1 * 1.0 = 1.0)
+                            codes[std::size_t(r) * G2 * 32 + (G2 - 1) * 32] = 0x10u; // odd elem k=K2-63
                         }
                     }
                     DeviceBuffer dw(env.device(), geom2.bytes);
@@ -549,10 +567,17 @@ void q4_a16_conformance(Suite& suite) {
                         std::vector<std::uint16_t> hx(std::size_t(K2) * T,
                                                       ninfer::test::f32_to_bf16(0.f));
                         for (int t = 0; t < T; ++t) {
-                            hx[std::size_t(t) * K2 + 0]   = ninfer::test::f32_to_bf16(128.f);
-                            hx[std::size_t(t) * K2 + 1]   = ninfer::test::f32_to_bf16(std::ldexp(1.f, -9));
-                            hx[std::size_t(t) * K2 + 64]  = ninfer::test::f32_to_bf16(-128.f);
-                            hx[std::size_t(t) * K2 + 128] = ninfer::test::f32_to_bf16(-64.f);
+                            hx[std::size_t(t) * K2 + 0]       = ninfer::test::f32_to_bf16(128.f);
+                            hx[std::size_t(t) * K2 + 1]       = ninfer::test::f32_to_bf16(std::ldexp(1.f, -9));
+                            hx[std::size_t(t) * K2 + 64]      = ninfer::test::f32_to_bf16(-128.f);
+                            hx[std::size_t(t) * K2 + 128]     = ninfer::test::f32_to_bf16(-64.f);
+                            hx[std::size_t(t) * K2 + K2 - 64] = ninfer::test::f32_to_bf16(std::ldexp(1.f, -26));
+                            hx[std::size_t(t) * K2 + K2 - 63] = ninfer::test::f32_to_bf16(1.f);
+                        }
+                        if (T > 1) {
+                            // Token 0 also triggers repeated exact-dot fallback rows across the warp
+                            // (|x| = 65536 overflows FP16) to exercise intra-warp bucket reuse.
+                            hx[std::size_t(0) * K2 + 129] = ninfer::test::f32_to_bf16(65536.f);
                         }
                         DeviceBuffer dx(env.device(), hx.size() * 2),
                             dout(env.device(), std::size_t(N2) * T * 2);
@@ -564,16 +589,30 @@ void q4_a16_conformance(Suite& suite) {
                         std::vector<std::uint16_t> got(std::size_t(N2) * T);
                         CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(),
                                               cudaMemcpyDeviceToHost));
-                        const std::size_t base = std::size_t(T - 1) * N2;
-                        const float g0         = ninfer::test::bf16_to_f32(got[base + 0]);
-                        const float g2         = ninfer::test::bf16_to_f32(got[base + 2]);
-                        const float g31        = ninfer::test::bf16_to_f32(got[base + 31]);
-                        if (!std::isfinite(g0) || std::fabs(g0 - 0.0625f) > 1e-4f ||
-                            !std::isfinite(g2) || std::fabs(g2 + 64.f) > 0.5f ||
-                            !std::isfinite(g31) || std::fabs(g31 + 64.f) > 0.5f) {
-                            std::cerr << "volta q4 per-group " << N2 << "x" << K2 << " T=" << T
-                                      << " g0=" << g0 << " g2=" << g2 << " g31=" << g31 << '\n';
-                            ++failures;
+                        const float exp32 = std::ldexp(1.f, -11);
+                        for (int chk_t : {0, T - 1}) {
+                            const std::size_t base = std::size_t(chk_t) * N2;
+                            const float g0         = ninfer::test::bf16_to_f32(got[base + 0]);
+                            const float g1         = ninfer::test::bf16_to_f32(got[base + 1]);
+                            const float g2         = ninfer::test::bf16_to_f32(got[base + 2]);
+                            const float g31        = ninfer::test::bf16_to_f32(got[base + 31]);
+                            const float g32        = ninfer::test::bf16_to_f32(got[base + 32]);
+                            const float g33        = ninfer::test::bf16_to_f32(got[base + 33]);
+                            const float g64        = ninfer::test::bf16_to_f32(got[base + 64]);
+                            if (!std::isfinite(g0) || std::fabs(g0 - 0.0625f) > 1e-4f ||
+                                !std::isnan(g1) ||
+                                !std::isfinite(g2) || std::fabs(g2 + 64.f) > 0.5f ||
+                                !std::isfinite(g31) || std::fabs(g31 + 64.f) > 0.5f ||
+                                !std::isfinite(g32) || std::fabs(g32 - exp32) > 1e-5f ||
+                                !std::isfinite(g33) || std::fabs(g33 + 128.f) > 0.5f ||
+                                !std::isfinite(g64) || std::fabs(g64 - 1.f) > 1e-2f) {
+                                std::cerr << "volta q4 per-group " << N2 << "x" << K2
+                                          << " T=" << T << " t=" << chk_t
+                                          << " g0=" << g0 << " g1=" << g1 << " g2=" << g2
+                                          << " g31=" << g31 << " g32=" << g32
+                                          << " g33=" << g33 << " g64=" << g64 << '\n';
+                                ++failures;
+                            }
                         }
                     }
                 }

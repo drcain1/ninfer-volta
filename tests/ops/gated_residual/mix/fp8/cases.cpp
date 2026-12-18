@@ -305,6 +305,50 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
+            suite.add(
+                "block-mix/fp8/h2048/scaled64-cancellation",
+                [=] {
+                    // Exact-conversion split-K cancellation: z[0]=16, z[512]=0x3401, z[1024]=-16,
+                    // down row 0 weights=+1 with scale=2^25, up[0,0]=1 with scale=1.
+                    f::Weights w(f::Pattern::Zero, width, rank);
+                    w.down.payload[0]    = 0x38u; // +1.0 E4M3
+                    w.down.payload[512]  = 0x38u;
+                    w.down.payload[1024] = 0x38u;
+                    quantized_weight::detail::store_u16_le(w.down.payload, w.down.scale_plane_offset,
+                                                           f32_to_bf16(std::ldexp(1.F, 25)));
+                    w.up.payload[0] = 0x38u;
+                    quantized_weight::detail::store_u16_le(w.up.payload, w.up.scale_plane_offset,
+                                                           f32_to_bf16(1.F));
+                    for (int k : {0, 512, 1024})
+                        w.wd[k] = quantized_weight::logical_weight_fp64(w.down, 0, k);
+                    w.wu[0] = quantized_weight::logical_weight_fp64(w.up, 0, 0);
+                    w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                    w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+
+                    std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                    for (int tok = 0; tok < f::Catalog; ++tok) {
+                        values[std::size_t(tok) * w.total + 0]    = 16.F;
+                        values[std::size_t(tok) * w.total + 512]  = bf16_to_f32(0x3401u);
+                        values[std::size_t(tok) * w.total + 1024] = -16.F;
+                    }
+                    const auto ref = f::reference(w, values);
+                    auto e         = cuda_environment().context.execution_view();
+                    int failed     = 0;
+                    for (bool final : {false, true}) {
+                        for (int m : {4, 16, 33}) {
+                            f::Fixture fixture(w, m, final, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            failed += fixture.check(
+                                values, ref,
+                                std::string(final ? "Final" : "Block") +
+                                    " FP8 HC h2048 scaled64-cancellation M=" + std::to_string(m));
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
         }
     }
 }

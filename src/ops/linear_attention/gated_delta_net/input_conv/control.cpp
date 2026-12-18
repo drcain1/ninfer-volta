@@ -13,6 +13,18 @@ namespace ninfer::ops {
 namespace input = detail::gdn_input;
 namespace ctrl  = detail::gdn_control;
 
+namespace {
+#if NINFER_TARGET_V100
+bool supports_v100_qpn_conv_control(const input::WeightProfile& input_weights,
+                                    QuantLayout input_layout, bool has_second_input,
+                                    const ctrl::Geometry& control_geometry) {
+    return !has_second_input && input_weights.format == input::Format::Fp8 &&
+           input_layout == QuantLayout::VoltaQpn && input_weights.geometry.input_rows == 2048 &&
+           input_weights.geometry.value_rows == 4096 && control_geometry.heads == 32;
+}
+#endif
+} // namespace
+
 std::size_t gdn_input_proj_conv_control_workspace_capacity_bytes(const ProjectionProfile& weights,
                                                                  const ProjectionProfile& control,
                                                                  int batch, int first, int last) {
@@ -22,6 +34,18 @@ std::size_t gdn_input_proj_conv_control_workspace_capacity_bytes(const Projectio
         throw std::invalid_argument(
             "GDN input and control projections require the same input width");
     input::validate_batch_interval(input::Publication::Snapshot, batch, first, last);
+#if NINFER_TARGET_V100
+    if (supports_v100_qpn_conv_control(input_weights, weights.first.layout,
+                                       weights.second.has_value(), control_weights)) {
+        // Tokens in [1, 8] execute the scratch-free fused VoltaQpn conv+control kernel.
+        if (last <= 8) return 0;
+        const int fallback_first = std::max(9, first);
+        return std::max(
+            input::convolution_capacity(input_weights, input::Publication::Record, batch,
+                                        fallback_first, last),
+            ctrl::capacity(control_weights, false, batch * fallback_first, batch * last));
+    }
+#endif
     std::size_t need = 0;
     if (first == 1)
         need = input::convolution_capacity(input_weights, input::Publication::Update, batch, 1, 1);
@@ -56,10 +80,21 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
     const auto plan = input::select_conv_plan(input_weights, batch);
     const auto control_plan =
         ctrl::select_projection_plan(control_weights.geometry, batch.columns());
+#if NINFER_TARGET_V100
+    const bool use_v100_qpn =
+        supports_v100_qpn_conv_control(input_weights, input_weights.first->layout,
+                                       input_weights.second != nullptr, control_weights.geometry) &&
+        batch.tokens >= 1 && batch.tokens <= 8;
+#else
+    constexpr bool use_v100_qpn = false;
+#endif
     const auto bytes =
-        std::max(input::workspace_bytes(input_weights, plan.projection, batch.columns(),
-                                        dst && plan.materialized()),
-                 ctrl::workspace_bytes(control_weights.geometry, control_plan, batch.columns()));
+        use_v100_qpn
+            ? std::size_t(0)
+            : std::max(input::workspace_bytes(input_weights, plan.projection, batch.columns(),
+                                              dst && plan.materialized()),
+                       ctrl::workspace_bytes(control_weights.geometry, control_plan,
+                                             batch.columns()));
     const std::array<const Tensor*, 13> tensors{&x,
                                                 &conv,
                                                 &source.records.byte_offsets,
@@ -93,10 +128,7 @@ void gdn_input_proj_conv_control(const Tensor& x, const ProjectionWeights& weigh
         }
     }
 #if NINFER_TARGET_V100
-    if (input_weights.format == input::Format::Fp8 &&
-        input_weights.first->layout == QuantLayout::VoltaQpn &&
-        input_weights.geometry.input_rows == 2048 && input_weights.geometry.value_rows == 4096 &&
-        control_weights.geometry.heads == 32 && batch.tokens >= 1 && batch.tokens <= 8) {
+    if (use_v100_qpn) {
         return detail::gdn_v100::launch_qpn_conv_control(
             x, *input_weights.first, conv, source, destination, valid, out, control_weights,
             control, batch, execution.stream());
