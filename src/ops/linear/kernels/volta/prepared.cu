@@ -1,6 +1,7 @@
 #include "ops/linear/kernels/volta/prepared.h"
 #include "ops/linear/kernels/volta/prepared_qpn.cuh"
 #include "ops/linear/kernels/volta/prepared_cutlass.cuh"
+#include "ops/linear/kernels/volta/v100/thin_qpn_hmma.cuh"
 #include "ops/linear/swiglu/paired_output.cuh"
 
 namespace ninfer::ops::detail {
@@ -143,12 +144,17 @@ template <bool Paired, class Operands, class Output, class Epilogue>
 void launch_operands(Operands p, Output output, Epilogue epilogue,
                      VoltaPreparedActivation prepared, VoltaLinearScratch scratch,
                      cudaStream_t stream) {
-    if (p.tokens >= 128) {
+    if (p.tokens >= kVoltaCublasMinTokens) {
         launch_volta_prepared_gemm_predecoded<Paired>(
             p, output, epilogue, prepared, static_cast<const half*>(scratch.weights),
             scratch.results, stream);
     } else if (p.tokens <= 8) {
         dispatch_prepared_small<1, Paired>(p, output, epilogue, prepared, scratch, stream);
+    } else if constexpr (volta_packed_v<Operands>) {
+        if (p.tokens > 16 &&
+            launch_volta_thin_qpn_hmma<Paired>(p, output, epilogue, prepared, stream))
+            return;
+        dispatch_prepared_small<2, Paired>(p, output, epilogue, prepared, scratch, stream);
     } else {
         dispatch_prepared_small<2, Paired>(p, output, epilogue, prepared, scratch, stream);
     }
@@ -185,7 +191,7 @@ void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> o
         output.data[i] = static_cast<__nv_bfloat16*>(outputs[i].data);
         output.rows[i] = outputs[i].ne[0];
     }
-    const int row_capacity = x.ne[1] >= 128 ? volta_row_capacity(w.n) : w.n;
+    const int row_capacity = x.ne[1] >= kVoltaCublasMinTokens ? volta_row_capacity(w.n) : w.n;
     const int token_cap    = volta_token_capacity(volta_row_capacity(w.n));
     for (int first = 0; first < w.n; first += row_capacity) {
         Weight weight     = w;
@@ -196,7 +202,7 @@ void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> o
             weight.qdata  = static_cast<const unsigned char*>(w.qdata) + std::int64_t(first) * w.k;
             weight.scales = static_cast<const __nv_bfloat16*>(w.scales) + first;
         }
-        if (x.ne[1] >= 128)
+        if (x.ne[1] >= kVoltaCublasMinTokens)
             decode_weight_once(x, weight, static_cast<half*>(scratch.weights), stream);
         for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
             const Tensor tile = x.slice(1, begin, std::min(x.ne[1] - begin, token_cap));
@@ -228,7 +234,8 @@ void volta_linear_projection(const Tensor& x, const Weight& w, std::span<const T
 
 void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                       cudaStream_t stream) {
-    if (x.ne[1] >= 128) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
+    if (x.ne[1] >= kVoltaCublasMinTokens)
+        decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
     for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
         const int count   = std::min(x.ne[1] - begin, token_cap);
@@ -250,7 +257,8 @@ bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t 
 
 void volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                          cudaStream_t stream) {
-    if (x.ne[1] >= 128) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
+    if (x.ne[1] >= kVoltaCublasMinTokens)
+        decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
     for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
         const int count   = std::min(x.ne[1] - begin, token_cap);

@@ -32,10 +32,11 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                     {fmt, 34816, 5120, 17408, 9181U,
                      fmt == QType::NVFP4 ? ops::LinearPolicy::AllowA4 : ops::LinearPolicy::A16Only,
                      0.f, true},
-                    std::array{1, 5, 17, 129, 2048}, std::array{5});
+                    std::array{1, 5, 17, 31, 32, 33, 64, 65, 105, 127, 129, 2048},
+                    std::array{5, 32, 65, 127});
     add_profile(suite,
                 {QType::NVFP4, 34816, 5120, 17408, 9183U, ops::LinearPolicy::A16Only, 0.f, true},
-                std::array{1, 5, 16}, std::array{5});
+                std::array{1, 5, 16, 32, 65, 127}, std::array{5, 65});
 #endif
 
     constexpr std::array kA16Cases{1,  2,  4,  5,  8,  9,  16,  17,  24,  25,

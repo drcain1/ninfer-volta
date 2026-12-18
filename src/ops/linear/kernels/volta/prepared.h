@@ -16,7 +16,8 @@ struct VoltaLinearScratch {
     float* results    = nullptr;
 };
 
-inline constexpr int kVoltaTokenCapacity = 2048;
+inline constexpr int kVoltaTokenCapacity   = 2048;
+inline constexpr int kVoltaCublasMinTokens = 33;
 
 inline constexpr int volta_row_capacity(int rows) { return rows > 34816 ? 8192 : rows; }
 
@@ -31,7 +32,7 @@ VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tok
     VoltaLinearScratch out;
     out.activations = arena.alloc_bytes(std::size_t(k) * tokens * 2, 256).data;
     out.metadata    = arena.alloc_bytes(std::size_t(tokens) * kVoltaActivationTileBytes, 256).data;
-    if (tokens >= 128) {
+    if (tokens >= kVoltaCublasMinTokens) {
         out.weights = arena.alloc_bytes(std::size_t(n) * k * 2, 256).data;
         out.results = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4, 256).data);
     } else if (tokens <= 8 && n <= 2048 && k >= 4096) {
@@ -45,7 +46,7 @@ inline std::size_t volta_linear_capacity(int n, int k, int tokens) {
     WorkspaceLayoutBuilder layout;
     (void)allocate_volta_linear(layout, n, k, tokens);
     std::size_t peak = layout.peak_bytes(1);
-    if (tokens > 8 && tokens < 128 && n <= 2048 && k >= 4096) {
+    if (tokens > 8 && tokens < kVoltaCublasMinTokens && n <= 2048 && k >= 4096) {
         WorkspaceLayoutBuilder small_layout;
         (void)allocate_volta_linear(small_layout, n, k, 8);
         peak = std::max(peak, small_layout.peak_bytes(1));

@@ -379,9 +379,21 @@ void run_fp8_a8(Suite& suite) {
 
 void ninfer::test::linear::add_fp8_cases(Suite& suite) {
 #if NINFER_TARGET_V100
-    const std::array packed_calls{Invocation{1},
-                                  Invocation{5, CallForm::Policy, ops::LinearPolicy::A16Only, true},
-                                  Invocation{17}, Invocation{129}, Invocation{2048}};
+    const std::array packed_calls{
+        Invocation{1},
+        Invocation{5, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+        Invocation{17},
+        Invocation{31},
+        Invocation{32, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+        Invocation{33},
+        Invocation{63},
+        Invocation{64, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+        Invocation{65},
+        Invocation{105},
+        Invocation{127, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+        Invocation{129},
+        Invocation{2048},
+    };
     for (auto fmt : {QType::FP8_E4M3FN_ROW_BF16, QType::NVFP4})
         for (auto nk : {std::pair{16384, 5120}, std::pair{5120, 17408}}) {
             ShapeCase c{nk.first, nk.second, 9101U, Comparison::Sampled, true, packed_calls};
@@ -389,6 +401,39 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
             add_shape(suite, fmt, ActivationRecipe::Hashed,
                       fmt == QType::NVFP4 ? make_nvfp4_weight : make_fp8_weight, c);
         }
+    {
+        const std::array vocab_packed_calls{
+            Invocation{17},
+            Invocation{32, CallForm::Policy, ops::LinearPolicy::A16Only, true},
+            Invocation{64},
+            Invocation{105},
+            Invocation{127},
+        };
+        ShapeCase vc{248320, 2048, 9103U, Comparison::Sampled, false, vocab_packed_calls};
+        vc.volta_packed = true;
+        add_shape(suite, QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::Hashed, make_fp8_weight, vc);
+    }
+    {
+        const std::array wide_packed_calls{
+            Invocation{17, CallForm::Policy, ops::LinearPolicy::A16Only, false, "bf16-full-range"},
+            Invocation{32, CallForm::Policy, ops::LinearPolicy::A16Only, true, "bf16-full-range"},
+            Invocation{65, CallForm::Policy, ops::LinearPolicy::A16Only, false, "bf16-full-range"},
+            Invocation{127, CallForm::Policy, ops::LinearPolicy::A16Only, false, "bf16-full-range"},
+        };
+        ShapeCase wc{16384, 5120, 9105U, Comparison::Sampled, true, wide_packed_calls};
+        wc.volta_packed         = true;
+        wc.activation_generator = make_wide_activation<0>;
+        add_shape(suite, QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks, make_fp8_weight,
+                  wc);
+        wc.seed                 = 9107U;
+        wc.activation_generator = make_wide_activation<1>;
+        add_shape(suite, QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks, make_fp8_weight,
+                  wc);
+        wc.seed                 = 9109U;
+        wc.activation_generator = make_wide_activation<2>;
+        add_shape(suite, QType::FP8_E4M3FN_ROW_BF16, ActivationRecipe::TokenBlocks, make_fp8_weight,
+                  wc);
+    }
 #endif
 
     run_fp8_a16(suite);
