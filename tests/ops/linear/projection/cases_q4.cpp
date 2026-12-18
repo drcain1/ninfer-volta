@@ -504,6 +504,79 @@ void q4_a16_conformance(Suite& suite) {
                         }
                     }
                 }
+                // 10. Per-group K<=2048 heterogeneous scales, subnormal rounding, and non-finite
+                //     row scale isolation across RowTiles=1 (3456x1152) and RowTiles=4 (131072x2048).
+                for (const auto [N2, K2] :
+                     std::initializer_list<std::pair<int, int>>{{3456, 1152}, {131072, 2048}}) {
+                    const int G2     = K2 / 64;
+                    const auto geom2 = weight_geometry(QType::Q4_G64_FP16, QuantLayout::RowSplit,
+                                                       std::array<std::uint64_t, 2>{
+                                                           static_cast<std::uint64_t>(N2),
+                                                           static_cast<std::uint64_t>(K2)});
+                    std::vector<std::uint8_t> codes(std::size_t(N2) * G2 * 32, 0u);
+                    std::vector<std::uint16_t> scales(std::size_t(N2) * G2, to_fp16(1.f));
+                    for (int r = 0; r < N2; ++r) {
+                        const int local = r & 31;
+                        if (local == 0) {
+                            // Row 0: large scale cancellation in groups 0 & 1 -> exact 0.0625
+                            codes[std::size_t(r) * G2 * 32 + 0]  = 0x11u;
+                            codes[std::size_t(r) * G2 * 32 + 32] = 0x01u;
+                            codes[std::size_t(r) * G2 * 32 + 64] = 0x01u;
+                            scales[std::size_t(r) * G2 + 0]      = to_fp16(32800.f);
+                            scales[std::size_t(r) * G2 + 1]      = to_fp16(32800.f);
+                        } else if (local == 1) {
+                            // Row 1: Inf scale in group 3 with zero activation -> NaN isolated to row 1
+                            codes[std::size_t(r) * G2 * 32 + 96] = 0x01u;
+                            scales[std::size_t(r) * G2 + 3]      = 0x7c00u; // +Inf
+                        } else {
+                            // Rows 2..31: ordinary finite dot product (k=128: q=1, x=-64 -> -64.0)
+                            codes[std::size_t(r) * G2 * 32 + 64] = 0x01u;
+                        }
+                    }
+                    DeviceBuffer dw(env.device(), geom2.bytes);
+                    CUDA_CHECK(
+                        cudaMemcpy(dw.data(), codes.data(), codes.size(), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(dw.data()) + geom2.scale_offset,
+                                          scales.data(), scales.size() * 2,
+                                          cudaMemcpyHostToDevice));
+                    const WeightParent p{geom2, env.device(),
+                                         static_cast<const std::byte*>(dw.data())};
+                    const WeightView wv{geom2.shape, {{&p, 0, geom2.elements}}};
+                    Weight w = native_weight(wv);
+                    ops::volta_prepack_q4_qpn(w, exec);
+                    for (int T : {1, 4, 8, 9, 16}) {
+                        if (N2 == 3456 && (T % 4) != 0) continue;
+                        std::vector<std::uint16_t> hx(std::size_t(K2) * T,
+                                                      ninfer::test::f32_to_bf16(0.f));
+                        for (int t = 0; t < T; ++t) {
+                            hx[std::size_t(t) * K2 + 0]   = ninfer::test::f32_to_bf16(128.f);
+                            hx[std::size_t(t) * K2 + 1]   = ninfer::test::f32_to_bf16(std::ldexp(1.f, -9));
+                            hx[std::size_t(t) * K2 + 64]  = ninfer::test::f32_to_bf16(-128.f);
+                            hx[std::size_t(t) * K2 + 128] = ninfer::test::f32_to_bf16(-64.f);
+                        }
+                        DeviceBuffer dx(env.device(), hx.size() * 2),
+                            dout(env.device(), std::size_t(N2) * T * 2);
+                        dx.copy_from_host(hx.data(), dx.size());
+                        Tensor tx(dx.span(), DType::BF16, {K2, T}),
+                            tout(dout.span(), DType::BF16, {N2, T});
+                        ops::linear(tx, w, tout, exec);
+                        env.synchronize();
+                        std::vector<std::uint16_t> got(std::size_t(N2) * T);
+                        CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(),
+                                              cudaMemcpyDeviceToHost));
+                        const std::size_t base = std::size_t(T - 1) * N2;
+                        const float g0         = ninfer::test::bf16_to_f32(got[base + 0]);
+                        const float g2         = ninfer::test::bf16_to_f32(got[base + 2]);
+                        const float g31        = ninfer::test::bf16_to_f32(got[base + 31]);
+                        if (!std::isfinite(g0) || std::fabs(g0 - 0.0625f) > 1e-4f ||
+                            !std::isfinite(g2) || std::fabs(g2 + 64.f) > 0.5f ||
+                            !std::isfinite(g31) || std::fabs(g31 + 64.f) > 0.5f) {
+                            std::cerr << "volta q4 per-group " << N2 << "x" << K2 << " T=" << T
+                                      << " g0=" << g0 << " g2=" << g2 << " g31=" << g31 << '\n';
+                            ++failures;
+                        }
+                    }
+                }
                 return failures;
             });
     }

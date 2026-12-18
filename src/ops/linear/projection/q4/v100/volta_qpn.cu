@@ -498,7 +498,7 @@ __global__ __launch_bounds__(128, 8) void q4_volta_qpn_gemv_t1_kernel(
 // Uses 4 split-K warps (128 threads), 8 CTAs/SM for Tiles=1 (T<=8), coalesced 512B code loads,
 // 64B scale loads, 4 row-tiles/CTA (128 rows/CTA) for wide heads, exact unscaled Q4 HMMA with
 // FP32 group scaling, and scale-invariant FP64 cancellation/exception fallback.
-template <int Tiles, int RowTiles>
+template <int Tiles, int RowTiles, bool PerGroup>
 __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projection_kernel(
     const __nv_bfloat16* __restrict__ x_all, const std::uint8_t* __restrict__ codes,
     const std::uint16_t* __restrict__ scales, __nv_bfloat16* __restrict__ out, int rows, int k,
@@ -511,7 +511,10 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projecti
     __shared__ float s_tok_err[Tiles * 8];
     __shared__ float s_tok_l1[Tiles * 8];
     __shared__ std::uint8_t s_tok_fb[Tiles * 8];
-    __shared__ unsigned s_scale_max[kSplitK];
+    __shared__ unsigned s_row_max_sc[kSplitK][32];
+    __shared__ std::uint16_t s_row_sc[PerGroup ? 32 : 1][32];
+    __shared__ float s_grp_l1[PerGroup ? (Tiles * 8) : 1][PerGroup ? 32 : 1];
+    __shared__ float s_grp_err[PerGroup ? (Tiles * 8) : 1][PerGroup ? 32 : 1];
     __shared__ std::uint8_t s_row_fb[Tiles * 8][32];
 
     const int tid    = static_cast<int>(threadIdx.x);
@@ -519,6 +522,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projecti
     const int warp   = tid >> 5;
     const int qp     = (lane >> 2) & 3;
     const int r      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int wrow   = qp * 8 + r;
     const int token0 = static_cast<int>(blockIdx.y) * (Tiles * 8);
     const int tokens = min(Tiles * 8, total_tokens - token0);
     const auto* x    = x_all + static_cast<std::int64_t>(token0) * k;
@@ -532,10 +536,29 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projecti
         float l1    = 0.0f;
         for (int idx = tid; idx < k8; idx += 128) {
             const uint4 raw = __ldg(xt_u4 + idx);
-            scan_bf16_pair_err(raw.x, mx, err, l1);
-            scan_bf16_pair_err(raw.y, mx, err, l1);
-            scan_bf16_pair_err(raw.z, mx, err, l1);
-            scan_bf16_pair_err(raw.w, mx, err, l1);
+            float g_err     = 0.0f;
+            float g_l1      = 0.0f;
+            scan_bf16_pair_err(raw.x, mx, g_err, g_l1);
+            scan_bf16_pair_err(raw.y, mx, g_err, g_l1);
+            scan_bf16_pair_err(raw.z, mx, g_err, g_l1);
+            scan_bf16_pair_err(raw.w, mx, g_err, g_l1);
+            err += g_err;
+            l1 += g_l1;
+            if constexpr (PerGroup) {
+                // k % 64 == 0 => k8 % 8 == 0: every 8-lane subwarp owns one exact 64-element group.
+                const unsigned submask = 0xffu << (lane & 24);
+                float sub_l1           = g_l1;
+                float sub_err          = g_err;
+#pragma unroll
+                for (int off = 4; off > 0; off >>= 1) {
+                    sub_l1 += __shfl_xor_sync(submask, sub_l1, off, 8);
+                    sub_err += __shfl_xor_sync(submask, sub_err, off, 8);
+                }
+                if ((tid & 7) == 0) {
+                    s_grp_l1[t][idx >> 3]  = sub_l1;
+                    s_grp_err[t][idx >> 3] = sub_err;
+                }
+            }
         }
 #pragma unroll
         for (int d = 16; d; d >>= 1) {
@@ -588,7 +611,9 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projecti
             const uint4 cw0         = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64);
             const uint4 cw1         = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64 + 32);
             const std::uint16_t sc0 = __ldcs(scales_pre + static_cast<std::int64_t>(g) * 32);
-            max_sc                  = max(max_sc, static_cast<unsigned>(sc0) & 0x7fffu);
+            const unsigned sc_abs   = static_cast<unsigned>(sc0) & 0x7fffu;
+            max_sc                  = max(max_sc, sc_abs);
+            if constexpr (PerGroup) s_row_sc[g][wrow] = static_cast<std::uint16_t>(sc_abs);
             q4_group_mma_exact_scale<Tiles>(c, cw0, cw1, sc0, x, g, k, tokens, lane, r, bias);
         }
 
@@ -602,20 +627,17 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projecti
                 cs[warp][ltok * 32 + volta_qpn_partial_col(ltok, qp * 8 + cl)] = c[tile][i];
             }
         }
-#pragma unroll
-        for (int d = 16; d; d >>= 1) max_sc = max(max_sc, __shfl_down_sync(0xffffffffu, max_sc, d));
-        if (lane == 0) s_scale_max[warp] = max_sc;
+        s_row_max_sc[warp][wrow] = max_sc;
         __syncthreads();
 
-        const unsigned tile_max_sc =
-            max(max(s_scale_max[0], s_scale_max[1]), max(s_scale_max[2], s_scale_max[3]));
-        const bool any_sc_fb = (tile_max_sc >= 0x7c00u);
-        const float max_sc_f =
-            any_sc_fb ? 0.0f
-                      : __half2float(__ushort_as_half(static_cast<std::uint16_t>(tile_max_sc)));
-
-        bool any_fb          = any_sc_fb;
-        const double acc_eps = (68.0 + double(k_groups)) * 0x1p-24;
+        bool any_fb = false;
+        // Inner group: 16 Volta HMMA.884 steps (<= 64 sequential FP32 ops); outer: <= ceil(k_groups/4)
+        // group FMAs per warp + 3 split-K warp adds.
+        const double acc_eps = (64.0 + double(((k_groups + 3) >> 2) + 4)) * 0x1p-24;
+        const unsigned row_max_sc =
+            max(max(s_row_max_sc[0][lane], s_row_max_sc[1][lane]),
+                max(s_row_max_sc[2][lane], s_row_max_sc[3][lane]));
+        const bool row_sc_fb = (row_max_sc >= 0x7c00u);
         for (int t = warp; t < tokens; t += kSplitK) {
             const int pe    = t * 32 + volta_qpn_partial_col(t, lane);
             const float val = cs[0][pe] + cs[1][pe] + cs[2][pe] + cs[3][pe];
@@ -630,25 +652,51 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projecti
 #pragma unroll
             for (int d = 16; d; d >>= 1) sq_sum += __shfl_xor_sync(0xffffffffu, sq_sum, d);
             const double tl2 = double(tmax) * sqrt(double(sq_sum));
-            const double err_bound =
-                8.0 * double(max_sc_f) * (double(s_tok_err[t]) + double(s_tok_l1[t]) * acc_eps);
-            float bf16_err          = 0.0f;
-            const float margin      = bf16_midpoint_margin(val, bf16_err);
-            const bool may_flip     = !isfinite(val) || (err_bound > 0.0 && err_bound >= double(margin));
+            double err_bound = 0.0;
+            if (live && !row_sc_fb) {
+                if constexpr (PerGroup) {
+                    float row_err_e = 0.0f;
+                    float row_l1_e  = 0.0f;
+                    for (int g = 0; g < k_groups; ++g) {
+                        const float sc = __half2float(__ushort_as_half(s_row_sc[g][lane]));
+                        row_err_e      = fmaf(sc, s_grp_err[t][g], row_err_e);
+                        row_l1_e       = fmaf(sc, s_grp_l1[t][g], row_l1_e);
+                    }
+                    err_bound = 8.008 * (double(row_err_e) + double(row_l1_e) * acc_eps);
+                } else {
+                    const float row_max_sc_f =
+                        __half2float(__ushort_as_half(static_cast<std::uint16_t>(row_max_sc)));
+                    err_bound = 8.0 * double(row_max_sc_f) *
+                                (double(s_tok_err[t]) + double(s_tok_l1[t]) * acc_eps);
+                }
+            }
+            float max_err_b = (live && isfinite(err_bound)) ? static_cast<float>(err_bound) : 0.0f;
+#pragma unroll
+            for (int d = 16; d; d >>= 1)
+                max_err_b = fmaxf(max_err_b, __shfl_xor_sync(0xffffffffu, max_err_b, d));
+            const float rel_eb = (live && isfinite(err_bound) && max_err_b > 0.0f)
+                                     ? (static_cast<float>(err_bound) / max_err_b)
+                                     : 0.0f;
+            float sq_eb = rel_eb * rel_eb;
+#pragma unroll
+            for (int d = 16; d; d >>= 1) sq_eb += __shfl_xor_sync(0xffffffffu, sq_eb, d);
+            const double err_l2 = double(max_err_b) * sqrt(double(sq_eb));
+            float bf16_err      = 0.0f;
+            const float margin  = bf16_midpoint_margin(val, bf16_err);
+            const bool may_flip = !isfinite(val) || (err_bound > 0.0 && err_bound >= double(margin));
             const double row_post_e = (live && isfinite(val)) ? (double(bf16_err) + err_bound) : 0.0;
             const double rel_e =
                 (live && isfinite(val) && tmax > 0.0f) ? (row_post_e / double(tmax)) : 0.0;
             float sq_e = static_cast<float>(rel_e * rel_e);
 #pragma unroll
             for (int d = 16; d; d >>= 1) sq_e += __shfl_xor_sync(0xffffffffu, sq_e, d);
-            const double post_err_l2 =
-                (tmax > 0.0f) ? (double(tmax) * sqrt(double(sq_e)))
-                              : (5.656854249492381 * err_bound);
-            const double true_l2_lb = fmax(0.0, tl2 - 5.656854249492381 * err_bound);
+            const double post_err_l2 = (tmax > 0.0f) ? (double(tmax) * sqrt(double(sq_e))) : err_l2;
+            const double true_l2_lb  = fmax(0.0, tl2 - err_l2);
             const bool tile_exceeded =
                 (err_bound > 0.0003 * tl2) || (post_err_l2 > 0.00385 * true_l2_lb);
             const bool need_fb =
-                live && (any_sc_fb || (s_tok_fb[t] != 0u) || !isfinite(val) ||
+                live && (row_sc_fb || (s_tok_fb[t] != 0u) || !isfinite(val) ||
+                         !isfinite(err_bound) ||
                          (may_flip &&
                           (tile_exceeded || (row_post_e > 0.0075 * double(tmax)))));
             s_row_fb[t][lane] = need_fb ? 1u : 0u;
@@ -743,29 +791,7 @@ void validate_q4_volta_qpn_operands(const Tensor& x, const Weight& weight, const
     operand::disjoint(out_range, scales_range, op);
 }
 
-template <int Tiles, int RowTiles>
-void launch_impl(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
-    const int rows                         = weight.n;
-    const int k                            = weight.k;
-    const std::int64_t total_tokens        = x.ne[1];
-    constexpr std::int64_t kMaxChunkTokens = 32768LL * (Tiles * 8);
-    const auto* x_base                     = static_cast<const __nv_bfloat16*>(x.data);
-    const auto* codes                      = static_cast<const std::uint8_t*>(weight.qdata);
-    const auto* scales                     = static_cast<const std::uint16_t*>(weight.scales);
-    auto* out_base                         = static_cast<__nv_bfloat16*>(out.data);
-    const unsigned grid_x =
-        static_cast<unsigned>((rows + RowTiles * 32 - 1) / (RowTiles * 32));
-    for (std::int64_t tok0 = 0; tok0 < total_tokens;) {
-        const int chunk_tokens = static_cast<int>(std::min(kMaxChunkTokens, total_tokens - tok0));
-        const dim3 grid(grid_x, static_cast<unsigned>((chunk_tokens + Tiles * 8 - 1) / (Tiles * 8)));
-        q4_volta_qpn_projection_kernel<Tiles, RowTiles><<<grid, 128, 0, stream>>>(
-            x_base + tok0 * k, codes, scales, out_base + tok0 * rows, rows, k, chunk_tokens);
-        CUDA_CHECK(cudaGetLastError());
-        tok0 += chunk_tokens;
-    }
-}
-
-void ensure_q4_gemv_smem_carveout(cudaStream_t stream) {
+void ensure_q4_smem_carveout(cudaStream_t stream) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
     static std::atomic<std::uint64_t> configured_mask{0u};
@@ -779,13 +805,46 @@ void ensure_q4_gemv_smem_carveout(cudaStream_t stream) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);
     if ((configured_mask.load(std::memory_order_relaxed) & bit) != 0u) return;
-    if (cudaFuncSetAttribute(q4_volta_qpn_gemv_t1_kernel<4, true>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
-        cudaFuncSetAttribute(q4_volta_qpn_gemv_t1_kernel<1, true>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                             cudaSharedmemCarveoutMaxShared) == cudaSuccess) {
+    const auto set_max = [](const void* fn) {
+        return cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared) == cudaSuccess;
+    };
+    if (set_max(reinterpret_cast<const void*>(q4_volta_qpn_gemv_t1_kernel<4, true>)) &&
+        set_max(reinterpret_cast<const void*>(q4_volta_qpn_gemv_t1_kernel<1, true>)) &&
+        set_max(reinterpret_cast<const void*>(q4_volta_qpn_projection_kernel<1, 4, true>)) &&
+        set_max(reinterpret_cast<const void*>(q4_volta_qpn_projection_kernel<1, 1, true>)) &&
+        set_max(reinterpret_cast<const void*>(q4_volta_qpn_projection_kernel<2, 4, true>)) &&
+        set_max(reinterpret_cast<const void*>(q4_volta_qpn_projection_kernel<2, 1, true>))) {
         configured_mask.fetch_or(bit, std::memory_order_release);
+    }
+}
+
+template <int Tiles, int RowTiles>
+void launch_impl(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
+    const int rows                         = weight.n;
+    const int k                            = weight.k;
+    const bool per_group                   = (k <= 2048);
+    if (per_group) ensure_q4_smem_carveout(stream);
+    const std::int64_t total_tokens        = x.ne[1];
+    constexpr std::int64_t kMaxChunkTokens = 32768LL * (Tiles * 8);
+    const auto* x_base                     = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* codes                      = static_cast<const std::uint8_t*>(weight.qdata);
+    const auto* scales                     = static_cast<const std::uint16_t*>(weight.scales);
+    auto* out_base                         = static_cast<__nv_bfloat16*>(out.data);
+    const unsigned grid_x =
+        static_cast<unsigned>((rows + RowTiles * 32 - 1) / (RowTiles * 32));
+    for (std::int64_t tok0 = 0; tok0 < total_tokens;) {
+        const int chunk_tokens = static_cast<int>(std::min(kMaxChunkTokens, total_tokens - tok0));
+        const dim3 grid(grid_x, static_cast<unsigned>((chunk_tokens + Tiles * 8 - 1) / (Tiles * 8)));
+        if (per_group) {
+            q4_volta_qpn_projection_kernel<Tiles, RowTiles, true><<<grid, 128, 0, stream>>>(
+                x_base + tok0 * k, codes, scales, out_base + tok0 * rows, rows, k, chunk_tokens);
+        } else {
+            q4_volta_qpn_projection_kernel<Tiles, RowTiles, false><<<grid, 128, 0, stream>>>(
+                x_base + tok0 * k, codes, scales, out_base + tok0 * rows, rows, k, chunk_tokens);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        tok0 += chunk_tokens;
     }
 }
 
@@ -801,7 +860,7 @@ void launch_q4_volta_qpn_projection(const Tensor& x, const Weight& weight, Tenso
         const auto* scales = static_cast<const std::uint16_t*>(weight.scales);
         auto* out_ptr      = static_cast<__nv_bfloat16*>(out.data);
         const bool cache_x = weight.k <= 2048;
-        if (cache_x) ensure_q4_gemv_smem_carveout(stream);
+        if (cache_x) ensure_q4_smem_carveout(stream);
         if (wide_rows) {
             const unsigned grid_x = static_cast<unsigned>((weight.n + 127) / 128);
             if (cache_x) {
