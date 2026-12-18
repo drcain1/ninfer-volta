@@ -283,7 +283,7 @@ void add_combine_mix_cases(OpSuite& suite) {
         [] {
             // Repeated 16-element intra-chunk cancellation across K=8192 with large up_scale:
             // k%16==0: (+1 * 448), k%16==4,8: (2^-18 * 3.75), k%16==12: (-1 * 448),
-            // down scale = 1/8, up[0,0] = 0.25 with up_scale = 4096 -> sigmoid(~0.938) ~= 0.719
+            // down scale = 1/8, up[s,0] = 1.0 with up_scale = 4096 -> sigmoid(~0.938) ~= 0.719
             // (vs 0.5 if chunk-boundary peak_acc misses the intra-chunk cancellation).
             mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
             for (int k = 0; k < 8192; k += 16) {
@@ -295,13 +295,19 @@ void add_combine_mix_cases(OpSuite& suite) {
             quantized_weight::detail::store_u16_le(weights.down.payload,
                                                    weights.down.scale_plane_offset,
                                                    f32_to_bf16(0.125F));
-            weights.up.payload[0] = 0x28u; // 0.25 E4M3
-            quantized_weight::detail::store_u16_le(weights.up.payload,
-                                                   weights.up.scale_plane_offset,
-                                                   f32_to_bf16(4096.F));
+            // Turn 3 P2 #8: use up weight 0x38 (1.0) across all 4 streams (logit ~= 0.938,
+            // sigmoid ~= 0.719 vs 0.500 on cancellation) and check exact output feature 0.
+            for (int s = 0; s < 4; ++s) {
+                const int up_r = s * 2048 + 0;
+                weights.up.payload[std::size_t(up_r) * 256 + 0] = 0x38u; // 1.0 E4M3
+                quantized_weight::detail::store_u16_le(weights.up.payload,
+                                                       weights.up.scale_plane_offset + 2 * up_r,
+                                                       f32_to_bf16(4096.F));
+                weights.wu[std::size_t(up_r) * 256 + 0] =
+                    quantized_weight::logical_weight_fp64(weights.up, up_r, 0);
+            }
             for (int k = 0; k < 8192; ++k)
                 weights.wd[k] = quantized_weight::logical_weight_fp64(weights.down, 0, k);
-            weights.wu[0] = quantized_weight::logical_weight_fp64(weights.up, 0, 0);
             weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
             weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
 
@@ -336,9 +342,81 @@ void add_combine_mix_cases(OpSuite& suite) {
                 return 1;
             }
             const auto ref = mix::fp8::reference(weights, normalized_words(norm));
-            int failed     = 0;
+            if (std::fabs(ref.output[0] - 0.7186) > 0.01) {
+                std::cerr << "combine-norm-mix/fp8/repeated-chunk-amplification reference sanity "
+                             "failed: ref[0]="
+                          << ref.output[0] << '\n';
+                return 1;
+            }
+            int failed = 0;
             for (int m : {4, 16})
-                failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only});
+                failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only},
+                                   /*exact_output=*/true);
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
+        "combine-norm-mix/fp8/aggregate-256-rank-amplification",
+        [] {
+            // Turn 3 P1 #2 Counterexample through fused combine-norm + hc_up_hmma_fused:
+            // z_norm[0]=1, z_norm[1..512]=2^-32, all 256 down ranks w[1..512]=448 scale=1,
+            // up row 0 all 256 weights=448 scale=3/16 -> feature 0 ~= 0.133957 (not 0.125).
+            mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
+            for (int r = 0; r < 256; ++r) {
+                for (int k = 1; k <= 512; ++k)
+                    weights.down.payload[std::size_t(r) * 8192 + k] = 0x7eu; // 448.0
+                quantized_weight::detail::store_u16_le(
+                    weights.down.payload, weights.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                for (int k = 1; k <= 512; ++k)
+                    weights.wd[std::size_t(r) * 8192 + k] =
+                        quantized_weight::logical_weight_fp64(weights.down, r, k);
+            }
+            for (int r = 0; r < 256; ++r)
+                weights.up.payload[std::size_t(0) * 256 + r] = 0x7eu; // 448.0
+            for (int row = 0; row < 8192; ++row) {
+                quantized_weight::detail::store_u16_le(
+                    weights.up.payload, weights.up.scale_plane_offset + 2 * row,
+                    f32_to_bf16(0.1875F));
+            }
+            for (int r = 0; r < 256; ++r)
+                weights.wu[std::size_t(0) * 256 + r] =
+                    quantized_weight::logical_weight_fp64(weights.up, 0, r);
+            weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
+            weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
+
+            hc::Fixture catalog(Form::CombineNorm, Catalog, false, 2048);
+            catalog.set(hc::Pattern::Zero);
+            catalog.epsilon    = 1e-12F;
+            const float tiny32 = std::ldexp(1.F, -32);
+            for (int c = 0; c < Catalog; ++c) {
+                const std::size_t base = std::size_t(c) * 8192;
+                // Stream 0 sum(h^2) = 1 + 511*4 + 3*1 = 2048 -> inv_rms == 1.0.
+                catalog.h[base + 0] = 1.F;
+                for (int k = 1; k <= 512; ++k) catalog.h[base + k] = tiny32;
+                for (int k = 513; k <= 1023; ++k) catalog.h[base + k] = 2.F;
+                for (int k = 1024; k <= 1026; ++k) catalog.h[base + k] = 1.F;
+            }
+            std::fill(catalog.weight.begin(), catalog.weight.end(), 0.F);
+            // Grouped RMSNorm applies (1 + weight), so weight=-1 zeroes entries k=513..2047.
+            for (int k = 513; k < 2048; ++k) catalog.weight[k] = -1.F;
+            catalog.upload(cuda_environment().context.execution_view().stream());
+            const auto norm = reference(catalog);
+            if (rounded_word(norm.normalized[0]) != f32_to_bf16(1.F) ||
+                rounded_word(norm.normalized[1]) != f32_to_bf16(tiny32) ||
+                rounded_word(norm.normalized[513]) != f32_to_bf16(0.F)) {
+                std::cerr << "combine-norm-mix/fp8/aggregate-256-rank fixture mismatch\n";
+                return 1;
+            }
+            const auto ref = mix::fp8::reference(weights, normalized_words(norm));
+            if (std::fabs(ref.output[0] - 0.133957) > 0.002) {
+                std::cerr << "combine-norm-mix/fp8/aggregate-256-rank ref mismatch: "
+                          << ref.output[0] << '\n';
+                return 1;
+            }
+            int failed = 0;
+            for (int m : {4, 16})
+                failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only},
+                                   /*exact_output=*/true);
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
@@ -393,6 +471,28 @@ void add_combine_mix_cases(OpSuite& suite) {
                         failed += ops::hc_combine_norm_mix_workspace_capacity_bytes(w.bound, m, m) >
                                   bytes;
             }
+#if NINFER_TARGET_V100
+            // Turn 3 P1 #6: fused HC decode workspace must stay <= baseline 9ef68b872.
+            {
+                const ops::HcFp8FinalMixProfile fp{p.down, p.up};
+                struct Cap {
+                    int m;
+                    std::size_t block_base;
+                    std::size_t final_base;
+                };
+                for (auto c : {Cap{4, 135680u, 135232u}, Cap{8, 271104u, 270464u},
+                               Cap{16, 541952u, 540928u}, Cap{32, 820992u, 820992u}}) {
+                    const auto cb = ops::hc_combine_norm_mix_workspace_capacity_bytes(p, c.m, c.m);
+                    const auto cf = ops::hc_combine_norm_mix_workspace_capacity_bytes(fp, c.m, c.m);
+                    if (cb > c.block_base || cf > c.final_base) {
+                        std::cerr << "V100 fused HC workspace M=" << c.m << " block=" << cb
+                                  << " (base " << c.block_base << ") final=" << cf << " (base "
+                                  << c.final_base << ")\n";
+                        ++failed;
+                    }
+                }
+            }
+#endif
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});

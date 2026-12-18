@@ -250,6 +250,25 @@ void add_fp8_mix_cases(OpSuite& suite) {
                         intervals(block);
                         intervals(final);
                     }
+#if NINFER_TARGET_V100
+                // Turn 3 P1 #6: standalone HC decode workspace must stay <= baseline 9ef68b872.
+                if (width == 2048) {
+                    const ops::HcFp8FinalMixProfile final_p{p.down, p.up};
+                    for (auto [m, max_bytes] : {std::pair<int, std::size_t>{4, 70656u},
+                                                {8, 140544u},
+                                                {16, 280320u},
+                                                {32, 296704u}}) {
+                        const auto cb = ops::hc_mix_workspace_capacity_bytes(p, m, m);
+                        const auto cf = ops::hc_mix_workspace_capacity_bytes(final_p, m, m);
+                        if (cb > max_bytes || cf > max_bytes) {
+                            std::cerr << "V100 standalone HC workspace M=" << m << " block=" << cb
+                                      << " final=" << cf << " exceeded baseline " << max_bytes
+                                      << '\n';
+                            ++failed;
+                        }
+                    }
+                }
+#endif
                 return failed;
             },
             {{"format", "fp8"}, {"width", std::to_string(width)}});
@@ -335,7 +354,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     auto e         = cuda_environment().context.execution_view();
                     int failed     = 0;
                     for (bool final : {false, true}) {
-                        for (int m : {4, 16, 33}) {
+                        for (int m : {4, 16, 33, 1025}) {
                             f::Fixture fixture(w, m, final, A16Only);
                             fixture.upload(values, e.stream());
                             fixture.invoke(e);
@@ -355,7 +374,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     // Repeated 16-element intra-chunk cancellation across K=8192 with large
                     // up_scale amplification (and extreme exponent span on token 1):
                     // k%16==0: +1*448, k%16==4,8: 2^-18*3.75, k%16==12: -1*448, dn_sc=1/8,
-                    // up[0,0]=0.25 with up_scale=4096 -> sigmoid(~0.938) ~= 0.719 (vs 0.5).
+                    // up[s,0]=1.0 with up_scale=4096 -> sigmoid(~0.938) ~= 0.719 (vs 0.5).
                     f::Weights w(f::Pattern::Zero, width, rank);
                     for (int k = 0; k < w.total; k += 16) {
                         w.down.payload[k + 0]  = 0x7eu; // 448.0 E4M3
@@ -373,9 +392,15 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     quantized_weight::detail::store_u16_le(w.down.payload,
                                                            w.down.scale_plane_offset + 2,
                                                            f32_to_bf16(1.F));
-                    w.up.payload[0] = 0x28u; // 0.25 E4M3
-                    quantized_weight::detail::store_u16_le(w.up.payload, w.up.scale_plane_offset,
-                                                           f32_to_bf16(4096.F));
+                    // Amplify feature 0 across all 4 streams with weight=1.0 (0x38) and scale=4096.
+                    for (int s = 0; s < 4; ++s) {
+                        const int up_r = s * width + 0;
+                        w.up.payload[std::size_t(up_r) * rank + 0] = 0x38u; // 1.0 E4M3
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 2 * up_r, f32_to_bf16(4096.F));
+                        w.wu[std::size_t(up_r) * rank + 0] =
+                            quantized_weight::logical_weight_fp64(w.up, up_r, 0);
+                    }
                     w.up.payload[std::size_t(1) * rank + 1] = 0x38u; // +1.0 E4M3
                     quantized_weight::detail::store_u16_le(w.up.payload,
                                                            w.up.scale_plane_offset + 2,
@@ -385,7 +410,6 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             w.wd[std::size_t(r) * w.total + k] =
                                 quantized_weight::logical_weight_fp64(w.down, r, k);
                     }
-                    w.wu[0]                    = quantized_weight::logical_weight_fp64(w.up, 0, 0);
                     w.wu[std::size_t(1) * rank + 1] =
                         quantized_weight::logical_weight_fp64(w.up, 1, 1);
                     w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
@@ -411,7 +435,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     auto e         = cuda_environment().context.execution_view();
                     int failed     = 0;
                     for (bool final : {false, true}) {
-                        for (int m : {4, 16, 33}) {
+                        for (int m : {4, 16, 33, 1025}) {
                             f::Fixture fixture(w, m, final, A16Only);
                             fixture.upload(values, e.stream());
                             fixture.invoke(e);
@@ -421,6 +445,78 @@ void add_fp8_mix_cases(OpSuite& suite) {
                                 std::string(final ? "Final" : "Block") +
                                     " FP8 HC h2048 repeated-chunk-amplification M=" +
                                     std::to_string(m));
+                            const auto actual = from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            if (std::fabs(actual[0] - float(ref.output[0])) > 0.015F) {
+                                std::cerr << "HC repeated-chunk feature 0 M=" << m
+                                          << " got=" << actual[0] << " expected=" << ref.output[0]
+                                          << '\n';
+                                ++failed;
+                            }
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
+            suite.add(
+                "block-mix/fp8/h2048/aggregate-256-rank-amplification",
+                [=] {
+                    // Turn 3 P1 #2 Counterexample: 256 independently perturbed down ranks sum in
+                    // up row 0: z[0]=1, z[1..512]=2^-32, all 256 down ranks w[1..512]=448 scale=1,
+                    // up row 0 all 256 weights=448 scale=3/16 -> feature 0 ~= 0.133957 (not 0.125).
+                    f::Weights w(f::Pattern::Zero, width, rank);
+                    for (int r = 0; r < rank; ++r) {
+                        for (int k = 1; k <= 512; ++k)
+                            w.down.payload[std::size_t(r) * w.total + k] = 0x7eu; // 448.0
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                        for (int k = 1; k <= 512; ++k)
+                            w.wd[std::size_t(r) * w.total + k] =
+                                quantized_weight::logical_weight_fp64(w.down, r, k);
+                    }
+                    for (int r = 0; r < rank; ++r)
+                        w.up.payload[std::size_t(0) * rank + r] = 0x7eu; // 448.0
+                    for (int row = 0; row < w.total; ++row) {
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 2 * row, f32_to_bf16(0.1875F));
+                    }
+                    for (int r = 0; r < rank; ++r)
+                        w.wu[std::size_t(0) * rank + r] =
+                            quantized_weight::logical_weight_fp64(w.up, 0, r);
+                    w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                    w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+
+                    std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                    const float tiny32 = std::ldexp(1.F, -32);
+                    for (int tok = 0; tok < f::Catalog; ++tok) {
+                        values[std::size_t(tok) * w.total + 0] = 1.F;
+                        for (int k = 1; k <= 512; ++k)
+                            values[std::size_t(tok) * w.total + k] = tiny32;
+                    }
+                    const auto ref = f::reference(w, values);
+                    auto e         = cuda_environment().context.execution_view();
+                    int failed     = 0;
+                    for (bool final : {false, true}) {
+                        for (int m : {4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, final, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            failed += fixture.check(
+                                values, ref,
+                                std::string(final ? "Final" : "Block") +
+                                    " FP8 HC h2048 aggregate-256-rank M=" + std::to_string(m));
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got_f0 = actual[std::size_t(c) * width + 0];
+                                const float exp_f0 = float(ref.output[std::size_t(c % f::Catalog) * width + 0]);
+                                if (std::fabs(got_f0 - exp_f0) > 0.002F) {
+                                    std::cerr << "HC aggregate-256-rank M=" << m << " col=" << c
+                                              << " got=" << got_f0 << " expected=" << exp_f0 << '\n';
+                                    ++failed;
+                                    break;
+                                }
+                            }
                         }
                     }
                     return failed;

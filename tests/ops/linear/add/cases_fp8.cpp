@@ -1,8 +1,16 @@
 #include "ops/linear/add/runner.h"
 #include "ops/linear_common.h"
+#include "core/platform.h"
+#if NINFER_TARGET_V100
+#include "cuda_fixture.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/volta_fused.h"
+#include "ops/quantized_weight.h"
+#endif
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -85,6 +93,76 @@ void add_profile(Suite& suite, const Profile& profile) {
 } // namespace
 
 void ninfer::test::linear_add::add_fp8_cases(Suite& suite) {
+#if NINFER_TARGET_V100
+    suite.add(
+        test::linear_suite::make_case("fp8", 5120, 6144, 17, ops::LinearPolicy::A16Only,
+                                      test::linear_suite::Execution::Eager,
+                                      "volta-residual-cancellation"),
+        [] {
+            // Turn 3 P1 #3 Linear Add Counterexample: packed 5120x6144 at T={4, 17, 33},
+            // x[0]=1 w[0]=448, x[4*j]=2^-18 w[4*j]=3.75 (j=1..32), row_scale=2048,
+            // residual=-917504 -> exact output = 32 * 3.75 * 2^-18 * 2048 = 0.9375 (not 0.0).
+            constexpr int N = 5120;
+            constexpr int K = 6144;
+            auto packed     = ninfer::test::quantized_weight::make_patterned_weight(
+                QType::FP8_E4M3FN_ROW_BF16, N, K, 9421U);
+            std::fill(packed.payload.begin(), packed.payload.begin() + std::size_t(N) * K,
+                      std::uint8_t(0));
+            for (int r = 0; r < N; ++r) {
+                packed.payload[std::size_t(r) * K + 0] = 0x7eu; // 448.0
+                for (int j = 1; j <= 32; ++j)
+                    packed.payload[std::size_t(r) * K + 4 * j] = 0x47u; // 3.75
+                ninfer::test::quantized_weight::detail::store_u16_le(
+                    packed.payload, packed.scale_plane_offset + 2 * r,
+                    ninfer::test::f32_to_bf16(2048.0F));
+            }
+            auto& env       = ninfer::test::cuda_environment();
+            const auto exec = env.context.execution_view();
+            DeviceBuffer dw(env.context.device(), packed.payload.size());
+            dw.copy_from_host(packed.payload.data(), packed.payload.size());
+            Weight w = packed.device_weight(dw.span());
+            ops::volta_prepack_fp8_qpn(w, exec);
+            ninfer::test::cuda_synchronize(exec.stream());
+
+            int failures       = 0;
+            const float tiny18 = std::ldexp(1.0F, -18);
+            const auto res_bf  = ninfer::test::f32_to_bf16(-917504.0F);
+            for (int T : {4, 17, 33}) {
+                std::vector<std::uint16_t> hx(std::size_t(T) * K, ninfer::test::f32_to_bf16(0.0F));
+                for (int t = 0; t < T; ++t) {
+                    hx[std::size_t(t) * K + 0] = ninfer::test::f32_to_bf16(1.0F);
+                    for (int j = 1; j <= 32; ++j)
+                        hx[std::size_t(t) * K + 4 * j] = ninfer::test::f32_to_bf16(tiny18);
+                }
+                std::vector<std::uint16_t> hres(std::size_t(T) * N, res_bf);
+                const std::size_t ws = ops::linear_add_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, N, K, ops::LinearPolicy::A16Only, T, T);
+                DeviceBuffer dx(env.context.device(), hx.size() * 2);
+                DeviceBuffer dout(env.context.device(), hres.size() * 2);
+                DeviceBuffer dws(env.context.device(), std::max<std::size_t>(256, ws));
+                dx.copy_from_host(hx.data(), dx.size());
+                dout.copy_from_host(hres.data(), dout.size());
+                Tensor tx(dx.span(), DType::BF16, {K, T});
+                Tensor tout(dout.span(), DType::BF16, {N, T});
+                MemoryArena arena(dws.span());
+                ops::linear_add(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> got(std::size_t(T) * N);
+                CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
+                for (int idx = 0; idx < T * N; ++idx) {
+                    const float gv = ninfer::test::bf16_to_f32(got[idx]);
+                    if (!std::isfinite(gv) || std::fabs(gv - 0.9375F) > 0.01F) {
+                        std::cerr << "volta linear_add residual-cancellation T=" << T
+                                  << " idx=" << idx << " got=" << gv << " expected=0.9375\n";
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+            return failures;
+        });
+#endif
     add_profile(suite, {5120, 6144, 17, 861U});
     add_profile(suite, {5120, 17408, 20, 863U});
 }

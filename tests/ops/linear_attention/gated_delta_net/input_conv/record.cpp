@@ -286,6 +286,11 @@ int run_v100_qpn_adversarial() {
     packed.payload[std::size_t(z5) * kHidden + 0]  = 0x38u;
     packed.payload[std::size_t(z5) * kHidden + 1]  = 0x38u;
     packed.payload[std::size_t(z5) * kHidden + 32] = 0x38u;
+    // Q row 1: Turn 3 P1 #3 conv cancellation against history (x[0]=1*448, x[4*j]=2^-18*3.75 for
+    // j=1..32, h2=448, w2=-2048, w3=2048 -> conv = 0.9375, SiLU(0.9375) ~= 0.67368, not 0.0).
+    packed.payload[std::size_t(1) * kHidden + 0] = 0x7eu; // 448.0
+    for (int j = 1; j <= 32; ++j)
+        packed.payload[std::size_t(1) * kHidden + 4 * j] = 0x47u; // 3.75
 
     DevicePackedWeight w(std::move(packed), /*volta_packed=*/true);
     const ops::ProjectionWeights projection = ops::SingleProjectionWeight{w.view(),
@@ -313,11 +318,13 @@ int run_v100_qpn_adversarial() {
         const float tiny18    = std::ldexp(1.0F, -18);
         std::vector<float> x_host(std::size_t(columns) * kHidden, 0.0F);
         for (int b = 0; b < batch; ++b) {
-            // Token 0: x[0]=1.0, x[1]=2^-26, x[2]=2^-35 -> Q[0]=SiLU(1.0), Z[0]=1, Z[1]=NaN, Z[3]=1
+            // Token 0: x[0]=1.0, x[1]=2^-26, x[2]=2^-35, x[4*j]=2^-18 (j=1..32)
+            // -> Q[0]=SiLU(1.0), Q[1]=SiLU(0.9375), Z[0]=1, Z[1]=NaN, Z[3]=1
             const std::size_t t0 = std::size_t(b * width + 0) * kHidden;
             x_host[t0 + 0]       = 1.0F;
             x_host[t0 + 1]       = std::ldexp(1.0F, -26);
             x_host[t0 + 2]       = std::ldexp(1.0F, -35);
+            for (int j = 1; j <= 32; ++j) x_host[t0 + 4 * j] = tiny18;
             // Token 1: x[0]=512, x[1]=2^-23, x[2]=-512 -> Z[2] must be 1.0
             const std::size_t t1 = std::size_t(b * width + 1) * kHidden;
             x_host[t1 + 0]       = 512.0F;
@@ -341,7 +348,13 @@ int run_v100_qpn_adversarial() {
         if (batch == 2) valid_host = {width, 0};
         std::vector<std::uint16_t> conv_bits(4 * kChannels, 0u);
         conv_bits[3 * kChannels + 0] = f32_to_bf16(std::ldexp(1.0F, 35)); // w3=2^35 on Q ch 0
+        conv_bits[2 * kChannels + 1] = f32_to_bf16(-2048.0F);             // w2=-2048 on Q ch 1
+        conv_bits[3 * kChannels + 1] = f32_to_bf16(2048.0F);              // w3=+2048 on Q ch 1
         std::vector<std::uint16_t> state_bits(std::size_t(kChannels) * 3 * 4, 0u);
+        for (int s = 0; s < 4; ++s) {
+            // h2 = 448.0 on Q ch 1 for every batch slot
+            state_bits[(std::size_t(s) * 3 + 2) * kChannels + 1] = f32_to_bf16(448.0F);
+        }
         auto dx     = to_device_bf16(x_host);
         auto dconv  = to_device(conv_bits);
         auto dstate = to_device(state_bits);
@@ -378,26 +391,37 @@ int run_v100_qpn_adversarial() {
 
         const auto qb       = query.bits();
         const auto zb       = z.bits();
-        const float got_q0  = bf16_to_f32(qb[0 * kQkRows + 0]);
-        const float got_z0  = bf16_to_f32(zb[0 * kValueRows + 0]);
-        const float got_z1  = bf16_to_f32(zb[0 * kValueRows + 1]);
-        const float got_z2  = bf16_to_f32(zb[1 * kValueRows + 2]);
-        const float got_z3  = bf16_to_f32(zb[0 * kValueRows + 3]);
-        const float got_z4  = bf16_to_f32(zb[2 * kValueRows + 4]);
-        const float got_z5  = bf16_to_f32(zb[3 * kValueRows + 5]);
         const float exp_q0  = 1.0F / (1.0F + std::exp(-1.0F));
+        const float exp_q1  = 0.9375F / (1.0F + std::exp(-0.9375F));
         const float exp_z4  = 15.0F / 4096.0F;
-        if (!std::isfinite(got_q0) || std::fabs(got_q0 - exp_q0) > 1e-2F ||
-            !std::isfinite(got_z0) || std::fabs(got_z0 - 1.0F) > 1e-2F || !std::isnan(got_z1) ||
-            !std::isfinite(got_z2) || std::fabs(got_z2 - 1.0F) > 1e-2F ||
-            !std::isfinite(got_z3) || std::fabs(got_z3 - 1.0F) > 1e-2F ||
-            !std::isfinite(got_z4) || std::fabs(got_z4 - exp_z4) > exp_z4 * 0.02F ||
-            !std::isfinite(got_z5) || std::fabs(got_z5 - 1.0F) > 1e-2F) {
-            std::cerr << "v100 qpn adversarial batch=" << batch << " got_q0=" << got_q0
-                      << " got_z0=" << got_z0 << " got_z1=" << got_z1 << " got_z2=" << got_z2
-                      << " got_z3=" << got_z3 << " got_z4=" << got_z4 << " got_z5=" << got_z5
-                      << '\n';
-            ++failures;
+        // Turn 3 P2 #8: assert every batch row b = 0..batch-1 (including valid=0 zeroing).
+        for (int b = 0; b < batch; ++b) {
+            const std::size_t col0 = std::size_t(b * width);
+            const float got_q0     = bf16_to_f32(qb[(col0 + 0) * kQkRows + 0]);
+            const float got_q1     = bf16_to_f32(qb[(col0 + 0) * kQkRows + 1]);
+            const float got_z0     = bf16_to_f32(zb[(col0 + 0) * kValueRows + 0]);
+            const float got_z1     = bf16_to_f32(zb[(col0 + 0) * kValueRows + 1]);
+            const float got_z2     = bf16_to_f32(zb[(col0 + 1) * kValueRows + 2]);
+            const float got_z3     = bf16_to_f32(zb[(col0 + 0) * kValueRows + 3]);
+            const float got_z4     = bf16_to_f32(zb[(col0 + 2) * kValueRows + 4]);
+            const float got_z5     = bf16_to_f32(zb[(col0 + 3) * kValueRows + 5]);
+            const bool q_ok =
+                valid_host[b] == 0
+                    ? (got_q0 == 0.0F && got_q1 == 0.0F)
+                    : (std::isfinite(got_q0) && std::fabs(got_q0 - exp_q0) <= 1e-2F &&
+                       std::isfinite(got_q1) && std::fabs(got_q1 - exp_q1) <= 1e-2F);
+            if (!q_ok || !std::isfinite(got_z0) || std::fabs(got_z0 - 1.0F) > 1e-2F ||
+                !std::isnan(got_z1) || !std::isfinite(got_z2) || std::fabs(got_z2 - 1.0F) > 1e-2F ||
+                !std::isfinite(got_z3) || std::fabs(got_z3 - 1.0F) > 1e-2F ||
+                !std::isfinite(got_z4) || std::fabs(got_z4 - exp_z4) > exp_z4 * 0.02F ||
+                !std::isfinite(got_z5) || std::fabs(got_z5 - 1.0F) > 1e-2F) {
+                std::cerr << "v100 qpn adversarial batch=" << batch << " b=" << b
+                          << " valid=" << valid_host[b] << " got_q0=" << got_q0
+                          << " got_q1=" << got_q1 << " got_z0=" << got_z0 << " got_z1=" << got_z1
+                          << " got_z2=" << got_z2 << " got_z3=" << got_z3 << " got_z4=" << got_z4
+                          << " got_z5=" << got_z5 << '\n';
+                ++failures;
+            }
         }
     }
     return failures;

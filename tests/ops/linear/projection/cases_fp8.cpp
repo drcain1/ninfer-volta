@@ -566,6 +566,189 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                 }
             }
 
+            // Turn 3 P1 #1 Counterexample A (compact direct & split-K, repeated across ALL rows):
+            // x[0]=2^-20, x[1]=2^-32, w[0]=1, w[1]=448, row_scale=2^14 -> 0.017333984375 (vs 0.015625).
+            for (int CK : {2048, 4096}) {
+                constexpr int CN = 2048;
+                constexpr int CT = 5;
+                auto apacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, CN, CK, CK == 2048 ? 9411U : 9413U);
+                std::fill(apacked.payload.begin(),
+                          apacked.payload.begin() + std::size_t(CN) * CK, std::uint8_t(0));
+                for (int r = 0; r < CN; ++r) {
+                    apacked.payload[std::size_t(r) * CK + 0] = 0x38u; // 1.0
+                    apacked.payload[std::size_t(r) * CK + 1] = 0x7eu; // 448.0
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        apacked.payload, apacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(std::ldexp(1.0F, 14)));
+                }
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer adw(env.context.device(), apacked.payload.size());
+                adw.copy_from_host(apacked.payload.data(), apacked.payload.size());
+                Weight aw = apacked.device_weight(adw.span());
+                ops::volta_prepack_fp8_qpn(aw, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> ahx(std::size_t(CT) * CK,
+                                               ninfer::test::f32_to_bf16(0.0F));
+                for (int t = 0; t < CT; ++t) {
+                    ahx[std::size_t(t) * CK + 0] = ninfer::test::f32_to_bf16(std::ldexp(1.0F, -20));
+                    ahx[std::size_t(t) * CK + 1] = ninfer::test::f32_to_bf16(std::ldexp(1.0F, -32));
+                }
+                const std::size_t aws = ops::linear_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, CN, CK, ops::LinearPolicy::A16Only, CT, CT);
+                DeviceBuffer adx(env.context.device(), ahx.size() * 2);
+                DeviceBuffer adout(env.context.device(), std::size_t(CN) * CT * 2);
+                DeviceBuffer adws(env.context.device(), std::max<std::size_t>(256, aws));
+                adx.copy_from_host(ahx.data(), adx.size());
+                Tensor atx(adx.span(), DType::BF16, {CK, CT});
+                Tensor atout(adout.span(), DType::BF16, {CN, CT});
+                MemoryArena aarena(adws.span());
+                ops::linear(atx, aw, atout, ops::LinearPolicy::A16Only, aarena, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> agot(std::size_t(CN) * CT);
+                CUDA_CHECK(cudaMemcpy(agot.data(), adout.data(), adout.size(),
+                                      cudaMemcpyDeviceToHost));
+                const float exp_a = 0.017333984375F;
+                for (int idx = 0; idx < CN * CT; ++idx) {
+                    const float gv = ninfer::test::bf16_to_f32(agot[idx]);
+                    if (!std::isfinite(gv) || std::fabs(gv - exp_a) > exp_a * (1.0F / 256.0F)) {
+                        std::cerr << "volta compact small-nonzero 2048x" << CK
+                                  << " idx=" << idx << " got=" << gv << " expected=" << exp_a
+                                  << '\n';
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+
+            // Turn 3 P1 #4 Counterexample (unpacked RowScale generic volta_prepared_qpn):
+            // 2048x2048 T=80 A16: x[0]=2^26, x[16]=1, x[32]=-2^26, w=1 -> 1.0 (not 0.0).
+            {
+                constexpr int UN = 2048;
+                constexpr int UK = 2048;
+                constexpr int UT = 80;
+                auto upacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, UN, UK, 9415U);
+                std::fill(upacked.payload.begin(),
+                          upacked.payload.begin() + std::size_t(UN) * UK, std::uint8_t(0));
+                for (int r = 0; r < UN; ++r) {
+                    for (int k : {0, 16, 32}) upacked.payload[std::size_t(r) * UK + k] = 0x38u;
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        upacked.payload, upacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(1.0F));
+                }
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer udw(env.context.device(), upacked.payload.size());
+                udw.copy_from_host(upacked.payload.data(), upacked.payload.size());
+                Weight uw = upacked.device_weight(udw.span()); // intentionally unpacked RowScale
+
+                std::vector<std::uint16_t> uhx(std::size_t(UT) * UK,
+                                               ninfer::test::f32_to_bf16(0.0F));
+                for (int t = 0; t < UT; ++t) {
+                    uhx[std::size_t(t) * UK + 0]  = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 26));
+                    uhx[std::size_t(t) * UK + 16] = ninfer::test::f32_to_bf16(1.0F);
+                    uhx[std::size_t(t) * UK + 32] = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 26));
+                }
+                const std::size_t uws = ops::linear_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, UN, UK, ops::LinearPolicy::A16Only, UT, UT);
+                DeviceBuffer udx(env.context.device(), uhx.size() * 2);
+                DeviceBuffer udout(env.context.device(), std::size_t(UN) * UT * 2);
+                DeviceBuffer udws(env.context.device(), std::max<std::size_t>(256, uws));
+                udx.copy_from_host(uhx.data(), udx.size());
+                Tensor utx(udx.span(), DType::BF16, {UK, UT});
+                Tensor utout(udout.span(), DType::BF16, {UN, UT});
+                MemoryArena uarena(udws.span());
+                ops::linear(utx, uw, utout, ops::LinearPolicy::A16Only, uarena, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> ugot(std::size_t(UN) * UT);
+                CUDA_CHECK(cudaMemcpy(ugot.data(), udout.data(), udout.size(),
+                                      cudaMemcpyDeviceToHost));
+                for (int idx = 0; idx < UN * UT; ++idx) {
+                    const float gv = ninfer::test::bf16_to_f32(ugot[idx]);
+                    if (!std::isfinite(gv) || std::fabs(gv - 1.0F) > 1e-2F) {
+                        std::cerr << "volta unpacked prepared_qpn 2048x2048 T=80 idx=" << idx
+                                  << " got=" << gv << " expected=1.0\n";
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+
+            // Turn 3 P1 #1 Counterexample B (thin HMMA cancellation with surviving nonzero delta,
+            // repeated across ALL 16384 rows): x[0]=2^-5*448, x[4]=2^-23*3.75, x[12]=-2^-5*448,
+            // x[16]=2^-23*3.75 -> 2*delta = 7.5*2^-23 (vs delta, 50% error).
+            {
+                constexpr int BN = 16384;
+                constexpr int BK = 5120;
+                auto bpacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, BN, BK, 9417U);
+                std::fill(bpacked.payload.begin(),
+                          bpacked.payload.begin() + std::size_t(BN) * BK, std::uint8_t(0));
+                for (int r = 0; r < BN; ++r) {
+                    bpacked.payload[std::size_t(r) * BK + 0]  = 0x7eu; // 448.0
+                    bpacked.payload[std::size_t(r) * BK + 4]  = 0x47u; // 3.75
+                    bpacked.payload[std::size_t(r) * BK + 12] = 0x7eu; // 448.0
+                    bpacked.payload[std::size_t(r) * BK + 16] = 0x47u; // 3.75
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        bpacked.payload, bpacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(1.0F));
+                }
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer bdw(env.context.device(), bpacked.payload.size());
+                bdw.copy_from_host(bpacked.payload.data(), bpacked.payload.size());
+                Weight bw = bpacked.device_weight(bdw.span());
+                ops::volta_prepack_fp8_qpn(bw, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                for (int BT : {17, 33}) {
+                    std::vector<std::uint16_t> bhx(std::size_t(BT) * BK,
+                                                   ninfer::test::f32_to_bf16(0.0F));
+                    for (int t = 0; t < BT; ++t) {
+                        bhx[std::size_t(t) * BK + 0] =
+                            ninfer::test::f32_to_bf16(std::ldexp(1.0F, -5));
+                        bhx[std::size_t(t) * BK + 4] =
+                            ninfer::test::f32_to_bf16(std::ldexp(1.0F, -23));
+                        bhx[std::size_t(t) * BK + 12] =
+                            ninfer::test::f32_to_bf16(-std::ldexp(1.0F, -5));
+                        bhx[std::size_t(t) * BK + 16] =
+                            ninfer::test::f32_to_bf16(std::ldexp(1.0F, -23));
+                    }
+                    const std::size_t bws = ops::linear_workspace_capacity_bytes(
+                        QType::FP8_E4M3FN_ROW_BF16, BN, BK, ops::LinearPolicy::A16Only, BT, BT);
+                    DeviceBuffer bdx(env.context.device(), bhx.size() * 2);
+                    DeviceBuffer bdout(env.context.device(), std::size_t(BN) * BT * 2);
+                    DeviceBuffer bdws(env.context.device(), std::max<std::size_t>(256, bws));
+                    bdx.copy_from_host(bhx.data(), bdx.size());
+                    Tensor btx(bdx.span(), DType::BF16, {BK, BT});
+                    Tensor btout(bdout.span(), DType::BF16, {BN, BT});
+                    MemoryArena barena(bdws.span());
+                    ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);
+                    ninfer::test::cuda_synchronize(exec.stream());
+
+                    std::vector<std::uint16_t> bgot(std::size_t(BN) * BT);
+                    CUDA_CHECK(cudaMemcpy(bgot.data(), bdout.data(), bdout.size(),
+                                          cudaMemcpyDeviceToHost));
+                    const float exp_b = std::ldexp(7.5F, -23);
+                    for (int idx = 0; idx < BN * BT; ++idx) {
+                        const float gv = ninfer::test::bf16_to_f32(bgot[idx]);
+                        if (!std::isfinite(gv) ||
+                            std::fabs(gv - exp_b) > exp_b * (1.0F / 128.0F)) {
+                            std::cerr << "volta thin_qpn surviving-delta T=" << BT
+                                      << " idx=" << idx << " got=" << gv << " expected=" << exp_b
+                                      << '\n';
+                            ++failures;
+                            break;
+                        }
+                    }
+                }
+            }
+
             constexpr int N = 16384;
             constexpr int K = 5120;
             auto packed = ninfer::test::quantized_weight::make_patterned_weight(

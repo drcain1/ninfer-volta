@@ -205,7 +205,7 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
             const int row         = out_rows[ri];
             const bool active     = (tok < p.tokens) && (s_tok_fb[tok] == 0u) && (row < p.rows);
             float val             = 0.f;
-            bool need_row_fb      = false;
+            float e_bound         = 0.f;
             if (active) {
                 if constexpr (UsePrepared) {
                     const auto& pt      = prepared.tiles[tok];
@@ -222,33 +222,71 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                     // |s_K - exact| <= 2*u * (sum_m |s_m| + W_max * ||x||_1).
                     const float abs_sum_out =
                         fabsf(volta_apply_scales_safe_256(abs_acc_sum[tile][i], inv, wf[ri]));
-                    const float e_bound =
-                        kErrTwoU * (abs_sum_out + (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt));
-                    need_row_fb = !isfinite(val) || !isfinite(e_bound) ||
-                                  (val == 0.0f && e_bound > 0.0f) ||
-                                  (e_bound > 0.0025f * fmaxf(fabsf(val), 1.0f));
+                    e_bound = kErrTwoU * (abs_sum_out +
+                                          (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt) +
+                                          fabsf(val));
                 } else {
-                    val         = volta_apply_scales_safe(acc[tile][i], 256.f, wf[ri]);
-                    need_row_fb = !isfinite(val);
-                }
-            }
-            unsigned row_fb_mask = __ballot_sync(0xffffffffu, need_row_fb);
-            if (__builtin_expect(row_fb_mask != 0u, false)) {
-                while (row_fb_mask != 0u) {
-                    const int fb_lane     = __ffs(row_fb_mask) - 1;
-                    row_fb_mask &= row_fb_mask - 1u;
-                    const int fb_row      = __shfl_sync(0xffffffffu, row, fb_lane);
-                    const int fb_tok      = __shfl_sync(0xffffffffu, tok, fb_lane);
-                    const float exact_val = volta_fallback_dot_f64(p, fb_row, fb_tok);
-                    if (lane == fb_lane) val = exact_val;
+                    val     = volta_apply_scales_safe(acc[tile][i], 256.f, wf[ri]);
+                    e_bound = isfinite(val) ? 0.f : __uint_as_float(0x7f800000u);
                 }
             }
             if constexpr (Paired) {
-                const float peer = __shfl_xor_sync(0xffffffffu, val, 8);
-                if (qp < 2 && active && row < p.rows / 2)
-                    epilogue.apply_pair(output, row, tok, val, peer);
+                const float peer_v  = __shfl_xor_sync(0xffffffffu, val, 8);
+                const float peer_eb = __shfl_xor_sync(0xffffffffu, e_bound, 8);
+                const bool pair_act = (qp < 2) && active && (row < p.rows / 2);
+                float out_v = 0.f, out_eb = 0.f;
+                if (pair_act) volta_swiglu_eval_err(val, e_bound, peer_v, peer_eb, out_v, out_eb);
+                const bool need_pair_fb = volta_frag_tok_needs_fb<true>(pair_act, out_v, out_eb);
+                unsigned row_fb_mask    = __ballot_sync(0xffffffffu, need_pair_fb);
+                float u_val             = peer_v;
+                if (__builtin_expect(row_fb_mask != 0u, false)) {
+                    while (row_fb_mask != 0u) {
+                        const int fb_lane  = __ffs(row_fb_mask) - 1;
+                        row_fb_mask &= row_fb_mask - 1u;
+                        const int fb_row   = __shfl_sync(0xffffffffu, row, fb_lane);
+                        const int fb_tok   = __shfl_sync(0xffffffffu, tok, fb_lane);
+                        const float ex_g   = volta_fallback_dot_f64(p, fb_row, fb_tok);
+                        const float ex_u   = volta_fallback_dot_f64(p, fb_row + p.rows / 2, fb_tok);
+                        if (lane == fb_lane) {
+                            val   = ex_g;
+                            u_val = ex_u;
+                        }
+                    }
+                }
+                if (pair_act) epilogue.apply_pair(output, row, tok, val, u_val);
             } else {
-                if (active) output.store(row, tok, epilogue.apply(row, tok, val));
+                float final_v  = val;
+                float final_eb = e_bound;
+                float addend   = 0.f;
+                if constexpr (volta_epilogue_has_addend_v<Epilogue>) {
+                    if (active) {
+                        addend   = volta_epilogue_addend(epilogue, row, tok);
+                        final_v  = val + addend;
+                        final_eb = e_bound + (2.0f * 5.9604645e-8f) * (fabsf(val) + fabsf(addend));
+                    }
+                }
+                const bool need_row_fb = volta_frag_tok_needs_fb<false>(active, final_v, final_eb);
+                unsigned row_fb_mask   = __ballot_sync(0xffffffffu, need_row_fb);
+                if (__builtin_expect(row_fb_mask != 0u, false)) {
+                    while (row_fb_mask != 0u) {
+                        const int fb_lane  = __ffs(row_fb_mask) - 1;
+                        row_fb_mask &= row_fb_mask - 1u;
+                        const int fb_row   = __shfl_sync(0xffffffffu, row, fb_lane);
+                        const int fb_tok   = __shfl_sync(0xffffffffu, tok, fb_lane);
+                        const double ex_a  = volta_epilogue_has_addend_v<Epilogue>
+                                                 ? static_cast<double>(volta_epilogue_addend(
+                                                       epilogue, fb_row, fb_tok))
+                                                 : 0.0;
+                        const float ex_val = volta_fallback_dot_f64(p, fb_row, fb_tok, ex_a);
+                        if (lane == fb_lane) final_v = ex_val;
+                    }
+                }
+                if (active) {
+                    if constexpr (volta_epilogue_has_addend_v<Epilogue>)
+                        output.store(row, tok, final_v);
+                    else
+                        output.store(row, tok, epilogue.apply(row, tok, final_v));
+                }
             }
         }
     }
@@ -271,8 +309,17 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                 for (int local = 0; local < 32; ++local) {
                     const int row = volta_qpn_row<false>(local, p.rows);
                     if (row >= p.rows) continue;
-                    const float value = volta_fallback_dot_f64(p, row, tok);
-                    if (lane == 0) output.store(row, tok, epilogue.apply(row, tok, value));
+                    const double ex_a = volta_epilogue_has_addend_v<Epilogue>
+                                            ? static_cast<double>(
+                                                  volta_epilogue_addend(epilogue, row, tok))
+                                            : 0.0;
+                    const float value = volta_fallback_dot_f64(p, row, tok, ex_a);
+                    if (lane == 0) {
+                        if constexpr (volta_epilogue_has_addend_v<Epilogue>)
+                            output.store(row, tok, value);
+                        else
+                            output.store(row, tok, epilogue.apply(row, tok, value));
+                    }
                 }
             }
         }
