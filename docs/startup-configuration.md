@@ -135,6 +135,7 @@ TP/attention-owner placement.
 | `media.cache_capacity` | `--media-cache-capacity` | Nonnegative bytes / `1GiB` | Retained prepared-media cache; zero disables retention |
 | `media.live_capacity` | `--media-live-capacity` | Positive bytes / `2GiB` | All live prepared patch payloads, including retained media counted once |
 | `media.preprocess_threads` | `--media-preprocess-threads` | 1..64 or `auto` / `auto` | CPU media preprocessing; auto uses at most 16 workers |
+| `media.max_vision_tokens` | `--max-vision-tokens` | 1..131072 / 32768 | Qwen aggregate merged Vision tokens per prompt, also bounded by `max_context`; each permitted token needs 12,288 bytes of `media.live_capacity` |
 
 Host context holds State, KV, paused snapshots and in-flight destinations. It excludes CPU expert
 weights, PLE, media and other process memory. Spark and Inkling2 use Device context and require

@@ -45,6 +45,7 @@ memory_budget = "1GiB" # Per-rank encoder activations and output window; exclude
 cache_capacity = "1GiB" # 0B disables the retained media cache.
 live_capacity = "2GiB" # Includes live patch payloads retained in the cache, counted once.
 preprocess_threads = "auto" # auto uses at most 16; explicit values: 1..64.
+max_vision_tokens = 32768 # Qwen merged Vision tokens per prompt: 1..131072.
 
 [generation]
 max_tokens = "default" # CLI: 128; serve: 8192. Also accepts a positive integer.
