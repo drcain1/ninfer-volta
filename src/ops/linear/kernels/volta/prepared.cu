@@ -305,6 +305,11 @@ bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t 
     return volta_cublas_gemm_tn_impl(a, b, c, c_type, m, n, k, alpha, stream);
 }
 
+bool volta_cublas_gemm_tn_beta(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
+                               int n, int k, float alpha, float beta, cudaStream_t stream) {
+    return volta_cublas_gemm_tn_impl(a, b, c, c_type, m, n, k, alpha, stream, -1, -1, beta);
+}
+
 void volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                          cudaStream_t stream) {
     const bool use_predecoded = x.ne[1] >= volta_cublas_min_tokens(w.n, w.k);

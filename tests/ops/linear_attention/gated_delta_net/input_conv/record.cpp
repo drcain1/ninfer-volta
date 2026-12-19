@@ -424,6 +424,175 @@ int run_v100_qpn_adversarial() {
             }
         }
     }
+
+    // Turn 4 P1 #1: early-token cancellation in RecordColumnPublish with zero conv taps
+    // (Tokens=4, valid=4; token 0 has x[0]=16, x[4]=2^-23, x[12]=-16, row_scale=2^23 -> record=1).
+    {
+        auto p1 = quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16,
+                                                          kTotalRows, kHidden, 9601U);
+        std::fill(p1.payload.begin(), p1.payload.begin() + std::size_t(kTotalRows) * kHidden,
+                  std::uint8_t(0));
+        for (int r = 0; r < kTotalRows; ++r) {
+            for (int k : {0, 4, 12}) p1.payload[std::size_t(r) * kHidden + k] = 0x38u; // 1.0
+            quantized_weight::detail::store_u16_le(p1.payload, p1.scale_plane_offset + 2 * r,
+                                                   f32_to_bf16(std::ldexp(1.0F, 23)));
+        }
+        DevicePackedWeight w1(std::move(p1), /*volta_packed=*/true);
+        const ops::ProjectionWeights proj1 = ops::SingleProjectionWeight{
+            w1.view(), ops::LinearPolicy::A16Only};
+        for (int batch : {1, 4}) {
+            constexpr int width = 4;
+            const int columns   = batch * width;
+            std::vector<float> x_host(std::size_t(columns) * kHidden, 0.0F);
+            for (int b = 0; b < batch; ++b) {
+                const std::size_t t0 = std::size_t(b * width + 0) * kHidden;
+                x_host[t0 + 0]       = 16.0F;
+                x_host[t0 + 4]       = std::ldexp(1.0F, -23);
+                x_host[t0 + 12]      = -16.0F;
+            }
+            std::vector<int> valid_host(batch, width);
+            std::vector<std::uint16_t> conv_bits(4 * kChannels, 0u); // ALL zero conv taps
+            std::vector<std::uint16_t> state_bits(std::size_t(kChannels) * 3 * 4, 0u);
+            auto dx     = to_device_bf16(x_host);
+            auto dconv  = to_device(conv_bits);
+            auto dstate = to_device(state_bits);
+            auto dvalid = to_device(valid_host);
+            const Tensor x_t(dx.span(), DType::BF16, {kHidden, width, batch});
+            const Tensor conv_t(dconv.span(), DType::BF16, {kChannels, 4});
+            const Tensor hist_t(dstate.span(), DType::BF16, {kChannels, 3, 4});
+            RecordStateFixture history(hist_t, 2);
+            std::vector<int> slots(batch, 0);
+            for (int b = 0; b < batch; ++b) slots[b] = b;
+            auto offsets = history.record_offsets(slots);
+            auto doff    = to_device(offsets);
+            const Tensor init_t(doff.span(), DType::I64, {batch});
+            const Tensor valid_t(dvalid.span(), DType::I32, {batch});
+            GuardedBf16Tensor query(kQkRows, columns), key(kQkRows, columns);
+            GuardedBf16Tensor value(kValueRows, columns), z(kValueRows, columns);
+            GuardedBf16Tensor record(kChannels, columns);
+            auto conv_record = record.tensor().view({kChannels, width, batch});
+            const ops::GdnConvOutputs outs{query.tensor().view({kQkRows, width, batch}),
+                                           key.tensor().view({kQkRows, width, batch}),
+                                           value.tensor().view({kValueRows, width, batch}),
+                                           z.tensor().view({kValueRows, width, batch})};
+            gdn_control::Fixture ctrl(gdn_control::Profile{32, kHidden}, gdn_control::Case{columns},
+                                      false);
+            DeviceBuffer empty_buf(context.device(), 256);
+            MemoryArena zero_workspace(empty_buf.span().subspan(0, 0));
+            ops::gdn_input_proj_conv_control(
+                x_t, proj1, conv_t, history.view(init_t), conv_record, valid_t, outs,
+                {ctrl.weights.prepared, ctrl.a_log_tensor, ctrl.dt_bias_tensor, ctrl.outputs},
+                zero_workspace, execution);
+            cuda_synchronize();
+
+            const auto rec = record.bits();
+            for (int b = 0; b < batch; ++b) {
+                const std::size_t col0 = std::size_t(b * width);
+                for (int r : {0, 1, 31, 4095, 8191}) {
+                    const float got = bf16_to_f32(rec[col0 * kChannels + r]);
+                    if (!std::isfinite(got) || std::fabs(got - 1.0F) > 1e-2F) {
+                        std::cerr << "v100 qpn early-record batch=" << batch << " b=" << b
+                                  << " r=" << r << " got=" << got << " expected=1.0\n";
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Turn 4 P1 #2 (2^52 + 4*0.25 conv cancellation against h2=2^52) +
+    // Turn 4 P1 #6 (rc > 32 genuinely inexact FP16 conversion residuals for racecheck coverage).
+    {
+        auto p2 = quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16,
+                                                          kTotalRows, kHidden, 9603U);
+        std::fill(p2.payload.begin(), p2.payload.begin() + std::size_t(kTotalRows) * kHidden,
+                  std::uint8_t(0));
+        for (int r = 0; r < kTotalRows; ++r) {
+            quantized_weight::detail::store_u16_le(p2.payload, p2.scale_plane_offset + 2 * r,
+                                                   f32_to_bf16(1.0F));
+        }
+        // Q row 0: unit weights at K={0, 16, 32, 64, 256}, unit scale -> exact proj = 2^52 + 1
+        for (int k : {0, 16, 32, 64, 256}) p2.payload[std::size_t(0) * kHidden + k] = 0x38u;
+        // Z row 0 (row 8192): 40 unit weights at K=0..39, scale = 2^31 -> exact proj = 40.0 on tok 1
+        const int z0 = kChannels + 0;
+        for (int k = 0; k < 40; ++k) p2.payload[std::size_t(z0) * kHidden + k] = 0x38u;
+        quantized_weight::detail::store_u16_le(p2.payload, p2.scale_plane_offset + 2 * z0,
+                                               f32_to_bf16(std::ldexp(1.0F, 31)));
+
+        DevicePackedWeight w2(std::move(p2), /*volta_packed=*/true);
+        const ops::ProjectionWeights proj2 = ops::SingleProjectionWeight{
+            w2.view(), ops::LinearPolicy::A16Only};
+        const float exp_silu1 = 1.0F / (1.0F + std::exp(-1.0F));
+        for (int batch : {1, 4}) {
+            constexpr int width = 4;
+            const int columns   = batch * width;
+            std::vector<float> x_host(std::size_t(columns) * kHidden, 0.0F);
+            const float huge52 = std::ldexp(1.0F, 52);
+            const float tiny31 = std::ldexp(1.0F, -31); // 2^-31 * 64 = 2^-25 < FP16 min subnormal
+            for (int b = 0; b < batch; ++b) {
+                const std::size_t t0 = std::size_t(b * width + 0) * kHidden;
+                for (int k : {0, 16, 32, 64}) x_host[t0 + k] = 0.25F;
+                x_host[t0 + 256] = huge52;
+                // Token 1: 40 genuinely inexact scaled64 FP16 conversion residuals (rc = 40 > 32).
+                const std::size_t t1 = std::size_t(b * width + 1) * kHidden;
+                for (int k = 0; k < 40; ++k) x_host[t1 + k] = tiny31;
+            }
+            std::vector<int> valid_host(batch, width);
+            std::vector<std::uint16_t> conv_bits(4 * kChannels, 0u);
+            conv_bits[2 * kChannels + 0] = f32_to_bf16(-1.0F); // w2 = -1 on Q ch 0
+            conv_bits[3 * kChannels + 0] = f32_to_bf16(1.0F);  // w3 = +1 on Q ch 0
+            std::vector<std::uint16_t> state_bits(std::size_t(kChannels) * 3 * 4, 0u);
+            for (int s = 0; s < 4; ++s)
+                state_bits[(std::size_t(s) * 3 + 2) * kChannels + 0] = f32_to_bf16(huge52);
+            auto dx     = to_device_bf16(x_host);
+            auto dconv  = to_device(conv_bits);
+            auto dstate = to_device(state_bits);
+            auto dvalid = to_device(valid_host);
+            const Tensor x_t(dx.span(), DType::BF16, {kHidden, width, batch});
+            const Tensor conv_t(dconv.span(), DType::BF16, {kChannels, 4});
+            const Tensor hist_t(dstate.span(), DType::BF16, {kChannels, 3, 4});
+            RecordStateFixture history(hist_t, 2);
+            std::vector<int> slots(batch, 0);
+            for (int b = 0; b < batch; ++b) slots[b] = b;
+            auto offsets = history.record_offsets(slots);
+            auto doff    = to_device(offsets);
+            const Tensor init_t(doff.span(), DType::I64, {batch});
+            const Tensor valid_t(dvalid.span(), DType::I32, {batch});
+            GuardedBf16Tensor query(kQkRows, columns), key(kQkRows, columns);
+            GuardedBf16Tensor value(kValueRows, columns), z(kValueRows, columns);
+            GuardedBf16Tensor record(kChannels, columns);
+            auto conv_record = record.tensor().view({kChannels, width, batch});
+            const ops::GdnConvOutputs outs{query.tensor().view({kQkRows, width, batch}),
+                                           key.tensor().view({kQkRows, width, batch}),
+                                           value.tensor().view({kValueRows, width, batch}),
+                                           z.tensor().view({kValueRows, width, batch})};
+            gdn_control::Fixture ctrl(gdn_control::Profile{32, kHidden}, gdn_control::Case{columns},
+                                      false);
+            DeviceBuffer empty_buf(context.device(), 256);
+            MemoryArena zero_workspace(empty_buf.span().subspan(0, 0));
+            ops::gdn_input_proj_conv_control(
+                x_t, proj2, conv_t, history.view(init_t), conv_record, valid_t, outs,
+                {ctrl.weights.prepared, ctrl.a_log_tensor, ctrl.dt_bias_tensor, ctrl.outputs},
+                zero_workspace, execution);
+            cuda_synchronize();
+
+            const auto qb = query.bits();
+            const auto zb = z.bits();
+            for (int b = 0; b < batch; ++b) {
+                const std::size_t col0 = std::size_t(b * width);
+                const float got_q0     = bf16_to_f32(qb[(col0 + 0) * kQkRows + 0]);
+                const float got_z0     = bf16_to_f32(zb[(col0 + 1) * kValueRows + 0]);
+                if (!std::isfinite(got_q0) || std::fabs(got_q0 - exp_silu1) > 1e-2F ||
+                    !std::isfinite(got_z0) || std::fabs(got_z0 - 40.0F) > 0.5F) {
+                    std::cerr << "v100 qpn dd-conv/rc>32 batch=" << batch << " b=" << b
+                              << " got_q0=" << got_q0 << " (exp " << exp_silu1
+                              << ") got_z0=" << got_z0 << " (exp 40.0)\n";
+                    ++failures;
+                }
+            }
+        }
+    }
     return failures;
 }
 #endif

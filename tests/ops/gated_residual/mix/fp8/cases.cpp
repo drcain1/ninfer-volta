@@ -354,7 +354,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     auto e         = cuda_environment().context.execution_view();
                     int failed     = 0;
                     for (bool final : {false, true}) {
-                        for (int m : {4, 16, 33, 1025}) {
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
                             f::Fixture fixture(w, m, final, A16Only);
                             fixture.upload(values, e.stream());
                             fixture.invoke(e);
@@ -435,7 +435,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     auto e         = cuda_environment().context.execution_view();
                     int failed     = 0;
                     for (bool final : {false, true}) {
-                        for (int m : {4, 16, 33, 1025}) {
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
                             f::Fixture fixture(w, m, final, A16Only);
                             fixture.upload(values, e.stream());
                             fixture.invoke(e);
@@ -496,7 +496,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     auto e         = cuda_environment().context.execution_view();
                     int failed     = 0;
                     for (bool final : {false, true}) {
-                        for (int m : {4, 16, 33, 1025}) {
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
                             f::Fixture fixture(w, m, final, A16Only);
                             fixture.upload(values, e.stream());
                             fixture.invoke(e);
@@ -513,6 +513,135 @@ void add_fp8_mix_cases(OpSuite& suite) {
                                 if (std::fabs(got_f0 - exp_f0) > 0.002F) {
                                     std::cerr << "HC aggregate-256-rank M=" << m << " col=" << c
                                               << " got=" << got_f0 << " expected=" << exp_f0 << '\n';
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
+            suite.add(
+                "block-mix/fp8/h2048/silu-bf16-rounding-cancellation",
+                [=] {
+                    // Turn 4 P1 #4 Counterexample: intermediate BF16 SiLU rounds down_0=1 and
+                    // down_1=1+2^-12 to the same BF16 word, cancelling under up={-448,+448}*16.
+                    // Exact FP64 oracle gives feature 0 ~= 0.208819 (not 0.125).
+                    f::Weights w(f::Pattern::Zero, width, rank);
+                    w.down.payload[std::size_t(0) * w.total + 0] = 0x48u; // 4.0 E4M3
+                    w.down.payload[std::size_t(1) * w.total + 0] = 0x48u; // 4.0 E4M3
+                    w.down.payload[std::size_t(1) * w.total + 1] = 0x48u; // 4.0 E4M3
+                    for (int r : {0, 1}) {
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                        for (int k : {0, 1})
+                            w.wd[std::size_t(r) * w.total + k] =
+                                quantized_weight::logical_weight_fp64(w.down, r, k);
+                    }
+                    w.up.payload[std::size_t(0) * rank + 0] = 0xfeu; // -448.0 E4M3
+                    w.up.payload[std::size_t(0) * rank + 1] = 0x7eu; // +448.0 E4M3
+                    quantized_weight::detail::store_u16_le(w.up.payload, w.up.scale_plane_offset,
+                                                           f32_to_bf16(16.F));
+                    for (int r : {0, 1})
+                        w.wu[std::size_t(0) * rank + r] =
+                            quantized_weight::logical_weight_fp64(w.up, 0, r);
+                    w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                    w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+
+                    std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                    for (int tok = 0; tok < f::Catalog; ++tok) {
+                        values[std::size_t(tok) * w.total + 0] = 1.F;
+                        values[std::size_t(tok) * w.total + 1] = std::ldexp(1.F, -12);
+                    }
+                    const auto ref = f::reference(w, values);
+                    auto e         = cuda_environment().context.execution_view();
+                    int failed     = 0;
+                    for (bool final : {false, true}) {
+                        for (int m : {1, 2, 4, 8, 16, 33, 257, 1025}) {
+                            f::Fixture fixture(w, m, final, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            failed += fixture.check(
+                                values, ref,
+                                std::string(final ? "Final" : "Block") +
+                                    " FP8 HC h2048 silu-bf16-rounding M=" + std::to_string(m));
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got_f0 = actual[std::size_t(c) * width + 0];
+                                const float exp_f0 =
+                                    float(ref.output[std::size_t(c % f::Catalog) * width + 0]);
+                                if (std::fabs(got_f0 - exp_f0) > 0.002F) {
+                                    std::cerr << "HC silu-bf16-rounding M=" << m << " col=" << c
+                                              << " got=" << got_f0 << " expected=" << exp_f0
+                                              << '\n';
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
+            suite.add(
+                "block-mix/fp8/h2048/up-hmma-cancellation",
+                [=] {
+                    // Turn 4 P1 #5 Counterexample: u={2^32, 64, 2^32} at ranks {0,4,8},
+                    // up row 0 weights={+1,+1,-1} with scale=1/64 -> exact logit=1,
+                    // feature 0 ~= 0.182765 (not 0.125 from unguarded HMMA accumulation loss).
+                    f::Weights w(f::Pattern::Zero, width, rank);
+                    const std::pair<int, float> dn_spec[] = {
+                        {0, std::ldexp(1.F, 32)},
+                        {4, 64.F},
+                        {8, std::ldexp(1.F, 32)},
+                    };
+                    for (auto [r, sc] : dn_spec) {
+                        w.down.payload[std::size_t(r) * w.total + 0] = 0x48u; // 4.0 E4M3
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2 * r, f32_to_bf16(sc));
+                        w.wd[std::size_t(r) * w.total + 0] =
+                            quantized_weight::logical_weight_fp64(w.down, r, 0);
+                    }
+                    w.up.payload[std::size_t(0) * rank + 0] = 0x38u; // +1.0 E4M3
+                    w.up.payload[std::size_t(0) * rank + 4] = 0x38u; // +1.0 E4M3
+                    w.up.payload[std::size_t(0) * rank + 8] = 0xb8u; // -1.0 E4M3
+                    quantized_weight::detail::store_u16_le(w.up.payload, w.up.scale_plane_offset,
+                                                           f32_to_bf16(1.F / 64.F));
+                    for (int r : {0, 4, 8})
+                        w.wu[std::size_t(0) * rank + r] =
+                            quantized_weight::logical_weight_fp64(w.up, 0, r);
+                    w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                    w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+
+                    std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                    for (int tok = 0; tok < f::Catalog; ++tok)
+                        values[std::size_t(tok) * w.total + 0] = 1.F;
+                    const auto ref = f::reference(w, values);
+                    auto e         = cuda_environment().context.execution_view();
+                    int failed     = 0;
+                    for (bool final : {false, true}) {
+                        for (int m : {1, 2, 4, 8, 16, 33, 257, 1025}) {
+                            f::Fixture fixture(w, m, final, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            failed += fixture.check(
+                                values, ref,
+                                std::string(final ? "Final" : "Block") +
+                                    " FP8 HC h2048 up-hmma-cancellation M=" + std::to_string(m));
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got_f0 = actual[std::size_t(c) * width + 0];
+                                const float exp_f0 =
+                                    float(ref.output[std::size_t(c % f::Catalog) * width + 0]);
+                                if (std::fabs(got_f0 - exp_f0) > 0.002F) {
+                                    std::cerr << "HC up-hmma-cancellation M=" << m << " col=" << c
+                                              << " got=" << got_f0 << " expected=" << exp_f0
+                                              << '\n';
                                     ++failed;
                                     break;
                                 }

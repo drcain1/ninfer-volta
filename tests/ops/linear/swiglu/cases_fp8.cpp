@@ -1,12 +1,18 @@
 #include "core/platform.h"
-#include "core/platform.h"
 #include "core/weight.h"
+#include "cuda_fixture.h"
+#include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/volta_fused.h"
 #include "ops/linear/swiglu/runner.h"
 #include "ops/linear_common.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
 #include <array>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <vector>
 
 namespace {
 ninfer::test::quantized_weight::PackedWeight make_negative_gate_weight() {
@@ -37,6 +43,97 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
     add_profile(suite,
                 {QType::NVFP4, 34816, 5120, 17408, 9183U, ops::LinearPolicy::A16Only, 0.f, true},
                 std::array{1, 5, 16, 32, 65, 127}, std::array{5, 65});
+    // Turn 4 P1 #3: negative-gate SiLU underflow * large up (g=-104, u=2^127 -> -1.20564e-5;
+    // g=-90, u=2^128 -> -25.0945 not NaN; g=-89, u=1 -> -1.9825e-37) across packed/unpacked paths.
+    suite.add(
+        linear_suite::Case{"fp8/34816x5120/volta-swiglu-adversarial", "fp8", 34816, 5120, 64,
+                           linear_suite::policy_bit(ops::LinearPolicy::A16Only),
+                           linear_suite::Execution::Eager},
+        [] {
+            using namespace ninfer;
+            namespace qw       = test::quantized_weight;
+            constexpr int rows = 34816, k = 5120, half = rows / 2;
+            struct SubCase {
+                const char* name;
+                float gate_scale;
+                float up_scale;
+                float x1;
+                double expected;
+            };
+            const auto silu64 = [](double g) {
+                const double e = std::exp(g);
+                return (g * e) / (1.0 + e);
+            };
+            const SubCase subcases[] = {
+                {"g=-104,u=2^127", 104.0F, std::ldexp(1.0F, 125), 4.0F,
+                 silu64(-104.0) * std::ldexp(1.0, 127)},
+                {"g=-90,u=2^128", 90.0F, std::ldexp(1.0F, 126), 4.0F,
+                 silu64(-90.0) * std::ldexp(1.0, 128)},
+                {"g=-89,u=1", 89.0F, 1.0F, 1.0F, silu64(-89.0) * 1.0},
+            };
+            auto& env       = test::cuda_environment();
+            const auto exec = env.context.execution_view();
+            int failures    = 0;
+            for (const auto& sc : subcases) {
+                auto packed = qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, rows, k, 9611U);
+                std::fill(packed.payload.begin(), packed.payload.end(), std::uint8_t(0));
+                for (int r = 0; r < half; ++r) {
+                    packed.payload[std::size_t(r) * k + 0]        = 0xb8u; // -1.0 E4M3
+                    packed.payload[std::size_t(r + half) * k + 1] = 0x38u; // +1.0 E4M3
+                    qw::detail::store_u16_le(packed.payload, packed.scale_plane_offset + 2 * r,
+                                             test::f32_to_bf16(sc.gate_scale));
+                    qw::detail::store_u16_le(packed.payload,
+                                             packed.scale_plane_offset + 2 * (r + half),
+                                             test::f32_to_bf16(sc.up_scale));
+                }
+                for (bool prepack : {true, false}) {
+                    DeviceBuffer dw(env.context.device(), packed.payload.size());
+                    dw.copy_from_host(packed.payload.data(), packed.payload.size());
+                    Weight w = packed.device_weight(dw.span());
+                    if (prepack) {
+                        ops::volta_prepack_fp8_qpn(w, exec);
+                        test::cuda_synchronize(exec.stream());
+                    }
+                    for (int T : {5, 17, 64}) {
+                        std::vector<std::uint16_t> hx(std::size_t(T) * k, test::f32_to_bf16(0.0F));
+                        for (int t = 0; t < T; ++t) {
+                            hx[std::size_t(t) * k + 0] = test::f32_to_bf16(1.0F);
+                            hx[std::size_t(t) * k + 1] = test::f32_to_bf16(sc.x1);
+                        }
+                        const std::size_t ws = ops::linear_swiglu_workspace_capacity_bytes(
+                            QType::FP8_E4M3FN_ROW_BF16, rows, k, ops::LinearPolicy::A16Only, T, T);
+                        DeviceBuffer dx(env.context.device(), hx.size() * 2);
+                        DeviceBuffer dout(env.context.device(), std::size_t(half) * T * 2);
+                        DeviceBuffer dws(env.context.device(), std::max<std::size_t>(256, ws));
+                        dx.copy_from_host(hx.data(), dx.size());
+                        Tensor tx(dx.span(), DType::BF16, {k, T});
+                        Tensor tout(dout.span(), DType::BF16, {half, T});
+                        MemoryArena arena(dws.span());
+                        ops::linear_swiglu(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                        test::cuda_synchronize(exec.stream());
+
+                        std::vector<std::uint16_t> got(std::size_t(half) * T);
+                        CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(),
+                                              cudaMemcpyDeviceToHost));
+                        const float exp_f =
+                            test::bf16_to_f32(test::f32_to_bf16(static_cast<float>(sc.expected)));
+                        const float tol = std::fabs(exp_f) * (1.0F / 64.0F);
+                        for (int idx = 0; idx < half * T; ++idx) {
+                            const float gv = test::bf16_to_f32(got[idx]);
+                            if (!std::isfinite(gv) || std::fabs(gv - exp_f) > tol) {
+                                std::cerr << "volta swiglu " << sc.name
+                                          << " prepack=" << prepack << " T=" << T
+                                          << " idx=" << idx << " got=" << gv
+                                          << " expected=" << exp_f << '\n';
+                                ++failures;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return failures;
+        });
 #endif
 
     constexpr std::array kA16Cases{1,  2,  4,  5,  8,  9,  16,  17,  24,  25,

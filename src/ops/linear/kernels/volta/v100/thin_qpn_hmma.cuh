@@ -210,7 +210,8 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                 if constexpr (UsePrepared) {
                     const auto& pt      = prepared.tiles[tok];
                     const float inv     = volta_inverse_scale(pt.scale);
-                    if (__builtin_expect(pt.residuals.count != 0u, false)) {
+                    const bool dense_r  = (pt.residuals.count == 0xffffffffu);
+                    if (__builtin_expect(!dense_r && pt.residuals.count != 0u, false)) {
                         double v = (static_cast<double>(acc[tile][i]) * 256.0) *
                                    static_cast<double>(inv);
                         v   = volta_correct_f64(p, row, 0, v, pt.residuals);
@@ -219,12 +220,15 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                         val = volta_apply_scales_safe_256(acc[tile][i], inv, wf[ri]);
                     }
                     // Proven Higham HMMA.884 bound summed over every k=4 MMA step:
-                    // |s_K - exact| <= 2*u * (sum_m |s_m| + W_max * ||x||_1).
+                    // |s_K - exact| <= 2*u * (sum_m |s_m| + W_max * ||x||_1) + W_max * ||x_res||_1.
                     const float abs_sum_out =
                         fabsf(volta_apply_scales_safe_256(abs_acc_sum[tile][i], inv, wf[ri]));
+                    const float res_eb =
+                        dense_r ? ((kWeightMax * fabsf(wf[ri])) * pt.residuals.value[1]) : 0.0f;
                     e_bound = kErrTwoU * (abs_sum_out +
                                           (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt) +
-                                          fabsf(val));
+                                          fabsf(val)) +
+                              res_eb;
                 } else {
                     val     = volta_apply_scales_safe(acc[tile][i], 256.f, wf[ri]);
                     e_bound = isfinite(val) ? 0.f : __uint_as_float(0x7f800000u);
@@ -239,21 +243,31 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                 const bool need_pair_fb = volta_frag_tok_needs_fb<true>(pair_act, out_v, out_eb);
                 unsigned row_fb_mask    = __ballot_sync(0xffffffffu, need_pair_fb);
                 float u_val             = peer_v;
+                float fused_v           = out_v;
                 if (__builtin_expect(row_fb_mask != 0u, false)) {
                     while (row_fb_mask != 0u) {
-                        const int fb_lane  = __ffs(row_fb_mask) - 1;
+                        const int fb_lane = __ffs(row_fb_mask) - 1;
                         row_fb_mask &= row_fb_mask - 1u;
                         const int fb_row   = __shfl_sync(0xffffffffu, row, fb_lane);
                         const int fb_tok   = __shfl_sync(0xffffffffu, tok, fb_lane);
-                        const float ex_g   = volta_fallback_dot_f64(p, fb_row, fb_tok);
-                        const float ex_u   = volta_fallback_dot_f64(p, fb_row + p.rows / 2, fb_tok);
+                        const double ex_g  = volta_fallback_dot_f64_raw(p, fb_row, fb_tok);
+                        const double ex_u  = volta_fallback_dot_f64_raw(p, fb_row + p.rows / 2, fb_tok);
                         if (lane == fb_lane) {
-                            val   = ex_g;
-                            u_val = ex_u;
+                            if constexpr (std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
+                                fused_v = volta_swiglu_f64_to_f32(ex_g, ex_u);
+                            } else {
+                                val   = static_cast<float>(ex_g);
+                                u_val = static_cast<float>(ex_u);
+                            }
                         }
                     }
                 }
-                if (pair_act) epilogue.apply_pair(output, row, tok, val, u_val);
+                if (pair_act) {
+                    if constexpr (std::is_same_v<Epilogue, SwiGluPairEpilogue>)
+                        output.store(row, tok, fused_v);
+                    else
+                        epilogue.apply_pair(output, row, tok, val, u_val);
+                }
             } else {
                 float final_v  = val;
                 float final_eb = e_bound;
@@ -301,9 +315,9 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                     const int g_row = volta_qpn_row<true>(local, p.rows);
                     const int u_row = volta_qpn_row<true>(local + 16, p.rows);
                     if (g_row >= p.rows / 2) continue;
-                    const float gv = volta_fallback_dot_f64(p, g_row, tok);
-                    const float uv = volta_fallback_dot_f64(p, u_row, tok);
-                    if (lane == 0) epilogue.apply_pair(output, g_row, tok, gv, uv);
+                    const double gv = volta_fallback_dot_f64_raw(p, g_row, tok);
+                    const double uv = volta_fallback_dot_f64_raw(p, u_row, tok);
+                    if (lane == 0) volta_apply_pair_f64(epilogue, output, g_row, tok, gv, uv);
                 }
             } else {
                 for (int local = 0; local < 32; ++local) {

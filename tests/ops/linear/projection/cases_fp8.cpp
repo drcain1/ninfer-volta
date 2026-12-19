@@ -706,7 +706,7 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                 ops::volta_prepack_fp8_qpn(bw, exec);
                 ninfer::test::cuda_synchronize(exec.stream());
 
-                for (int BT : {17, 33}) {
+                for (int BT : {5, 17, 33}) {
                     std::vector<std::uint16_t> bhx(std::size_t(BT) * BK,
                                                    ninfer::test::f32_to_bf16(0.0F));
                     for (int t = 0; t < BT; ++t) {
@@ -742,6 +742,69 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                             std::cerr << "volta thin_qpn surviving-delta T=" << BT
                                       << " idx=" << idx << " got=" << gv << " expected=" << exp_b
                                       << '\n';
+                            ++failures;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Turn 4 P2 #8: packed large-row generic volta_prepared_qpn cancellation
+            // (248320x2048, T=5 -> exceeds 131072 direct-QPN cap, dispatches packed prepared_qpn).
+            {
+                constexpr int LN = 248320;
+                constexpr int LK = 2048;
+                constexpr int LT = 5;
+                auto lpacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, LN, LK, 9621U);
+                std::fill(lpacked.payload.begin(),
+                          lpacked.payload.begin() + std::size_t(LN) * LK, std::uint8_t(0));
+                const int check_rows[] = {0, 17, 31, 32768, 131072, 248319};
+                for (int r : check_rows) {
+                    for (int k : {0, 16, 32}) lpacked.payload[std::size_t(r) * LK + k] = 0x38u;
+                }
+                for (int r = 0; r < LN; ++r) {
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        lpacked.payload, lpacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(1.0F));
+                }
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer ldw(env.context.device(), lpacked.payload.size());
+                ldw.copy_from_host(lpacked.payload.data(), lpacked.payload.size());
+                Weight lw = lpacked.device_weight(ldw.span());
+                ops::volta_prepack_fp8_qpn(lw, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> lhx(std::size_t(LT) * LK,
+                                               ninfer::test::f32_to_bf16(0.0F));
+                for (int t = 0; t < LT; ++t) {
+                    lhx[std::size_t(t) * LK + 0]  = ninfer::test::f32_to_bf16(std::ldexp(1.0F, 26));
+                    lhx[std::size_t(t) * LK + 16] = ninfer::test::f32_to_bf16(1.0F);
+                    lhx[std::size_t(t) * LK + 32] = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 26));
+                }
+                const std::size_t lws = ops::linear_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, LN, LK, ops::LinearPolicy::A16Only, LT, LT);
+                DeviceBuffer ldx(env.context.device(), lhx.size() * 2);
+                DeviceBuffer ldout(env.context.device(), std::size_t(LN) * LT * 2);
+                DeviceBuffer ldws(env.context.device(), std::max<std::size_t>(256, lws));
+                ldx.copy_from_host(lhx.data(), ldx.size());
+                Tensor ltx(ldx.span(), DType::BF16, {LK, LT});
+                Tensor ltout(ldout.span(), DType::BF16, {LN, LT});
+                MemoryArena larena(ldws.span());
+                ops::linear(ltx, lw, ltout, ops::LinearPolicy::A16Only, larena, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> lgot(std::size_t(LN) * LT);
+                CUDA_CHECK(cudaMemcpy(lgot.data(), ldout.data(), ldout.size(),
+                                      cudaMemcpyDeviceToHost));
+                for (int t = 0; t < LT; ++t) {
+                    for (int r : check_rows) {
+                        const float gv =
+                            ninfer::test::bf16_to_f32(lgot[std::size_t(t) * LN + r]);
+                        if (!std::isfinite(gv) || std::fabs(gv - 1.0F) > 1e-2F) {
+                            std::cerr << "volta packed prepared_qpn 248320x2048 T=5 t=" << t
+                                      << " r=" << r << " got=" << gv << " expected=1.0\n";
                             ++failures;
                             break;
                         }

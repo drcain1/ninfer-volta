@@ -496,6 +496,110 @@ void add_combine_mix_cases(OpSuite& suite) {
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
+        "combine-norm-mix/fp8/silu-bf16-rounding-cancellation",
+        [] {
+            // Turn 4 P1 #4 Counterexample through fused combine-norm + hc_up_hmma_fused / small / prefill.
+            mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
+            weights.down.payload[std::size_t(0) * 8192 + 0] = 0x48u; // 4.0
+            weights.down.payload[std::size_t(1) * 8192 + 0] = 0x48u; // 4.0
+            weights.down.payload[std::size_t(1) * 8192 + 1] = 0x48u; // 4.0
+            for (int r : {0, 1}) {
+                quantized_weight::detail::store_u16_le(
+                    weights.down.payload, weights.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                for (int k : {0, 1})
+                    weights.wd[std::size_t(r) * 8192 + k] =
+                        quantized_weight::logical_weight_fp64(weights.down, r, k);
+            }
+            weights.up.payload[std::size_t(0) * 256 + 0] = 0xfeu; // -448.0
+            weights.up.payload[std::size_t(0) * 256 + 1] = 0x7eu; // +448.0
+            quantized_weight::detail::store_u16_le(weights.up.payload,
+                                                   weights.up.scale_plane_offset,
+                                                   f32_to_bf16(16.F));
+            for (int r : {0, 1})
+                weights.wu[std::size_t(0) * 256 + r] =
+                    quantized_weight::logical_weight_fp64(weights.up, 0, r);
+            weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
+            weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
+
+            hc::Fixture catalog(Form::CombineNorm, Catalog, false, 2048);
+            catalog.set(hc::Pattern::Zero);
+            catalog.epsilon = 1e-12F;
+            for (int c = 0; c < Catalog; ++c) {
+                const std::size_t sbase = (std::size_t(c) * 4 + 0) * 2048;
+                // Stream 0: h[0]=1, h[1]=2^-12, h[2..2047]=1 -> RMS=1.0 -> z_norm[0]=1, z_norm[1]=2^-12.
+                catalog.h[sbase + 0] = 1.F;
+                catalog.h[sbase + 1] = std::ldexp(1.F, -12);
+                for (int d = 2; d < 2048; ++d) catalog.h[sbase + d] = 1.F;
+            }
+            std::fill(catalog.weight.begin(), catalog.weight.end(), 0.F);
+            catalog.upload(cuda_environment().context.execution_view().stream());
+            const auto norm = reference(catalog);
+            const auto ref  = mix::fp8::reference(weights, normalized_words(norm));
+            if (std::fabs(ref.output[0] - 0.208819) > 0.002) {
+                std::cerr << "combine-norm-mix silu-bf16-rounding ref sanity failed: ref[0]="
+                          << ref.output[0] << '\n';
+                return 1;
+            }
+            int failed = 0;
+            for (int m : {1, 2, 4, 8, 16, 33, 1025})
+                failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only},
+                                   /*exact_output=*/true);
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
+        "combine-norm-mix/fp8/up-hmma-cancellation",
+        [] {
+            // Turn 4 P1 #5 Counterexample through fused combine-norm + hc_up_hmma_fused / small / prefill.
+            mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
+            const std::pair<int, float> dn_spec[] = {
+                {0, std::ldexp(1.F, 32)},
+                {4, 64.F},
+                {8, std::ldexp(1.F, 32)},
+            };
+            for (auto [r, sc] : dn_spec) {
+                weights.down.payload[std::size_t(r) * 8192 + 0] = 0x48u; // 4.0
+                quantized_weight::detail::store_u16_le(
+                    weights.down.payload, weights.down.scale_plane_offset + 2 * r, f32_to_bf16(sc));
+                weights.wd[std::size_t(r) * 8192 + 0] =
+                    quantized_weight::logical_weight_fp64(weights.down, r, 0);
+            }
+            weights.up.payload[std::size_t(0) * 256 + 0] = 0x38u; // +1.0
+            weights.up.payload[std::size_t(0) * 256 + 4] = 0x38u; // +1.0
+            weights.up.payload[std::size_t(0) * 256 + 8] = 0xb8u; // -1.0
+            quantized_weight::detail::store_u16_le(weights.up.payload,
+                                                   weights.up.scale_plane_offset,
+                                                   f32_to_bf16(1.F / 64.F));
+            for (int r : {0, 4, 8})
+                weights.wu[std::size_t(0) * 256 + r] =
+                    quantized_weight::logical_weight_fp64(weights.up, 0, r);
+            weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
+            weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
+
+            hc::Fixture catalog(Form::CombineNorm, Catalog, false, 2048);
+            catalog.set(hc::Pattern::Zero);
+            catalog.epsilon = 1e-12F;
+            for (int c = 0; c < Catalog; ++c) {
+                const std::size_t sbase = (std::size_t(c) * 4 + 0) * 2048;
+                for (int d = 0; d < 2048; ++d) catalog.h[sbase + d] = 1.F;
+            }
+            std::fill(catalog.weight.begin(), catalog.weight.end(), 0.F);
+            catalog.upload(cuda_environment().context.execution_view().stream());
+            const auto norm = reference(catalog);
+            const auto ref  = mix::fp8::reference(weights, normalized_words(norm));
+            if (std::fabs(ref.output[0] - 0.182765) > 0.002) {
+                std::cerr << "combine-norm-mix up-hmma-cancellation ref sanity failed: ref[0]="
+                          << ref.output[0] << '\n';
+                return 1;
+            }
+            int failed = 0;
+            for (int m : {1, 2, 4, 8, 16, 33, 1025})
+                failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only},
+                                   /*exact_output=*/true);
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
     for (bool final : {false, true}) {
         suite.add(final ? "combine-norm-mix/bf16/unit-final/alias" : "combine-norm-mix/bf16/alias",
                   [=] {
