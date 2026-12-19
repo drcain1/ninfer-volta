@@ -214,7 +214,8 @@ qwen::Frontend create_frontend(const ModelDefinition& definition, const EngineOp
                                 .max_context              = o.max_context,
                                 .media_cache_bytes        = o.media_cache_bytes,
                                 .media_live_bytes         = o.media_live_bytes,
-                                .media_preprocess_threads = o.media_preprocess_threads},
+                                .media_preprocess_threads = o.media_preprocess_threads,
+                                .max_vision_tokens        = o.max_vision_tokens},
                                qwen::default_sampling_defaults(definition.resources()));
 }
 

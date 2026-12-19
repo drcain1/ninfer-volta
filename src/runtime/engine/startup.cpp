@@ -42,6 +42,9 @@ void validate_options(const EngineOptions& options) {
     if (options.media_preprocess_threads > 64) {
         throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
     }
+    if (options.max_vision_tokens == 0 || options.max_vision_tokens > kMaximumPromptVisionTokens) {
+        throw std::invalid_argument("Engine max_vision_tokens must be in [1,131072]");
+    }
 }
 
 } // namespace

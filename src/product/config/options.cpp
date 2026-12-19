@@ -463,6 +463,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::MediaThreads:
             engine.media_preprocess_threads = u32();
             break;
+        case Field::MaxVisionTokens:
+            engine.max_vision_tokens = u32();
+            break;
         case Field::MaxTokens:
             generation.max_tokens = u32();
             break;

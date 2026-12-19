@@ -206,6 +206,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             else
                 value = std::uint64_t{e.media_preprocess_threads};
             break;
+        case Field::MaxVisionTokens:
+            value = std::uint64_t{e.max_vision_tokens};
+            break;
         case Field::MaxTokens:
             value = std::uint64_t{g.max_tokens};
             break;

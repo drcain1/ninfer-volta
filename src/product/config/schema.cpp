@@ -87,6 +87,8 @@ constexpr FieldSpec kFields[] = {
      ConfigurationUnit::Bytes},
     {Field::MediaThreads, "media.preprocess_threads", "--media-preprocess-threads", "", "N|auto",
      "Explicit workers: 1..64; auto: at most 16."},
+    {Field::MaxVisionTokens, "media.max_vision_tokens", "--max-vision-tokens", "", "N",
+     "Aggregate Qwen Vision tokens per prompt (32768); 1..131072."},
     {Field::MaxTokens, "generation.max_tokens", "--max-tokens", "", "N|default",
      "Output budget; CLI 128, serve request default 8192."},
     {Field::Thinking, "generation.thinking", "--thinking", "--no-thinking", "",
@@ -378,6 +380,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::MediaThreads:
         if (is("auto")) return DefaultValue{};
         return integer(value, command_line, 1, 64);
+    case Field::MaxVisionTokens:
+        return integer(value, command_line, 1, kMaximumPromptVisionTokens);
     case Field::HostCapacity:
     case Field::MediaCache:
     case Field::MemoryHeadroom:
