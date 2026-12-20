@@ -255,7 +255,7 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                     if ((threadIdx.x & 31) == 0)
                         volta_apply_pair_f64(epilogue, output, r, token, val_d, up_d);
                 } else if ((threadIdx.x & 31) == 0) {
-                    const float value = static_cast<float>(val_d);
+                    const float value = volta_f64_to_f32_ro(val_d);
                     if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                         output.store(r, token, value);
                     else
@@ -393,7 +393,7 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                         if ((threadIdx.x & 31) == 0)
                             volta_apply_pair_f64(epilogue, output, fb_row, token, val_d, up_d);
                     } else if ((threadIdx.x & 31) == 0) {
-                        const float value = static_cast<float>(val_d);
+                        const float value = volta_f64_to_f32_ro(val_d);
                         if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                             output.store(fb_row, token, value);
                         else
@@ -430,7 +430,7 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared,
                 if (threadIdx.x % 32 == 0)
                     volta_apply_pair_f64(epilogue, output, row, token, val_d, up_d);
             } else if (threadIdx.x % 32 == 0) {
-                const float value = static_cast<float>(val_d);
+                const float value = volta_f64_to_f32_ro(val_d);
                 if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                     output.store(row, token, value);
                 else
@@ -522,7 +522,7 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared,
                     if ((threadIdx.x & 31) == 0)
                         volta_apply_pair_f64(epilogue, output, fb_row, token, val_d, up_d);
                 } else if ((threadIdx.x & 31) == 0) {
-                    const float exact = static_cast<float>(val_d);
+                    const float exact = volta_f64_to_f32_ro(val_d);
                     if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                         output.store(fb_row, token, exact);
                     else

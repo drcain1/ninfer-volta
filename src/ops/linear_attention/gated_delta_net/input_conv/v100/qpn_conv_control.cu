@@ -140,10 +140,12 @@ __device__ __forceinline__ void gdn_warp_dd_sum(double& hi, double& lo) {
     }
 }
 
-// Cold-path exact 32-bin double-double BF16*BF16 + extra_add dot over kInputRows=2048 for GDN control.
+// Cold-path exact 32-bin double-double BF16*BF16 + extra_add (+ optional extra_add2) dot over
+// kInputRows=2048 for GDN control (supports folding both dt_bias and a_log into unified bins).
 __device__ __forceinline__ double gdn_exact_bf16_dot_f64(const __nv_bfloat16* __restrict__ wrow,
                                                          const __nv_bfloat16* __restrict__ xt,
-                                                         double extra_add) {
+                                                         double extra_add,
+                                                         double extra_add2 = 0.0) {
     const int lane     = threadIdx.x & 31;
     unsigned lane_bins = 0u;
     unsigned nf_flags  = 0u;
@@ -152,6 +154,10 @@ __device__ __forceinline__ double gdn_exact_bf16_dot_f64(const __nv_bfloat16* __
             nf_flags |= isnan(extra_add) ? 1u : (extra_add > 0.0 ? 2u : 4u);
         else if (extra_add != 0.0)
             lane_bins |= (1u << volta_exp_bin_f64(extra_add));
+        if (!isfinite(extra_add2))
+            nf_flags |= isnan(extra_add2) ? 1u : (extra_add2 > 0.0 ? 2u : 4u);
+        else if (extra_add2 != 0.0)
+            lane_bins |= (1u << volta_exp_bin_f64(extra_add2));
     }
 #pragma unroll 1
     for (int vec = lane; vec < kInputRows / 8; vec += 32) {
@@ -190,8 +196,12 @@ __device__ __forceinline__ double gdn_exact_bf16_dot_f64(const __nv_bfloat16* __
         const int b = 31 - __clz(used_bins);
         used_bins &= ~(1u << b);
         double bhi = 0.0, blo = 0.0;
-        if (lane == 0 && extra_add != 0.0 && volta_exp_bin_f64(extra_add) == b)
-            volta_dd_add(bhi, blo, extra_add);
+        if (lane == 0) {
+            if (extra_add != 0.0 && volta_exp_bin_f64(extra_add) == b)
+                volta_dd_add(bhi, blo, extra_add);
+            if (extra_add2 != 0.0 && volta_exp_bin_f64(extra_add2) == b)
+                volta_dd_add(bhi, blo, extra_add2);
+        }
 #pragma unroll 1
         for (int vec = lane; vec < kInputRows / 8; vec += 32) {
             const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wrow + vec * 8));
@@ -213,6 +223,56 @@ __device__ __forceinline__ double gdn_exact_bf16_dot_f64(const __nv_bfloat16* __
         if (blo != 0.0) volta_dd_add(hi, lo, blo);
     }
     return hi + lo;
+}
+
+// Warp-uniform exact control-dot + stable beta / g evaluation using a SINGLE inlined
+// gdn_exact_bf16_dot_f64 call site (keeps REG <= 128, STACK:0, LOCAL:0 across all Tokens=1..8).
+__device__ __forceinline__ float gdn_eval_ctrl_warp_f64(const __nv_bfloat16* __restrict__ wrow,
+                                                        const __nv_bfloat16* __restrict__ xt,
+                                                        double bias, double a_log, double c_v,
+                                                        double c_a, bool is_b) {
+    double val         = c_v + bias;
+    const double tot_a = c_a + fabs(bias);
+    bool folded_alog   = false;
+#pragma unroll 1
+    for (int pass = 0; pass < 2; ++pass) {
+        const double tol = 1.0e-8 * (val > 1.0 ? val : 1.0);
+        bool need_exact =
+            (pass == 0) &&
+            (!isfinite(val) || !isfinite(tot_a) || (tot_a > 0.0 && 1.0e-12 * tot_a > tol));
+        bool want_fold = false;
+        if (!is_b && !need_exact && !folded_alog && val < -40.0 && isfinite(val) && isfinite(a_log)) {
+            const double exp_arg = a_log + val;
+            const double abs_tot = tot_a + fabs(a_log);
+            if (!isfinite(exp_arg) || !isfinite(abs_tot) ||
+                (abs_tot > 0.0 && 1.0e-12 * abs_tot > 1.0e-8 * fmax(1.0, fabs(exp_arg)))) {
+                need_exact = true;
+                want_fold  = true;
+            }
+        }
+        if (__builtin_expect(!need_exact, true)) break;
+        val         = gdn_exact_bf16_dot_f64(wrow, xt, bias, want_fold ? a_log : 0.0);
+        folded_alog = want_fold;
+        if (folded_alog) break;
+    }
+    if (is_b) {
+        const double s =
+            val >= 0.0 ? (1.0 / (1.0 + exp(-val))) : (exp(val) / (1.0 + exp(val)));
+        return static_cast<float>(s);
+    }
+    if (isnan(a_log) || isnan(val)) return __uint_as_float(0x7fc00000u);
+    if (folded_alog) return static_cast<float>(-exp(val));
+    if (val < -40.0) {
+        if (!isfinite(val)) return isfinite(a_log) ? -0.0f : static_cast<float>(-exp(a_log) * 0.0);
+        if (!isfinite(a_log)) return a_log > 0.0 ? -__uint_as_float(0x7f800000u) : -0.0f;
+        return static_cast<float>(-exp(a_log + val));
+    }
+    const double sp = val > 35.0 ? val : log1p(exp(val));
+    if (__builtin_expect(fabs(a_log) > 700.0 && sp > 0.0 && isfinite(sp) && isfinite(a_log),
+                         false)) {
+        return static_cast<float>(-exp(a_log + log(sp)));
+    }
+    return static_cast<float>(-exp(a_log) * sp);
 }
 
 // Cold-path exact 32-bin (26-bit/bin covering [-416, +415]) full 4-tap convolution accumulator.
@@ -466,16 +526,16 @@ __device__ __forceinline__ void gdn_store_conv_f64(VoltaPackedFp8 p_loc,
                     const double s_lo = volta_silu_f64(c_lo);
                     const double s_hi = volta_silu_f64(c_hi);
                     const unsigned b_lo =
-                        __bfloat16_as_ushort(common::bf16_rn(static_cast<float>(s_lo)));
+                        __bfloat16_as_ushort(common::bf16_rn(volta_f64_to_f32_ro(s_lo)));
                     const unsigned b_hi =
-                        __bfloat16_as_ushort(common::bf16_rn(static_cast<float>(s_hi)));
+                        __bfloat16_as_ushort(common::bf16_rn(volta_f64_to_f32_ro(s_hi)));
                     const bool min_ok =
                         !(c_lo <= -1.270 && c_hi >= -1.285) ||
                         b_lo == __bfloat16_as_ushort(common::bf16_rn(-0.27846455f));
                     const unsigned p_lo_b = __bfloat16_as_ushort(
-                        common::bf16_rn(static_cast<float>(p_hi - 1.01 * p_err)));
+                        common::bf16_rn(volta_f64_to_f32_ro(p_hi - 1.01 * p_err)));
                     const unsigned p_hi_b = __bfloat16_as_ushort(
-                        common::bf16_rn(static_cast<float>(p_hi + 1.01 * p_err)));
+                        common::bf16_rn(volta_f64_to_f32_ro(p_hi + 1.01 * p_err)));
                     exact_ok = isfinite(s_lo) && isfinite(s_hi) && (b_lo == b_hi) && min_ok &&
                                (p_lo_b == p_hi_b);
                 }
@@ -499,10 +559,11 @@ __device__ __forceinline__ void gdn_store_conv_f64(VoltaPackedFp8 p_loc,
             const double p_lo          = s_scratch[18];
             const double p_err         = s_scratch[19];
             const double silu_d        = volta_silu_f64(s_scratch[20]);
-            *destination.at(first + t) = common::bf16_rn(static_cast<float>(silu_d));
-            conv.publish.publish(t, b_row, fb_row, static_cast<float>(s_scratch[2] + s_scratch[3]),
-                                 static_cast<float>(s_scratch[4] + s_scratch[5]),
-                                 static_cast<float>(p_hi + p_lo));
+            *destination.at(first + t) = common::bf16_rn(volta_f64_to_f32_ro(silu_d));
+            conv.publish.publish(t, b_row, fb_row,
+                                 volta_f64_to_f32_ro(s_scratch[2] + s_scratch[3]),
+                                 volta_f64_to_f32_ro(s_scratch[4] + s_scratch[5]),
+                                 volta_f64_to_f32_ro(p_hi + p_lo));
             if constexpr (Tokens > 1) {
                 s_scratch[0]  = s_scratch[2];
                 s_scratch[1]  = s_scratch[3];
@@ -584,30 +645,20 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
             }
         }
         __syncwarp();
-        const double bias = is_b ? 0.0 : static_cast<double>(ctrl.dt_bias[head]);
+        const double bias  = is_b ? 0.0 : static_cast<double>(ctrl.dt_bias[head]);
+        const double a_log = is_b ? 0.0 : static_cast<double>(ctrl.a_log[head]);
 #pragma unroll 1
         for (int t = 0; t < Tokens; ++t) {
-            double val         = c_val[t] + bias;
-            const double tot_a = static_cast<double>(c_abs[t]) + fabs(bias);
-            const double tol   = 1.0e-8 * (val > 1.0 ? val : 1.0);
-            if (__builtin_expect(!isfinite(val) || !isfinite(tot_a) ||
-                                     (tot_a > 0.0 && 1.0e-12 * tot_a > tol),
-                                 false)) {
-                val = gdn_exact_bf16_dot_f64(wrow, x + std::int64_t(t) * kInputRows, bias);
-            }
+            const float out_v = gdn_eval_ctrl_warp_f64(
+                wrow, x + std::int64_t(t) * kInputRows, bias, a_log, c_val[t],
+                static_cast<double>(c_abs[t]), is_b);
             if (lane == 0) {
                 const std::int64_t out_idx =
                     (std::int64_t(batch_row) * Tokens + t) * kHeads + head;
-                if (is_b) {
-                    const double s = val >= 0.0 ? (1.0 / (1.0 + exp(-val)))
-                                                : (exp(val) / (1.0 + exp(val)));
-                    ctrl.beta[out_idx] = static_cast<float>(s);
-                } else {
-                    const double sp =
-                        val > 35.0 ? val : (val < -40.0 ? exp(val) : log1p(exp(val)));
-                    ctrl.g[out_idx] =
-                        static_cast<float>(-exp(static_cast<double>(ctrl.a_log[head])) * sp);
-                }
+                if (is_b)
+                    ctrl.beta[out_idx] = out_v;
+                else
+                    ctrl.g[out_idx] = out_v;
             }
         }
         return;
@@ -892,9 +943,10 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
         const int head   = is_b ? (ctrl_row - kHeads) : ctrl_row;
         const auto* wrow = (is_b ? ctrl.b_weights : ctrl.a_weights) + std::int64_t(head) * kInputRows;
 
-        double* c_val     = reinterpret_cast<double*>(partial[warp]);
-        float* c_abs      = reinterpret_cast<float*>(c_val + 8);
-        const double bias = is_b ? 0.0 : static_cast<double>(ctrl.dt_bias[head]);
+        double* c_val      = reinterpret_cast<double*>(partial[warp]);
+        float* c_abs       = reinterpret_cast<float*>(c_val + 8);
+        const double bias  = is_b ? 0.0 : static_cast<double>(ctrl.dt_bias[head]);
+        const double a_log = is_b ? 0.0 : static_cast<double>(ctrl.a_log[head]);
         for (int lb = 0; lb < local_batches; ++lb) {
             const int b_row = b0 + lb;
             const auto* xb  = x_base + std::int64_t(lb) * Tokens * kInputRows;
@@ -934,27 +986,16 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
             __syncwarp();
 #pragma unroll 1
             for (int t = 0; t < Tokens; ++t) {
-                double val         = c_val[t] + bias;
-                const double tot_a = static_cast<double>(c_abs[t]) + fabs(bias);
-                const double tol   = 1.0e-8 * (val > 1.0 ? val : 1.0);
-                if (__builtin_expect(!isfinite(val) || !isfinite(tot_a) ||
-                                         (tot_a > 0.0 && 1.0e-12 * tot_a > tol),
-                                     false)) {
-                    val = gdn_exact_bf16_dot_f64(wrow, xb + std::int64_t(t) * kInputRows, bias);
-                }
+                const float out_v = gdn_eval_ctrl_warp_f64(
+                    wrow, xb + std::int64_t(t) * kInputRows, bias, a_log, c_val[t],
+                    static_cast<double>(c_abs[t]), is_b);
                 if (lane == 0) {
                     const std::int64_t out_idx =
                         (std::int64_t(b_row) * Tokens + t) * kHeads + head;
-                    if (is_b) {
-                        const double s = val >= 0.0 ? (1.0 / (1.0 + exp(-val)))
-                                                    : (exp(val) / (1.0 + exp(val)));
-                        ctrl.beta[out_idx] = static_cast<float>(s);
-                    } else {
-                        const double sp =
-                            val > 35.0 ? val : (val < -40.0 ? exp(val) : log1p(exp(val)));
-                        ctrl.g[out_idx] =
-                            static_cast<float>(-exp(static_cast<double>(ctrl.a_log[head])) * sp);
-                    }
+                    if (is_b)
+                        ctrl.beta[out_idx] = out_v;
+                    else
+                        ctrl.g[out_idx] = out_v;
                 }
             }
             __syncwarp();

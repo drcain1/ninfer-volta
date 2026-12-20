@@ -680,9 +680,19 @@ int run_v100_qpn_adversarial() {
                 ctrl.weights.a[k] = 1.0F;
                 ctrl.weights.b[k] = 1.0F;
             }
+            // Turn 6 P1 #5: head 1 (A=0, dt_bias=-800, a_log=800 -> -1),
+            // head 2 (A=0, dt_bias=-720, a_log=720 -> -1),
+            // head 3 (A[0]=1, x[0]=1 at token 2, dt_bias=-2^40, a_log=+2^40 -> -e).
+            ctrl.weights.a[3 * kHidden + 1] = 1.0F; // token 1 has x[1] = 1.0F
             ctrl.weights.upload();
             std::fill(ctrl.a_log.begin(), ctrl.a_log.end(), 0.0F);
             std::fill(ctrl.dt_bias.begin(), ctrl.dt_bias.end(), 0.0F);
+            ctrl.a_log[1]   = 800.0F;
+            ctrl.dt_bias[1] = -800.0F;
+            ctrl.a_log[2]   = 720.0F;
+            ctrl.dt_bias[2] = -720.0F;
+            ctrl.a_log[3]   = std::ldexp(1.0F, 40);
+            ctrl.dt_bias[3] = -std::ldexp(1.0F, 40);
             ctrl.upload();
 
             DeviceBuffer empty_buf(context.device(), 256);
@@ -696,22 +706,117 @@ int run_v100_qpn_adversarial() {
             const auto qb    = query.bits();
             const auto betas = from_device<float>(ctrl.beta.data(), std::size_t(columns) * 32);
             const auto gs    = from_device<float>(ctrl.g.data(), std::size_t(columns) * 32);
+            const float exp_neg_e = -std::exp(1.0F);
             for (int b = 0; b < batch; ++b) {
                 const std::size_t col0 = std::size_t(b * width);
                 const float got_q0     = bf16_to_f32(qb[(col0 + 0) * kQkRows + 0]);
                 const float got_q1     = bf16_to_f32(qb[(col0 + 0) * kQkRows + 1]);
                 const float got_beta   = betas[(col0 + 1) * 32 + 0];
                 const float got_g      = gs[(col0 + 1) * 32 + 0];
+                const float got_g1     = gs[(col0 + 1) * 32 + 1];
+                const float got_g2     = gs[(col0 + 1) * 32 + 2];
+                const float got_g3     = gs[(col0 + 1) * 32 + 3];
                 if (!std::isfinite(got_q0) || std::fabs(got_q0 - exp_silu1) > 1e-2F ||
                     !std::isfinite(got_q1) ||
                     std::fabs(got_q1 - exp_neg33) > std::fabs(exp_neg33) * (1.0F / 64.0F) ||
                     !std::isfinite(got_beta) || std::fabs(got_beta - exp_beta1) > 1e-5F ||
-                    !std::isfinite(got_g) || std::fabs(got_g - exp_g1) > 1e-5F) {
-                    std::cerr << "v100 qpn turn5 batch=" << batch << " b=" << b
+                    !std::isfinite(got_g) || std::fabs(got_g - exp_g1) > 1e-5F ||
+                    !std::isfinite(got_g1) || std::fabs(got_g1 - (-1.0F)) > 1e-5F ||
+                    !std::isfinite(got_g2) || std::fabs(got_g2 - (-1.0F)) > 1e-5F ||
+                    !std::isfinite(got_g3) || std::fabs(got_g3 - exp_neg_e) > 1e-4F) {
+                    std::cerr << "v100 qpn turn5/6 batch=" << batch << " b=" << b
                               << " got_q0=" << got_q0 << " (exp " << exp_silu1
                               << ") got_q1=" << got_q1 << " (exp " << exp_neg33
                               << ") beta=" << got_beta << " (exp " << exp_beta1
-                              << ") g=" << got_g << " (exp " << exp_g1 << ")\n";
+                              << ") g0=" << got_g << " g1=" << got_g1 << " g2=" << got_g2
+                              << " g3=" << got_g3 << " (exp " << exp_neg_e << ")\n";
+                    ++failures;
+                }
+            }
+        }
+    }
+
+    // Turn 6 P2 #8: Isolated GDN FP32 projection underflow invocation (ALL activations strictly
+    // inside scaled64 range so mx < 0x4480 — tests volta_guard_proj_underflow directly without
+    // extreme-activation masking) on both single-row (batch=1) and batched (batch=2) dispatch.
+    {
+        auto packed_u = quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16,
+                                                                kTotalRows, kHidden, 9403U);
+        std::fill(packed_u.payload.begin(),
+                  packed_u.payload.begin() + std::size_t(kTotalRows) * kHidden, std::uint8_t(0));
+        for (int r = 0; r < kTotalRows; ++r) {
+            quantized_weight::detail::store_u16_le(packed_u.payload,
+                                                   packed_u.scale_plane_offset + 2 * r,
+                                                   f32_to_bf16(1.0F));
+        }
+        // Q channel 0: x[0]=2^-20, w[0]=-2^-6 (0x88), scale=2^-126 -> proj = -2^-152 (FP32 underflow)
+        // * conv w3 = 2^120 -> conv = -2^-32 -> silu(-2^-32) ~= -2^-33.
+        packed_u.payload[0] = 0x88u;
+        quantized_weight::detail::store_u16_le(packed_u.payload, packed_u.scale_plane_offset + 0,
+                                               f32_to_bf16(std::ldexp(1.0F, -126)));
+        DevicePackedWeight w_u(std::move(packed_u), /*volta_packed=*/true);
+        const ops::ProjectionWeights proj_u = ops::SingleProjectionWeight{
+            w_u.view(), ops::LinearPolicy::A16Only};
+        const float exp_neg33 = -std::ldexp(1.0F, -33);
+        for (int batch : {1, 2}) {
+            constexpr int width = 4;
+            const int columns   = width * batch;
+            std::vector<float> x_host(std::size_t(columns) * kHidden, 0.0F);
+            for (int b = 0; b < batch; ++b) {
+                x_host[std::size_t(b * width + 0) * kHidden + 0] = std::ldexp(1.0F, -20);
+            }
+            std::vector<std::uint16_t> conv_bits(std::size_t(kChannels) * 4, f32_to_bf16(0.0F));
+            conv_bits[3 * kChannels + 0] = f32_to_bf16(std::ldexp(1.0F, 120));
+            std::vector<std::uint16_t> state_bits(std::size_t(kChannels) * 3 * 4, 0u);
+            std::vector<std::int32_t> valid_host(batch, width);
+
+            auto dx     = to_device_bf16(x_host);
+            auto dconv  = to_device(conv_bits);
+            auto dstate = to_device(state_bits);
+            auto dvalid = to_device(valid_host);
+            const Tensor x_t(dx.span(), DType::BF16, {kHidden, width, batch});
+            const Tensor conv_t(dconv.span(), DType::BF16, {kChannels, 4});
+            const Tensor hist_t(dstate.span(), DType::BF16, {kChannels, 3, 4});
+            RecordStateFixture history(hist_t, 2);
+            std::vector<int> slots(batch, 0);
+            for (int b = 0; b < batch; ++b) slots[b] = b;
+            auto offsets = history.record_offsets(slots);
+            auto doff    = to_device(offsets);
+            const Tensor init_t(doff.span(), DType::I64, {batch});
+            const Tensor valid_t(dvalid.span(), DType::I32, {batch});
+            GuardedBf16Tensor query(kQkRows, columns), key(kQkRows, columns);
+            GuardedBf16Tensor value(kValueRows, columns), z(kValueRows, columns);
+            GuardedBf16Tensor record(kChannels, columns);
+            auto conv_record = record.tensor().view({kChannels, width, batch});
+            const ops::GdnConvOutputs outs{query.tensor().view({kQkRows, width, batch}),
+                                           key.tensor().view({kQkRows, width, batch}),
+                                           value.tensor().view({kValueRows, width, batch}),
+                                           z.tensor().view({kValueRows, width, batch})};
+            gdn_control::Fixture ctrl(gdn_control::Profile{32, kHidden}, gdn_control::Case{columns},
+                                      false);
+            std::fill(ctrl.weights.a.begin(), ctrl.weights.a.end(), 0.0F);
+            std::fill(ctrl.weights.b.begin(), ctrl.weights.b.end(), 0.0F);
+            ctrl.weights.upload();
+            std::fill(ctrl.a_log.begin(), ctrl.a_log.end(), 0.0F);
+            std::fill(ctrl.dt_bias.begin(), ctrl.dt_bias.end(), 0.0F);
+            ctrl.upload();
+
+            DeviceBuffer empty_buf(context.device(), 256);
+            MemoryArena zero_workspace(empty_buf.span().subspan(0, 0));
+            ops::gdn_input_proj_conv_control(
+                x_t, proj_u, conv_t, history.view(init_t), conv_record, valid_t, outs,
+                {ctrl.weights.prepared, ctrl.a_log_tensor, ctrl.dt_bias_tensor, ctrl.outputs},
+                zero_workspace, execution);
+            cuda_synchronize();
+
+            const auto qb = query.bits();
+            for (int b = 0; b < batch; ++b) {
+                const float got_q0 = bf16_to_f32(qb[std::size_t(b * width) * kQkRows + 0]);
+                if (!std::isfinite(got_q0) ||
+                    std::fabs(got_q0 - exp_neg33) > std::fabs(exp_neg33) * (1.0F / 64.0F)) {
+                    std::cerr << "v100 qpn turn6-P2#8 isolated underflow batch=" << batch
+                              << " b=" << b << " got_q0=" << got_q0 << " (exp " << exp_neg33
+                              << ")\n";
                     ++failures;
                 }
             }

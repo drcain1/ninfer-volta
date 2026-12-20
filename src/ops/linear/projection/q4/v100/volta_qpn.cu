@@ -203,7 +203,32 @@ __device__ __noinline__ float q4_warp_exact_dot_prepacked(
             if (len != 0) {
                 const double hi = exp_buf[len - 1];
                 const double lo = (len >= 2) ? exp_buf[len - 2] : 0.0;
-                f               = static_cast<float>(hi);
+                // IEEE-754 FP64 -> FP32 round-to-odd (Boldo-Melquiond) so subsequent bf16_rn(f)
+                // avoids double rounding at 2^128 - 2^119 and all interior BF16 midpoints.
+                if (!isfinite(hi) || hi == 0.0) {
+                    f = static_cast<float>(hi);
+                } else {
+                    const unsigned long long u      = static_cast<unsigned long long>(__double_as_longlong(hi));
+                    const unsigned sign             = static_cast<unsigned>((u >> 32) & 0x80000000ULL);
+                    const int exp_d                 = int((u >> 52) & 0x7ffULL) - 1023;
+                    const unsigned long long mant_d = u & 0x000fffffffffffffULL;
+                    if (exp_d >= 128) {
+                        f = __uint_as_float(sign | 0x7f800000u);
+                    } else if (exp_d >= -126) {
+                        const unsigned m23    = static_cast<unsigned>(mant_d >> 29);
+                        const unsigned sticky = (mant_d & ((1ULL << 29) - 1ULL)) != 0ULL ? 1u : 0u;
+                        f = __uint_as_float(sign | (static_cast<unsigned>(exp_d + 127) << 23) |
+                                            (m23 | sticky));
+                    } else if (exp_d >= -149) {
+                        const unsigned long long sig = (1ULL << 52) | mant_d;
+                        const int sh                 = 29 + (-126 - exp_d);
+                        const unsigned m23           = static_cast<unsigned>(sig >> sh);
+                        const unsigned sticky        = (sig & ((1ULL << sh) - 1ULL)) != 0ULL ? 1u : 0u;
+                        f                            = __uint_as_float(sign | (m23 | sticky));
+                    } else {
+                        f = __uint_as_float(sign | 1u);
+                    }
+                }
                 // Preserve sticky direction of non-overlapping tail `lo` when `hi` is an exact FP32
                 // value (including exact BF16 midpoints) so bf16_rn(f) matches exact real rounding.
                 if (lo != 0.0 && isfinite(f) && static_cast<double>(f) == hi && f != 0.0f) {
@@ -211,7 +236,7 @@ __device__ __noinline__ float q4_warp_exact_dot_prepacked(
                     const bool same_sign = ((f > 0.0f) == (lo > 0.0));
                     if (same_sign) {
                         if ((bits & 0x7fffffffu) < 0x7f7fffffu) f = __uint_as_float(bits + 1u);
-                    } else {
+                    } else if ((bits & 0x7fffffffu) > 1u) {
                         f = __uint_as_float(bits - 1u);
                     }
                 }

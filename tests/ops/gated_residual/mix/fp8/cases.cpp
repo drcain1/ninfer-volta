@@ -802,6 +802,246 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
+            suite.add(
+                "block-mix/fp8/h2048/turn6-adversarial",
+                [=] {
+                    auto e     = cuda_environment().context.execution_view();
+                    int failed = 0;
+
+                    auto set_unit_scales = [&](f::Weights& w) {
+                        for (int r = 0; r < rank; ++r) {
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                        }
+                        for (int r = 0; r < w.total; ++r) {
+                            quantized_weight::detail::store_u16_le(
+                                w.up.payload, w.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                        }
+                    };
+                    auto upload_w = [](f::Weights& w) {
+                        w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                        w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+                    };
+
+                    // Turn 6 P1 #1: HC exact up-dot shortcut vs cross-stream cancellation.
+                    // z[0]=2^36, z[2048]=-2^36; down ranks {0,4,8,12} weight 4 at k=0 with scales
+                    // {2^30, 2^30, 2^-26, 1}; up row 0 = {+1,-1,+1,+1}, up row 2048 = {0,0,0,+1},
+                    // up scale = 2^-36 -> logits 1+2^-26 vs 1 -> feature 0 ~= 50.332653.
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        const int dn_ranks[4]{0, 4, 8, 12};
+                        const float dn_sc[4]{std::ldexp(1.F, 30), std::ldexp(1.F, 30),
+                                             std::ldexp(1.F, -26), 1.F};
+                        for (int i = 0; i < 4; ++i) {
+                            w.down.payload[std::size_t(dn_ranks[i]) * w.total + 0] = 0x48u; // +4.0
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * dn_ranks[i],
+                                f32_to_bf16(dn_sc[i]));
+                        }
+                        w.up.payload[std::size_t(0) * rank + 0]      = 0x38u; // +1
+                        w.up.payload[std::size_t(0) * rank + 4]      = 0xb8u; // -1
+                        w.up.payload[std::size_t(0) * rank + 8]      = 0x38u; // +1
+                        w.up.payload[std::size_t(0) * rank + 12]     = 0x38u; // +1
+                        w.up.payload[std::size_t(width) * rank + 12] = 0x38u; // +1
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 2 * 0,
+                            f32_to_bf16(std::ldexp(1.F, -36)));
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 2 * width,
+                            f32_to_bf16(std::ldexp(1.F, -36)));
+                        upload_w(w);
+
+                        std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            values[std::size_t(tok) * w.total + 0]     = std::ldexp(1.F, 36);
+                            values[std::size_t(tok) * w.total + width] = -std::ldexp(1.F, 36);
+                        }
+                        const double exp_f0 = 0.25 * std::ldexp(1.0, 36) *
+                                              (1.0 / (1.0 + std::exp(-(1.0 + std::ldexp(1.0, -26)))) -
+                                               1.0 / (1.0 + std::exp(-1.0))); // ~50.332653
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, true, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got = actual[std::size_t(c) * width + 0];
+                                if (!std::isfinite(got) ||
+                                    std::fabs(got - float(exp_f0)) > float(exp_f0) * 0.015F) {
+                                    std::cerr << "HC turn6-P1#1 up-dot-shortcut M=" << m
+                                              << " col=" << c << " got=" << got
+                                              << " expected=" << exp_f0 << "\n";
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Turn 6 P1 #2: HC exact down-dot shortcut discarding surviving rank difference.
+                    // z={1, -1, 2^-60, 2^-10} at k={0, 16, 32, 48}; down rank 0 weight 4 at all 4,
+                    // rank 1 weight 4 at k=48, scales 2^60; up row 0 = {+1, -1}, scale 1 -> ~0.182765.
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        for (int k : {0, 16, 32, 48})
+                            w.down.payload[std::size_t(0) * w.total + k] = 0x48u;
+                        w.down.payload[std::size_t(1) * w.total + 48] = 0x48u;
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2 * 0,
+                            f32_to_bf16(std::ldexp(1.F, 60)));
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2 * 1,
+                            f32_to_bf16(std::ldexp(1.F, 60)));
+                        w.up.payload[0] = 0x38u; // +1
+                        w.up.payload[1] = 0xb8u; // -1
+                        upload_w(w);
+
+                        std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            const std::size_t base = std::size_t(tok) * w.total;
+                            values[base + 0]       = 1.F;
+                            values[base + 16]      = -1.F;
+                            values[base + 32]      = std::ldexp(1.F, -60);
+                            values[base + 48]      = std::ldexp(1.F, -10);
+                        }
+                        const float exp_f0 = 0.25F / (1.F + std::exp(-1.F)); // ~0.182765
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, true, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got = actual[std::size_t(c) * width + 0];
+                                if (!std::isfinite(got) || std::fabs(got - exp_f0) > 0.004F) {
+                                    std::cerr << "HC turn6-P1#2 down-dot-shortcut M=" << m
+                                              << " col=" << c << " got=" << got
+                                              << " expected=" << exp_f0 << "\n";
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Turn 6 P1 #3: Exact 4-stream collapse sigmoid split near 0 AND positive saturation.
+                    {
+                        // 3a: z[0]=2^64, z[2048]=-2^64, down r0 w[0]=4 sc=2^-58, up r0 w[0]=1 sc=2^-66
+                        // -> g0 = 2^-60, g1 = 0 -> 0.25 * 2^64 * (sigmoid(2^-60) - 0.5) = 1.0.
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[0] = 0x48u;
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -58)));
+                        w.up.payload[0] = 0x38u;
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -66)));
+                        upload_w(w);
+
+                        std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            values[std::size_t(tok) * w.total + 0]     = std::ldexp(1.F, 64);
+                            values[std::size_t(tok) * w.total + width] = -std::ldexp(1.F, 64);
+                        }
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, true, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got = actual[std::size_t(c) * width + 0];
+                                if (!std::isfinite(got) || std::fabs(got - 1.F) > 0.015F) {
+                                    std::cerr << "HC turn6-P1#3a sigmoid-near-0 M=" << m
+                                              << " col=" << c << " got=" << got
+                                              << " expected=1.0\n";
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+
+                        // 3b: positive saturation z[0]=2^90, z[2048]=-2^90, g0=64, g1=256
+                        // -> 0.25 * 2^90 * (-sigmoid(-64) + sigmoid(-256)) ~= -0.0496008.
+                        f::Weights ws(f::Pattern::Zero, width, rank);
+                        set_unit_scales(ws);
+                        ws.down.payload[0] = 0x48u; // 4
+                        quantized_weight::detail::store_u16_le(
+                            ws.down.payload, ws.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -84)));
+                        ws.up.payload[0]                       = 0x38u; // 1 -> g0=64
+                        ws.up.payload[std::size_t(width) * rank] = 0x48u; // 4 -> g1=256
+                        upload_w(ws);
+
+                        std::vector<float> vals_s(std::size_t(ws.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            vals_s[std::size_t(tok) * ws.total + 0]     = std::ldexp(1.F, 90);
+                            vals_s[std::size_t(tok) * ws.total + width] = -std::ldexp(1.F, 90);
+                        }
+                        const double exp_sat =
+                            -0.25 * std::ldexp(1.0, 90) * std::exp(-64.0); // ~-0.0496008
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(ws, m, true, A16Only);
+                            fixture.upload(vals_s, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got = actual[std::size_t(c) * width + 0];
+                                if (!std::isfinite(got) ||
+                                    std::fabs(got - float(exp_sat)) >
+                                        std::fabs(float(exp_sat)) * 0.02F) {
+                                    std::cerr << "HC turn6-P1#3b sigmoid-pos-sat M=" << m
+                                              << " col=" << c << " got=" << got
+                                              << " expected=" << exp_sat << "\n";
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    // Turn 6 P2 #7: standalone HC DecodeGraphSection switchable-section capture
+                    // (must contain only kernels/copies, zero cudaMemsetAsync nodes across M=1..32).
+                    {
+                        f::Weights w(f::Pattern::Dense, width, rank);
+                        std::vector<float> catalog(std::size_t(w.total) * f::Catalog, 0.25F);
+                        for (int m : {1, 2, 4, 16, 20, 32}) {
+                            f::Fixture fixture(w, m, false, A16Only);
+                            fixture.upload(catalog, e.stream());
+                            DecodeGraphDefinition def;
+                            DecodeGraphSection section;
+                            def.capture(e.stream(), [&] {
+                                section.capture(e.stream(), [&] { fixture.invoke(e); });
+                            });
+                            DecodeGraphExecutable graph;
+                            graph.instantiate(def);
+                            graph.launch(e.stream());
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (float v : actual) {
+                                if (!std::isfinite(v)) {
+                                    std::cerr << "HC turn6-P2#7 standalone DecodeGraphSection M="
+                                              << m << " produced non-finite output\n";
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
         }
     }
 }

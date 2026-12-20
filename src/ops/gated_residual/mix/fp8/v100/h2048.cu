@@ -420,37 +420,89 @@ __device__ __forceinline__ void hc_warp_dd_sum(double& hi, double& lo) {
     }
 }
 
-// Exact 4-stream collapse (1/4) * sum_{s=0..3} pv[s] * zv[s] via register-only Shewchuk
-// Grow-Expansion + Compress over all 8 TwoProd terms (mathematically zero cancellation loss,
-// zero local arrays / spills).
-__device__ __forceinline__ double hc_collapse4_exact_f64(double pv0, double pv1, double pv2,
-                                                         double pv3, double zv0, double zv1,
-                                                         double zv2, double zv3) {
-    const double p0 = pv0 * zv0;
-    const double p1 = pv1 * zv1;
-    const double p2 = pv2 * zv2;
-    const double p3 = pv3 * zv3;
-    unsigned nf     = 0u;
-    auto check_nf   = [&](double v) {
+__device__ __forceinline__ float hc_f64_to_f32_ro(double v) {
+    if (!isfinite(v) || v == 0.0) return static_cast<float>(v);
+    const unsigned long long u      = static_cast<unsigned long long>(__double_as_longlong(v));
+    const unsigned sign             = static_cast<unsigned>((u >> 32) & 0x80000000ULL);
+    const int exp_d                 = int((u >> 52) & 0x7ffULL) - 1023;
+    const unsigned long long mant_d = u & 0x000fffffffffffffULL;
+    if (exp_d >= 128) return __uint_as_float(sign | 0x7f800000u);
+    if (exp_d >= -126) {
+        const unsigned m23    = static_cast<unsigned>(mant_d >> 29);
+        const unsigned sticky = (mant_d & ((1ULL << 29) - 1ULL)) != 0ULL ? 1u : 0u;
+        return __uint_as_float(sign | (static_cast<unsigned>(exp_d + 127) << 23) | (m23 | sticky));
+    }
+    if (exp_d >= -149) {
+        const unsigned long long sig = (1ULL << 52) | mant_d;
+        const int sh                 = 29 + (-126 - exp_d);
+        const unsigned m23           = static_cast<unsigned>(sig >> sh);
+        const unsigned sticky        = (sig & ((1ULL << sh) - 1ULL)) != 0ULL ? 1u : 0u;
+        return __uint_as_float(sign | (m23 | sticky));
+    }
+    return __uint_as_float(sign | 1u);
+}
+
+__device__ __forceinline__ void hc_sigmoid_split_f64(double g, double& p_base, double& p_corr) {
+    if (!isfinite(g)) {
+        p_base = isnan(g) ? g : (g > 0.0 ? 1.0 : 0.0);
+        p_corr = 0.0;
+        return;
+    }
+    if (g > 2.0) {
+        p_base = 1.0;
+        p_corr = -hc_sigmoid_f64(-g);
+    } else if (g < -2.0) {
+        p_base = 0.0;
+        p_corr = hc_sigmoid_f64(g);
+    } else {
+        p_base          = 0.5;
+        const double hg = 0.5 * g;
+        p_corr = (fabs(hg) < 1.0e-7) ? (0.5 * hg * (1.0 - (1.0 / 3.0) * hg * hg)) : (0.5 * tanh(hg));
+    }
+}
+
+// Exact 4-stream collapse (1/4) * sum_{s=0..3} sigmoid(g[s]) * z[s] via register-only 12-term
+// Shewchuk Grow-Expansion + Compress. Decomposes each sigmoid(g) = p_base + p_corr
+// (0.5 + 0.5*tanh(g/2) near 0; 1 - sigmoid(-g) for g > 2; sigmoid(g) for g < -2) so tiny
+// logit differences near 0 or positive saturation survive arbitrary cross-stream cancellation.
+__device__ __forceinline__ double hc_collapse4_exact_f64(double g0, double g1, double g2, double g3,
+                                                         double z0, double z1, double z2,
+                                                         double z3) {
+    auto split_term = [](double g, double z, double& b, double& c, double& pc) {
+        if (!isfinite(g) || !isfinite(z)) {
+            b  = hc_sigmoid_f64(g) * z;
+            c  = 0.0;
+            pc = 0.0;
+            return;
+        }
+        double pb;
+        hc_sigmoid_split_f64(g, pb, pc);
+        b = (pb == 0.0) ? 0.0 : (pb * z);
+        c = pc * z;
+    };
+    double b0, c0, pc0, b1, c1, pc1, b2, c2, pc2, b3, c3, pc3;
+    split_term(g0, z0, b0, c0, pc0);
+    split_term(g1, z1, b1, c1, pc1);
+    split_term(g2, z2, b2, c2, pc2);
+    split_term(g3, z3, b3, c3, pc3);
+
+    unsigned nf   = 0u;
+    auto check_nf = [&](double v) {
         if (!isfinite(v)) nf |= isnan(v) ? 1u : (v > 0.0 ? 2u : 4u);
     };
-    check_nf(p0);
-    check_nf(p1);
-    check_nf(p2);
-    check_nf(p3);
+    check_nf(b0);
+    check_nf(b1);
+    check_nf(b2);
+    check_nf(b3);
+    check_nf(c0);
+    check_nf(c1);
+    check_nf(c2);
+    check_nf(c3);
     if (__builtin_expect(nf != 0u, false)) {
         if ((nf & 1u) != 0u || nf == 6u) return __longlong_as_double(0x7ff8000000000000ULL);
         return (nf & 2u) != 0u ? __longlong_as_double(0x7ff0000000000000ULL)
                                : __longlong_as_double(0xfff0000000000000ULL);
     }
-    const double t0 = p0;
-    const double t1 = fma(pv0, zv0, -p0);
-    const double t2 = p1;
-    const double t3 = fma(pv1, zv1, -p1);
-    const double t4 = p2;
-    const double t5 = fma(pv2, zv2, -p2);
-    const double t6 = p3;
-    const double t7 = fma(pv3, zv3, -p3);
 
     auto grow_step = [](double& q, double& e) {
         const double s  = q + e;
@@ -459,30 +511,30 @@ __device__ __forceinline__ double hc_collapse4_exact_f64(double pv0, double pv1,
         q               = s;
     };
 
-    double e0 = t0;
-    double q  = t1;
+    double e0 = b0;
+    double q  = b1;
     grow_step(q, e0);
     double e1 = q;
 
-    q = t2;
+    q = b2;
     grow_step(q, e0);
     grow_step(q, e1);
     double e2 = q;
 
-    q = t3;
+    q = b3;
     grow_step(q, e0);
     grow_step(q, e1);
     grow_step(q, e2);
     double e3 = q;
 
-    q = t4;
+    q = c0;
     grow_step(q, e0);
     grow_step(q, e1);
     grow_step(q, e2);
     grow_step(q, e3);
     double e4 = q;
 
-    q = t5;
+    q = fma(pc0, z0, -c0);
     grow_step(q, e0);
     grow_step(q, e1);
     grow_step(q, e2);
@@ -490,7 +542,7 @@ __device__ __forceinline__ double hc_collapse4_exact_f64(double pv0, double pv1,
     grow_step(q, e4);
     double e5 = q;
 
-    q = t6;
+    q = c1;
     grow_step(q, e0);
     grow_step(q, e1);
     grow_step(q, e2);
@@ -499,7 +551,7 @@ __device__ __forceinline__ double hc_collapse4_exact_f64(double pv0, double pv1,
     grow_step(q, e5);
     double e6 = q;
 
-    q = t7;
+    q = fma(pc1, z1, -c1);
     grow_step(q, e0);
     grow_step(q, e1);
     grow_step(q, e2);
@@ -509,8 +561,56 @@ __device__ __forceinline__ double hc_collapse4_exact_f64(double pv0, double pv1,
     grow_step(q, e6);
     double e7 = q;
 
-    // Shewchuk Compress: top-down sweep eliminates adjacent opposite-sign cancellation chains,
-    // followed by bottom-up sweep into strongly non-overlapping form.
+    q = c2;
+    grow_step(q, e0);
+    grow_step(q, e1);
+    grow_step(q, e2);
+    grow_step(q, e3);
+    grow_step(q, e4);
+    grow_step(q, e5);
+    grow_step(q, e6);
+    grow_step(q, e7);
+    double e8 = q;
+
+    q = fma(pc2, z2, -c2);
+    grow_step(q, e0);
+    grow_step(q, e1);
+    grow_step(q, e2);
+    grow_step(q, e3);
+    grow_step(q, e4);
+    grow_step(q, e5);
+    grow_step(q, e6);
+    grow_step(q, e7);
+    grow_step(q, e8);
+    double e9 = q;
+
+    q = c3;
+    grow_step(q, e0);
+    grow_step(q, e1);
+    grow_step(q, e2);
+    grow_step(q, e3);
+    grow_step(q, e4);
+    grow_step(q, e5);
+    grow_step(q, e6);
+    grow_step(q, e7);
+    grow_step(q, e8);
+    grow_step(q, e9);
+    double e10 = q;
+
+    q = fma(pc3, z3, -c3);
+    grow_step(q, e0);
+    grow_step(q, e1);
+    grow_step(q, e2);
+    grow_step(q, e3);
+    grow_step(q, e4);
+    grow_step(q, e5);
+    grow_step(q, e6);
+    grow_step(q, e7);
+    grow_step(q, e8);
+    grow_step(q, e9);
+    grow_step(q, e10);
+    double e11 = q;
+
     auto td_step = [](double& cq, double& e_cur, double& e_above) {
         const double s  = cq + e_cur;
         const double bv = s - cq;
@@ -523,7 +623,11 @@ __device__ __forceinline__ double hc_collapse4_exact_f64(double pv0, double pv1,
             cq      = s;
         }
     };
-    q = e7;
+    q = e11;
+    td_step(q, e10, e11);
+    td_step(q, e9, e10);
+    td_step(q, e8, e9);
+    td_step(q, e7, e8);
     td_step(q, e6, e7);
     td_step(q, e5, e6);
     td_step(q, e4, e5);
@@ -547,9 +651,13 @@ __device__ __forceinline__ double hc_collapse4_exact_f64(double pv0, double pv1,
     bu_step(q, e4, e5);
     bu_step(q, e5, e6);
     bu_step(q, e6, e7);
-    e7 = q;
+    bu_step(q, e7, e8);
+    bu_step(q, e8, e9);
+    bu_step(q, e9, e10);
+    bu_step(q, e10, e11);
+    e11 = q;
 
-    return (((((((e0 + e1) + e2) + e3) + e4) + e5) + e6) + e7) * 0.25;
+    return (((((((((((e0 + e1) + e2) + e3) + e4) + e5) + e6) + e7) + e8) + e9) + e10) + e11) * 0.25;
 }
 
 template <int GroupWidth>
@@ -638,16 +746,15 @@ __device__ __forceinline__ double hc_exact_bf16_inj_dot_f64(int lane,
 }
 
 // Cooperative exact exponent-binned FP64 dot product over kTotal=8192 (0 SMEM, 0 LOCAL, 0 STACK).
-// Returns unscaled (2^-8 FP8 weight scaled) sum, preserving low-order terms across arbitrary
-// exponent spans via 16-bit exponent bins + Knuth TwoSum double-double accumulation.
+// Always runs unconditional 32-bin 106-bit double-double reduction (no single-dot conditioning
+// shortcut) so surviving rank differences cannot be discarded before downstream cancellation.
 template <int GroupWidth, class LoadX>
 __device__ __forceinline__ double hc_exact_dot_fp8_k8192_f64(unsigned mask, int glane,
                                                              const std::uint8_t* wr,
                                                              LoadX&& load_x) {
-    double sum         = 0.0;
-    double abs_sum     = 0.0;
     unsigned lane_bins = 0u;
     unsigned nf_flags  = 0u;
+#pragma unroll 1
     for (int k = glane * 16; k < kTotal; k += GroupWidth * 16) {
         const uint4 codes = __ldg(reinterpret_cast<const uint4*>(wr + k));
         uint4 x0, x1;
@@ -670,8 +777,6 @@ __device__ __forceinline__ double hc_exact_dot_fp8_k8192_f64(unsigned mask, int 
                     nf_flags |= isnan(p[j]) ? 1u : (p[j] > 0.0 ? 2u : 4u);
                 } else if (p[j] != 0.0) {
                     lane_bins |= (1u << hc_exp_bin_f64(p[j]));
-                    sum += p[j];
-                    abs_sum += fabs(p[j]);
                 }
             }
         }
@@ -685,18 +790,13 @@ __device__ __forceinline__ double hc_exact_dot_fp8_k8192_f64(unsigned mask, int 
     }
     unsigned used_bins = hc_group_xor_or_u32<GroupWidth>(mask, lane_bins);
     if (used_bins == 0u) return 0.0;
-    const double tot_sum = hc_group_xor_sum_f64<GroupWidth>(mask, sum);
-    const double tot_abs = hc_group_xor_sum_f64<GroupWidth>(mask, abs_sum);
-    const int lo_bin     = __ffs(used_bins) - 1;
-    const int hi_bin     = 31 - __clz(used_bins);
-    if (__builtin_expect(hi_bin == lo_bin || (tot_abs * 1.0e-7 <= fabs(tot_sum)), true)) {
-        return tot_sum;
-    }
     double hi = 0.0, lo = 0.0;
+#pragma unroll 1
     while (used_bins != 0u) {
         const int b = 31 - __clz(used_bins);
         used_bins &= ~(1u << b);
-        double bsum = 0.0;
+        double bhi = 0.0, blo = 0.0;
+#pragma unroll 1
         for (int k = glane * 16; k < kTotal; k += GroupWidth * 16) {
             const uint4 codes = __ldg(reinterpret_cast<const uint4*>(wr + k));
             uint4 x0, x1;
@@ -715,12 +815,18 @@ __device__ __forceinline__ double hc_exact_dot_fp8_k8192_f64(unsigned mask, int 
                                   double(a1.x) * double(w1.x), double(a1.y) * double(w1.y)};
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    if (p[j] != 0.0 && hc_exp_bin_f64(p[j]) == b) bsum += p[j];
+                    if (p[j] != 0.0 && hc_exp_bin_f64(p[j]) == b) hc_dd_add(bhi, blo, p[j]);
                 }
             }
         }
-        bsum = hc_group_xor_sum_f64<GroupWidth>(mask, bsum);
-        if (bsum != 0.0) hc_dd_add(hi, lo, bsum);
+        if constexpr (GroupWidth == 32) {
+            hc_warp_dd_sum(bhi, blo);
+        } else {
+            bhi = hc_group_xor_sum_f64<GroupWidth>(mask, bhi);
+            blo = hc_group_xor_sum_f64<GroupWidth>(mask, blo);
+        }
+        if (bhi != 0.0) hc_dd_add(hi, lo, bhi);
+        if (blo != 0.0) hc_dd_add(hi, lo, blo);
     }
     return hi + lo;
 }
@@ -738,14 +844,13 @@ __device__ __forceinline__ double hc_exact_dot_fp8_bf16_f64(unsigned mask, int g
 
 // Warp-cooperative exact exponent-binned 32-bin FP64 up-projection dot over kRank=256
 // from per-lane register slice u_reg[0..7] (step=0: lane*4+0..3, step=1: 128+lane*4+0..3).
-// Returns final scaled logit (sum_r w[r] * u_f64[r]) * up_scale without FP32 accumulation loss.
+// Always runs unconditional 32-bit binned TwoProd + 106-bit DD warp reduction (no per-dot
+// conditioning shortcut) so tiny logit differences survive downstream cross-stream cancellation.
 __device__ __forceinline__ double hc_exact_up_dot_f64_warp_reg(int lane,
                                                                const std::uint8_t* __restrict__ wr,
                                                                const double (&u_reg)[8],
                                                                __nv_bfloat16 up_scale) {
     const double sc64  = 256.0 * static_cast<double>(__bfloat162float(up_scale));
-    double sum         = 0.0;
-    double abs_sum     = 0.0;
     unsigned lane_bins = 0u;
     unsigned nf_flags  = 0u;
     auto up_exp_bin = [](double p) -> int {
@@ -772,8 +877,6 @@ __device__ __forceinline__ double hc_exact_up_dot_f64_warp_reg(int lane,
                 nf_flags |= isnan(p[j]) ? 1u : (p[j] > 0.0 ? 2u : 4u);
             } else if (p[j] != 0.0) {
                 lane_bins |= (1u << up_exp_bin(p[j]));
-                sum += p[j];
-                abs_sum += fabs(p[j]);
             }
         }
     }
@@ -787,14 +890,9 @@ __device__ __forceinline__ double hc_exact_up_dot_f64_warp_reg(int lane,
     }
     unsigned used_bins = hc_group_xor_or_u32<32>(0xffffffffu, lane_bins);
     if (used_bins == 0u) return 0.0 * sc64;
-    const double tot_sum = hc_group_xor_sum_f64<32>(0xffffffffu, sum);
-    const double tot_abs = hc_group_xor_sum_f64<32>(0xffffffffu, abs_sum);
-    if (__builtin_expect(tot_abs * 1.0e-10 <= fabs(tot_sum), true)) {
-        return tot_sum * sc64;
-    }
     // Exact per-bin 106-bit double-double reduction (TwoProd + hc_dd_add + hc_warp_dd_sum):
     // 53-bit FP64 u * 4-bit FP8 w (57 bits) + 32-bit bin ([-736, +287]) + 8-bit sum growth =
-    // 97 < 106 bits, preserving single-bin cancellation across arbitrary 53-bit FP64 SiLU operands.
+    // 97 < 106 bits, preserving single-bin and cross-stream cancellation across all FP64 SiLU inputs.
     double hi = 0.0, lo = 0.0;
 #pragma unroll 1
     while (used_bins != 0u) {
@@ -971,10 +1069,33 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_v100_kernel(
         sum          = fmaf(f.x, f.x, fmaf(f.y, f.y, sum));
     }
     __shared__ float warp_sums[8];
+    __shared__ double warp_sums_d[8];
     __shared__ float inv_s;
     const float total = common::block_reduce_sum<256>(sum, warp_sums);
-    if (tid == 0) inv_s = rsqrtf(total * (1.0f / float(kWidth)) + o.epsilon);
+    if (tid == 0) {
+        const bool bad =
+            !isfinite(total) || total > 1.0e34f || (o.epsilon < 1.0e-30f && total < 1.0e-30f);
+        inv_s = bad ? -1.0f : rsqrtf(total * (1.0f / float(kWidth)) + o.epsilon);
+    }
     __syncthreads();
+    if (__builtin_expect(inv_s < 0.0f, false)) {
+        double sum_d = 0.0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const auto f = __bfloat1622float2(h.pair[p]);
+            sum_d        = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sum_d));
+        }
+        sum_d = hc_group_xor_sum_f64<32>(0xffffffffu, sum_d);
+        if (lane == 0) warp_sums_d[warp] = sum_d;
+        __syncthreads();
+        if (tid == 0) {
+            double tot_d = 0.0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tot_d += warp_sums_d[w];
+            inv_s = static_cast<float>(rsqrt(tot_d * (1.0 / double(kWidth)) + double(o.epsilon)));
+        }
+        __syncthreads();
+    }
     const float inv = inv_s;
 
     common::Bf16x8Pack norm;
@@ -1212,7 +1333,7 @@ inline int hc_down_fp64_2d_splits(int m) {
     return 1;
 }
 
-__global__ __launch_bounds__(256) void hc_down_reduce_v100_kernel(
+__global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
     double* __restrict__ down_sum, const float* __restrict__ down_abs_sum,
     const __nv_bfloat16* __restrict__ z_bf16, float* __restrict__ scales_out,
     std::uint8_t* __restrict__ fb_out, float* __restrict__ u_eb_out,
@@ -1662,7 +1783,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
                         }
                     }
                 }
-                double pv0 = 0.0, pv1 = 0.0, pv2 = 0.0, pv3 = 0.0;
+                double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
                 double zv0 = 0.0, zv1 = 0.0, zv2 = 0.0, zv3 = 0.0;
                 double dn_err = 0.0;
                 for (int s = 0; s < kStreams; ++s) {
@@ -1671,32 +1792,31 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
                         lane, codes + std::int64_t(w_r) * kRank, u_reg, scales[w_r]);
                     if (lane == fb_lane) {
                         const float zv    = __bfloat162float(z[std::int64_t(fb_tok) * kTotal + w_r]);
-                        const double pv_d = hc_sigmoid_f64(dot_d);
                         const double zv_d = static_cast<double>(zv);
                         if (s == 0) {
-                            pv0 = pv_d;
+                            g0  = dot_d;
                             zv0 = zv_d;
                         } else if (s == 1) {
-                            pv1 = pv_d;
+                            g1  = dot_d;
                             zv1 = zv_d;
                         } else if (s == 2) {
-                            pv2 = pv_d;
+                            g2  = dot_d;
                             zv2 = zv_d;
                         } else {
-                            pv3 = pv_d;
+                            g3  = dot_d;
                             zv3 = zv_d;
                         }
                         if (!cached_exact && dn_eb > 0.0f) {
                             const double eg = hc_up_logit_err_f64(
                                 dot_d, s_w_l2[s * 8 + fb_ff], scales[w_r], dn_eb);
-                            dn_err += hc_sigmoid_err_f64(dot_d, eg, zv_d, pv_d);
+                            dn_err += hc_sigmoid_err_f64(dot_d, eg, zv_d, hc_sigmoid_f64(dot_d));
                         }
                     }
                 }
                 int need_stage2 = 0;
                 if (lane == fb_lane) {
-                    out_v = static_cast<float>(
-                        hc_collapse4_exact_f64(pv0, pv1, pv2, pv3, zv0, zv1, zv2, zv3));
+                    out_v = hc_f64_to_f32_ro(
+                        hc_collapse4_exact_f64(g0, g1, g2, g3, zv0, zv1, zv2, zv3));
                     dn_err *= 0.25;
                     const double dn_thresh =
                         0.0015 * fmax(fabs(static_cast<double>(out_v)), static_cast<double>(f_rms));
@@ -1713,7 +1833,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
                 need_stage2 = __shfl_sync(0xffffffffu, need_stage2, fb_lane);
                 if (__builtin_expect(need_stage2 != 0, false)) {
                     load_exact_down_reg(fb_tok);
-                    double qv0 = 0.0, qv1 = 0.0, qv2 = 0.0, qv3 = 0.0;
+                    double qg0 = 0.0, qg1 = 0.0, qg2 = 0.0, qg3 = 0.0;
                     double zz0 = 0.0, zz1 = 0.0, zz2 = 0.0, zz3 = 0.0;
                     for (int s = 0; s < kStreams; ++s) {
                         const int w_r      = s * kWidth + fb_d;
@@ -1722,25 +1842,24 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
                         if (lane == fb_lane) {
                             const double zv_d = static_cast<double>(
                                 __bfloat162float(z[std::int64_t(fb_tok) * kTotal + w_r]));
-                            const double pv_d = hc_sigmoid_f64(dot_d);
                             if (s == 0) {
-                                qv0 = pv_d;
+                                qg0 = dot_d;
                                 zz0 = zv_d;
                             } else if (s == 1) {
-                                qv1 = pv_d;
+                                qg1 = dot_d;
                                 zz1 = zv_d;
                             } else if (s == 2) {
-                                qv2 = pv_d;
+                                qg2 = dot_d;
                                 zz2 = zv_d;
                             } else {
-                                qv3 = pv_d;
+                                qg3 = dot_d;
                                 zz3 = zv_d;
                             }
                         }
                     }
                     if (lane == fb_lane)
-                        out_v = static_cast<float>(
-                            hc_collapse4_exact_f64(qv0, qv1, qv2, qv3, zz0, zz1, zz2, zz3));
+                        out_v = hc_f64_to_f32_ro(
+                            hc_collapse4_exact_f64(qg0, qg1, qg2, qg3, zz0, zz1, zz2, zz3));
                 }
             }
         }
@@ -1983,40 +2102,39 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
                 rem_mask &= rem_mask - 1u;
                 const int fb_d  = __shfl_sync(0xffffffffu, d, fb_lane);
                 const int fb_ff = __shfl_sync(0xffffffffu, ff, fb_lane);
-                double pv0 = 0.0, pv1 = 0.0, pv2 = 0.0, pv3 = 0.0;
+                double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
                 double zv0 = 0.0, zv1 = 0.0, zv2 = 0.0, zv3 = 0.0;
-                double dn_err   = 0.0;
+                double dn_err = 0.0;
                 for (int s = 0; s < kStreams; ++s) {
                     const int w_r      = s * kWidth + fb_d;
                     const double dot_d = hc_exact_up_dot_f64_warp_reg(
                         lane, codes + std::int64_t(w_r) * kRank, u_reg, scales[w_r]);
                     if (lane == fb_lane) {
                         const float zv    = __bfloat162float(z[std::int64_t(g_tok) * kTotal + w_r]);
-                        const double pv_d = hc_sigmoid_f64(dot_d);
                         const double zv_d = static_cast<double>(zv);
                         if (s == 0) {
-                            pv0 = pv_d;
+                            g0  = dot_d;
                             zv0 = zv_d;
                         } else if (s == 1) {
-                            pv1 = pv_d;
+                            g1  = dot_d;
                             zv1 = zv_d;
                         } else if (s == 2) {
-                            pv2 = pv_d;
+                            g2  = dot_d;
                             zv2 = zv_d;
                         } else {
-                            pv3 = pv_d;
+                            g3  = dot_d;
                             zv3 = zv_d;
                         }
                         if (dn_eb_t > 0.0f) {
                             const double eg = hc_up_logit_err_f64(
                                 dot_d, s_w_l2[s * kF + fb_ff], scales[w_r], dn_eb_t);
-                            dn_err += hc_sigmoid_err_f64(dot_d, eg, zv_d, pv_d);
+                            dn_err += hc_sigmoid_err_f64(dot_d, eg, zv_d, hc_sigmoid_f64(dot_d));
                         }
                     }
                 }
                 if (lane == fb_lane) {
-                    out_v = static_cast<float>(
-                        hc_collapse4_exact_f64(pv0, pv1, pv2, pv3, zv0, zv1, zv2, zv3));
+                    out_v = hc_f64_to_f32_ro(
+                        hc_collapse4_exact_f64(g0, g1, g2, g3, zv0, zv1, zv2, zv3));
                     dn_err *= 0.25;
                     const double dn_thresh = 0.0015 * fmax(fabs(static_cast<double>(out_v)),
                                                            static_cast<double>(warp_rms));
@@ -2055,7 +2173,7 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
                     const int fb_lane = __ffs(dn_mask) - 1;
                     dn_mask &= dn_mask - 1u;
                     const int fb_d = __shfl_sync(0xffffffffu, d, fb_lane);
-                    double qv0 = 0.0, qv1 = 0.0, qv2 = 0.0, qv3 = 0.0;
+                    double qg0 = 0.0, qg1 = 0.0, qg2 = 0.0, qg3 = 0.0;
                     double zz0 = 0.0, zz1 = 0.0, zz2 = 0.0, zz3 = 0.0;
                     for (int s = 0; s < kStreams; ++s) {
                         const int w_r      = s * kWidth + fb_d;
@@ -2064,25 +2182,24 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
                         if (lane == fb_lane) {
                             const double zv_d = static_cast<double>(
                                 __bfloat162float(z[std::int64_t(g_tok) * kTotal + w_r]));
-                            const double pv_d = hc_sigmoid_f64(dot_d);
                             if (s == 0) {
-                                qv0 = pv_d;
+                                qg0 = dot_d;
                                 zz0 = zv_d;
                             } else if (s == 1) {
-                                qv1 = pv_d;
+                                qg1 = dot_d;
                                 zz1 = zv_d;
                             } else if (s == 2) {
-                                qv2 = pv_d;
+                                qg2 = dot_d;
                                 zz2 = zv_d;
                             } else {
-                                qv3 = pv_d;
+                                qg3 = dot_d;
                                 zz3 = zv_d;
                             }
                         }
                     }
                     if (lane == fb_lane)
-                        out_v = static_cast<float>(
-                            hc_collapse4_exact_f64(qv0, qv1, qv2, qv3, zz0, zz1, zz2, zz3));
+                        out_v = hc_f64_to_f32_ro(
+                            hc_collapse4_exact_f64(qg0, qg1, qg2, qg3, zz0, zz1, zz2, zz3));
                 }
             }
         }
@@ -2193,8 +2310,28 @@ __global__ __launch_bounds__(128, MaxTok == 1 ? 4 : 2) void hc_fused_combine_dow
                     *reinterpret_cast<uint4*>(residual_dst + row * kWidth + e) = h_u4;
                 }
             }
-            sq_sum          = __shfl_sync(0xffffffffu, common::warp_reduce_sum(sq_sum), 0);
-            const float inv = rsqrtf(sq_sum * (1.0f / float(kWidth)) + o.epsilon);
+            sq_sum = __shfl_sync(0xffffffffu, common::warp_reduce_sum(sq_sum), 0);
+            float inv;
+            if (__builtin_expect(!isfinite(sq_sum) || sq_sum > 1.0e34f ||
+                                     (o.epsilon < 1.0e-30f && sq_sum < 1.0e-30f),
+                                 false)) {
+                double sq_d = 0.0;
+#pragma unroll 2
+                for (int v = 0; v < 8; ++v) {
+                    const int e      = (v * 32 + lane) * 8;
+                    const uint4 h_u4 = *reinterpret_cast<const uint4*>(&z_s[t][warp * kWidth + e]);
+                    const auto h     = common::load_vec<common::Bf16x8Pack>(&h_u4);
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const auto f = __bfloat1622float2(h.pair[p]);
+                        sq_d = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sq_d));
+                    }
+                }
+                sq_d = hc_group_xor_sum_f64<32>(0xffffffffu, sq_d);
+                inv  = static_cast<float>(rsqrt(sq_d * (1.0 / double(kWidth)) + double(o.epsilon)));
+            } else {
+                inv = rsqrtf(sq_sum * (1.0f / float(kWidth)) + o.epsilon);
+            }
 #pragma unroll 2
             for (int v = 0; v < 8; ++v) {
                 const int e           = (v * 32 + lane) * 8;
@@ -2651,7 +2788,7 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
                     const int fl = __ffs(rem_mask) - 1;
                     rem_mask &= rem_mask - 1u;
                     const int fd = feat0 + fl;
-                    double pv0 = 0.0, pv1 = 0.0, pv2 = 0.0, pv3 = 0.0;
+                    double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
                     double zv0 = 0.0, zv1 = 0.0, zv2 = 0.0, zv3 = 0.0;
                     double dn_err = 0.0;
                     for (int s = 0; s < kStreams; ++s) {
@@ -2660,31 +2797,30 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
                             lane, up_codes + std::int64_t(w_r) * kRank, s_u_fb, up_scales[w_r]);
                         if (lane == fl) {
                             const float zv    = __bfloat162float(z[std::int64_t(t) * kTotal + w_r]);
-                            const double pv_d = hc_sigmoid_f64(dot_d);
                             const double zv_d = static_cast<double>(zv);
                             if (s == 0) {
-                                pv0 = pv_d;
+                                g0  = dot_d;
                                 zv0 = zv_d;
                             } else if (s == 1) {
-                                pv1 = pv_d;
+                                g1  = dot_d;
                                 zv1 = zv_d;
                             } else if (s == 2) {
-                                pv2 = pv_d;
+                                g2  = dot_d;
                                 zv2 = zv_d;
                             } else {
-                                pv3 = pv_d;
+                                g3  = dot_d;
                                 zv3 = zv_d;
                             }
                             if (dn_eb_t > 0.0f) {
                                 const double eg = hc_up_logit_err_f64(
                                     dot_d, s_w_l2[fl * kStreams + s], up_scales[w_r], dn_eb_t);
-                                dn_err += hc_sigmoid_err_f64(dot_d, eg, zv_d, pv_d);
+                                dn_err += hc_sigmoid_err_f64(dot_d, eg, zv_d, hc_sigmoid_f64(dot_d));
                             }
                         }
                     }
                     if (lane == fl) {
-                        yv = static_cast<float>(
-                            hc_collapse4_exact_f64(pv0, pv1, pv2, pv3, zv0, zv1, zv2, zv3));
+                        yv = hc_f64_to_f32_ro(
+                            hc_collapse4_exact_f64(g0, g1, g2, g3, zv0, zv1, zv2, zv3));
                         dn_err *= 0.25;
                         const double dn_thresh = 0.0015 * fmax(fabs(static_cast<double>(yv)),
                                                                static_cast<double>(f_rms));
@@ -2719,7 +2855,7 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
                         const int fl = __ffs(dn_mask) - 1;
                         dn_mask &= dn_mask - 1u;
                         const int fd = feat0 + fl;
-                        double qv0 = 0.0, qv1 = 0.0, qv2 = 0.0, qv3 = 0.0;
+                        double qg0 = 0.0, qg1 = 0.0, qg2 = 0.0, qg3 = 0.0;
                         double zz0 = 0.0, zz1 = 0.0, zz2 = 0.0, zz3 = 0.0;
                         for (int s = 0; s < kStreams; ++s) {
                             const int w_r      = s * kWidth + fd;
@@ -2728,25 +2864,24 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
                             if (lane == fl) {
                                 const double zv_d = static_cast<double>(
                                     __bfloat162float(z[std::int64_t(t) * kTotal + w_r]));
-                                const double pv_d = hc_sigmoid_f64(dot_d);
                                 if (s == 0) {
-                                    qv0 = pv_d;
+                                    qg0 = dot_d;
                                     zz0 = zv_d;
                                 } else if (s == 1) {
-                                    qv1 = pv_d;
+                                    qg1 = dot_d;
                                     zz1 = zv_d;
                                 } else if (s == 2) {
-                                    qv2 = pv_d;
+                                    qg2 = dot_d;
                                     zz2 = zv_d;
                                 } else {
-                                    qv3 = pv_d;
+                                    qg3 = dot_d;
                                     zz3 = zv_d;
                                 }
                             }
                         }
                         if (lane == fl)
-                            yv = static_cast<float>(
-                                hc_collapse4_exact_f64(qv0, qv1, qv2, qv3, zz0, zz1, zz2, zz3));
+                            yv = hc_f64_to_f32_ro(
+                                hc_collapse4_exact_f64(qg0, qg1, qg2, qg3, zz0, zz1, zz2, zz3));
                     }
                 }
                 if constexpr (Tokens > 1) {
@@ -2948,11 +3083,43 @@ __global__ __launch_bounds__(256, HasInject ? 3 : 4) void hc_prefill_prep_v100_k
             float total = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) total += smem[w][tid];
-            const float inv = rsqrtf(total * (1.0f / float(kWidth)) + o.epsilon);
+            const bool bad =
+                !isfinite(total) || total > 1.0e34f || (o.epsilon < 1.0e-30f && total < 1.0e-30f);
+            const float inv = bad ? -1.0f : rsqrtf(total * (1.0f / float(kWidth)) + o.epsilon);
             s_inv[tid]      = inv;
-            stream_inv_out[std::int64_t(tok) * kStreams + tid] = inv;
+            if (!bad) stream_inv_out[std::int64_t(tok) * kStreams + tid] = inv;
         }
         __syncthreads();
+        if (__builtin_expect(s_inv[0] < 0.0f || s_inv[1] < 0.0f || s_inv[2] < 0.0f ||
+                                 s_inv[3] < 0.0f,
+                             false)) {
+#pragma unroll 1
+            for (int s = 0; s < kStreams; ++s) {
+                if (s_inv[s] < 0.0f) {
+                    const uint4 h_u4 = s_z[s][tid];
+                    const auto h     = common::load_vec<common::Bf16x8Pack>(&h_u4);
+                    double sq_d      = 0.0;
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const auto f = __bfloat1622float2(h.pair[p]);
+                        sq_d = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sq_d));
+                    }
+                    sq_d = hc_group_xor_sum_f64<32>(0xffffffffu, sq_d);
+                    if (lane == 0) smem_inj[warp][s] = sq_d;
+                }
+            }
+            __syncthreads();
+            if (tid < kStreams && s_inv[tid] < 0.0f) {
+                double tot_d = 0.0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) tot_d += smem_inj[w][tid];
+                const float inv =
+                    static_cast<float>(rsqrt(tot_d * (1.0 / double(kWidth)) + double(o.epsilon)));
+                s_inv[tid] = inv;
+                stream_inv_out[std::int64_t(tok) * kStreams + tid] = inv;
+            }
+            __syncthreads();
+        }
     }
 
     unsigned local_max    = 0u;
@@ -3438,7 +3605,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
 
         const auto exact_feature_warp = [&](int d, const double* uf_ptr, float dn_eb_in,
                                             double& out_dn_err) -> double {
-            double pv0 = 0.0, pv1 = 0.0, pv2 = 0.0, pv3 = 0.0;
+            double g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
             double zv0 = 0.0, zv1 = 0.0, zv2 = 0.0, zv3 = 0.0;
             double err_sum = 0.0;
             for (int s = 0; s < kStreams; ++s) {
@@ -3456,31 +3623,29 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
                     } else {
                         zv_f = __bfloat162float(z_bf16[std::int64_t(g_tok) * kTotal + w_r]);
                     }
-                    const double pv_d = hc_sigmoid_f64(dot_d);
                     const double zv_d = static_cast<double>(zv_f);
                     if (s == 0) {
-                        pv0 = pv_d;
+                        g0  = dot_d;
                         zv0 = zv_d;
                     } else if (s == 1) {
-                        pv1 = pv_d;
+                        g1  = dot_d;
                         zv1 = zv_d;
                     } else if (s == 2) {
-                        pv2 = pv_d;
+                        g2  = dot_d;
                         zv2 = zv_d;
                     } else {
-                        pv3 = pv_d;
+                        g3  = dot_d;
                         zv3 = zv_d;
                     }
                     if (dn_eb_in > 0.0f) {
                         const double eg = hc_up_logit_err_f64(
                             dot_d, w_up_l2[w_r], up_scales[w_r], dn_eb_in);
-                        err_sum += hc_sigmoid_err_f64(dot_d, eg, zv_d, pv_d);
+                        err_sum += hc_sigmoid_err_f64(dot_d, eg, zv_d, hc_sigmoid_f64(dot_d));
                     }
                 }
             }
             out_dn_err = err_sum * 0.25;
-            return (lane == 0) ? hc_collapse4_exact_f64(pv0, pv1, pv2, pv3, zv0, zv1, zv2, zv3)
-                               : 0.0;
+            return (lane == 0) ? hc_collapse4_exact_f64(g0, g1, g2, g3, zv0, zv1, zv2, zv3) : 0.0;
         };
 
         if (__builtin_expect(!fb_u && !fb_z, true)) {
@@ -3560,7 +3725,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
                         double dn_err    = 0.0;
                         const double val = exact_feature_warp(fd, uf, u_dn_ebt, dn_err);
                         if (lane == 0) {
-                            const float vf = static_cast<float>(val);
+                            const float vf = hc_f64_to_f32_ro(val);
                             out_x[std::int64_t(g_tok) * kWidth + fd] = common::bf16_rn(vf);
                             const double dn_thresh = 0.0015 * fmax(fabs(static_cast<double>(vf)),
                                                                    static_cast<double>(warp_rms));
@@ -3595,7 +3760,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
                                 const double val = exact_feature_warp(fd, s_u_f64, 0.0f, dummy_err);
                                 if (lane == 0)
                                     out_x[std::int64_t(g_tok) * kWidth + fd] =
-                                        common::bf16_rn(static_cast<float>(val));
+                                        common::bf16_rn(hc_f64_to_f32_ro(val));
                             }
                         }
                     }
@@ -3614,7 +3779,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
                 const double val = exact_feature_warp(fd, uf_use, 0.0f, dummy_err);
                 if (lane == 0)
                     out_x[std::int64_t(g_tok) * kWidth + fd] =
-                        common::bf16_rn(static_cast<float>(val));
+                        common::bf16_rn(hc_f64_to_f32_ro(val));
             }
         }
     }
@@ -3754,6 +3919,13 @@ std::size_t capacity_v100_h2048(LinearPolicy, LinearPolicy, bool, int first, int
     return peak;
 }
 
+// Kernel-only zero initializer (zero cudaMemsetAsync -> legal inside switchable DecodeGraphSection).
+__global__ __launch_bounds__(256) void hc_zero_u32_v100_kernel(unsigned* __restrict__ dst,
+                                                               std::size_t count) {
+    const std::size_t idx = std::size_t(blockIdx.x) * 256 + threadIdx.x;
+    if (idx < count) dst[idx] = 0u;
+}
+
 template <bool Combine>
 void launch_prefill_cublas_v100(Weights w, hc::Operands o, const __nv_bfloat16* z_base,
                                 __nv_bfloat16* x_base, float* j_base, int total_m,
@@ -3768,7 +3940,8 @@ void launch_prefill_cublas_v100(Weights w, hc::Operands o, const __nv_bfloat16* 
     const bool unit      = Combine && (o.injection == nullptr);
 
     const auto pw = allocate_prefill_weights(local);
-    CUDA_CHECK(cudaMemsetAsync(pw.max_w_up_l2, 0, sizeof(float), stream));
+    hc_zero_u32_v100_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<unsigned*>(pw.max_w_up_l2), 1);
+    CUDA_CHECK(cudaGetLastError());
     hc_decode_fp8_up_weights_v100_kernel<true><<<64, 256, 0, stream>>>(
         up_codes, up_sc, pw.w_up_fp16, pw.max_w_up_l2, pw.w_up_l2);
     CUDA_CHECK(cudaGetLastError());
@@ -3888,7 +4061,12 @@ void launch_v100_h2048_legacy(Weights w, const __nv_bfloat16* z_base, __nv_bfloa
         }
 
         const int splits = hc_down_fp64_2d_splits(m);
-        if (splits > 1) CUDA_CHECK(cudaMemsetAsync(s.down_sum, 0, s.zero_bytes, stream));
+        if (splits > 1) {
+            const std::size_t n_u32 = s.zero_bytes / sizeof(unsigned);
+            hc_zero_u32_v100_kernel<<<common::div_up(int(n_u32), 256), 256, 0, stream>>>(
+                reinterpret_cast<unsigned*>(s.down_sum), n_u32);
+            CUDA_CHECK(cudaGetLastError());
+        }
         hc_down_fp64_2d_v100_kernel<false>
             <<<dim3(kRank / 16, splits, common::div_up(m, 4)), 128, 0, stream>>>(
                 z_in, dn_codes, s.down_sum, s.down_abs_sum, m, splits);

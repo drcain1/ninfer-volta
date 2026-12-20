@@ -682,6 +682,75 @@ void add_combine_mix_cases(OpSuite& suite) {
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
+        "combine-norm-mix/fp8/turn6-rmsnorm-and-switchable-graph",
+        [] {
+            using enum ops::LinearPolicy;
+            auto e = cuda_environment().context.execution_view();
+            int failed = 0;
+
+            // Turn 6 P1 #4: Fused HC RMSNorm FP32 sum-of-squares overflow on finite BF16 h = 2^60.
+            // Also Turn 6 P2 #7: DecodeGraphSection switchable capture across M={1,2,4,16,20,32}.
+            mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
+            for (int r = 0; r < 256; ++r) {
+                quantized_weight::detail::store_u16_le(
+                    weights.down.payload, weights.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+            }
+            for (int r = 0; r < 8192; ++r) {
+                quantized_weight::detail::store_u16_le(
+                    weights.up.payload, weights.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+            }
+            std::fill(weights.inject.bits.begin(), weights.inject.bits.end(), f32_to_bf16(0.F));
+            weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
+            weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
+            weights.dj.copy_from_host(weights.inject.bits.data(), weights.dj.bytes());
+
+            const float huge60 = std::ldexp(1.F, 60);
+            for (int m : {1, 2, 4, 16, 20, 32, 33, 1025}) {
+                hc::Fixture n(Form::CombineNorm, m, false, 2048);
+                n.epsilon = 1e-5F;
+                std::fill(n.h.begin(), n.h.end(), huge60);
+                std::fill(n.block.begin(), n.block.end(), 0.F);
+                std::fill(n.injection.begin(), n.injection.end(), 1.F);
+                std::fill(n.weight.begin(), n.weight.end(), 0.F);
+                n.upload(e.stream());
+
+                mix::fp8::Fixture v(weights, m, false, A16Only);
+                const auto cap =
+                    ops::hc_combine_norm_mix_workspace_capacity_bytes(weights.bound, m, m);
+                GuardedDeviceBuffer storage(std::max<std::size_t>(256, cap));
+                MemoryArena arena(storage.span());
+                auto run = [&] {
+                    arena.reset();
+                    ops::hc_combine_norm_mix(n.th, n.tb, n.tj, n.tw, n.epsilon, weights.bound,
+                                             arena, n.tr, v.x, v.j, e);
+                };
+                if (m <= 32) {
+                    DecodeGraphDefinition def;
+                    DecodeGraphSection section;
+                    def.capture(e.stream(), [&] { section.capture(e.stream(), run); });
+                    DecodeGraphExecutable graph;
+                    graph.instantiate(def);
+                    graph.launch(e.stream());
+                } else {
+                    run();
+                }
+                cuda_synchronize(e.stream());
+
+                const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                for (int c = 0; c < m; ++c) {
+                    const float gx = ax[std::size_t(c) * 2048 + 0];
+                    if (!std::isfinite(gx) || std::fabs(gx - 0.5F) > 0.004F) {
+                        std::cerr << "combine-norm-mix turn6-P1#4/P2#7 M=" << m << " col=" << c
+                                  << " gx=" << gx << " (expected 0.5)\n";
+                        ++failed;
+                        break;
+                    }
+                }
+            }
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
     for (bool final : {false, true}) {
         suite.add(final ? "combine-norm-mix/bf16/unit-final/alias" : "combine-norm-mix/bf16/alias",
                   [=] {

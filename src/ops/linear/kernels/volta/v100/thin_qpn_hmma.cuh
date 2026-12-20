@@ -259,8 +259,8 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                             if constexpr (std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
                                 fused_v = volta_swiglu_f64_to_f32(ex_g, ex_u);
                             } else {
-                                val   = static_cast<float>(ex_g);
-                                u_val = static_cast<float>(ex_u);
+                                val   = volta_f64_to_f32_ro(ex_g);
+                                u_val = volta_f64_to_f32_ro(ex_u);
                             }
                         }
                     }

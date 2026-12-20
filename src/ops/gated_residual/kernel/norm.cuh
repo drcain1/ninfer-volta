@@ -5,6 +5,16 @@
 #include "ops/common/cuda/memory.cuh"
 
 namespace ninfer::ops::detail::hc {
+__device__ __forceinline__ double hc_warp_sum_f64(double v) {
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const int lo = __shfl_xor_sync(0xffffffffu, __double2loint(v), d);
+        const int hi = __shfl_xor_sync(0xffffffffu, __double2hiint(v), d);
+        v += __hiloint2double(hi, lo);
+    }
+    return v;
+}
+
 // A CTA owns every read and write of one (stream,column), including exact in-place updates.
 template <int Width, Form Kind, int Block>
 __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t first) {
@@ -36,10 +46,33 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
         sum += x.x * x.x + x.y * x.y;
     }
     __shared__ float warp_sums[Block / common::kWarpSize];
+    __shared__ double warp_sums_d[Block / common::kWarpSize];
     __shared__ float inverse;
     const float total = common::block_reduce_sum<Block>(sum, warp_sums);
-    if (threadIdx.x == 0) inverse = rsqrtf(total * (1.0f / Width) + o.epsilon);
+    if (threadIdx.x == 0) {
+        const bool bad =
+            !isfinite(total) || total > 1.0e34f || (o.epsilon < 1.0e-30f && total < 1.0e-30f);
+        inverse = bad ? -1.0f : rsqrtf(total * (1.0f / Width) + o.epsilon);
+    }
     __syncthreads();
+    if (__builtin_expect(inverse < 0.0f, false)) {
+        double sum_d = 0.0;
+#pragma unroll
+        for (int v = 0; v < kValues; ++v) {
+            const auto x = __bfloat1622float2(values[v]);
+            sum_d        = fma(double(x.x), double(x.x), fma(double(x.y), double(x.y), sum_d));
+        }
+        sum_d = hc_warp_sum_f64(sum_d);
+        if ((threadIdx.x & 31) == 0) warp_sums_d[threadIdx.x >> 5] = sum_d;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            double total_d = 0.0;
+#pragma unroll
+            for (int w = 0; w < Block / common::kWarpSize; ++w) total_d += warp_sums_d[w];
+            inverse = static_cast<float>(rsqrt(total_d * (1.0 / double(Width)) + double(o.epsilon)));
+        }
+        __syncthreads();
+    }
 #pragma unroll
     for (int v = 0; v < kValues; ++v) {
         const int d = threadIdx.x + v * Block;
@@ -88,18 +121,71 @@ __launch_bounds__(Block* Rows) __global__ void norm_vector_kernel(Operands o, st
     }
     float inverse;
     if constexpr (kWarps == 1) {
-        inverse = rsqrtf(common::warp_sum(sum) * (1.F / Width) + o.epsilon);
+        const float total = common::warp_sum(sum);
+        if (__builtin_expect(
+                !isfinite(total) || total > 1.0e34f || (o.epsilon < 1.0e-30f && total < 1.0e-30f),
+                false)) {
+            double sum_d = 0.0;
+#pragma unroll
+            for (int v = 0; v < kSlots; ++v) {
+                const int d = tid + v * Block;
+                if (d < kVectors) {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const auto x = __bfloat1622float2(values[v].pair[i]);
+                        sum_d = fma(double(x.x), double(x.x), fma(double(x.y), double(x.y), sum_d));
+                    }
+                }
+            }
+            const double tot_d = hc_warp_sum_f64(sum_d);
+            inverse = static_cast<float>(rsqrt(tot_d * (1.0 / double(Width)) + double(o.epsilon)));
+        } else {
+            inverse = rsqrtf(total * (1.F / Width) + o.epsilon);
+        }
     } else {
         __shared__ float sums[Rows][kWarps], inverses[Rows];
+        __shared__ double sums_d[Rows][kWarps];
         const int warp = tid / common::kWarpSize, lane = tid % common::kWarpSize;
         sum = common::warp_reduce_sum(sum);
         if (lane == 0) sums[local_row][warp] = sum;
         __syncthreads();
         if (warp == 0) {
             sum = common::warp_reduce_sum(lane < kWarps ? sums[local_row][lane] : 0.F);
-            if (lane == 0) inverses[local_row] = rsqrtf(sum * (1.F / Width) + o.epsilon);
+            if (lane == 0) {
+                const bool bad = !isfinite(sum) || sum > 1.0e34f ||
+                                 (o.epsilon < 1.0e-30f && sum < 1.0e-30f);
+                inverses[local_row] = bad ? -1.0f : rsqrtf(sum * (1.F / Width) + o.epsilon);
+            }
         }
         __syncthreads();
+        if (__builtin_expect(__syncthreads_or(inverses[local_row] < 0.0f) != 0, false)) {
+            double sum_d = 0.0;
+            if (inverses[local_row] < 0.0f) {
+#pragma unroll
+                for (int v = 0; v < kSlots; ++v) {
+                    const int d = tid + v * Block;
+                    if (d < kVectors) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const auto x = __bfloat1622float2(values[v].pair[i]);
+                            sum_d =
+                                fma(double(x.x), double(x.x), fma(double(x.y), double(x.y), sum_d));
+                        }
+                    }
+                }
+            }
+            sum_d = hc_warp_sum_f64(sum_d);
+            if (lane == 0) sums_d[local_row][warp] = sum_d;
+            __syncthreads();
+            if (warp == 0 && lane == 0 && inverses[local_row] < 0.0f) {
+                double tot_d = 0.0;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w) tot_d += sums_d[local_row][w];
+                inverses[local_row] =
+                    static_cast<float>(rsqrt(tot_d * (1.0 / double(Width)) + double(o.epsilon)));
+            }
+            __syncthreads();
+        }
         inverse = inverses[local_row];
     }
 #pragma unroll

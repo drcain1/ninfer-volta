@@ -165,6 +165,32 @@ __device__ __forceinline__ float volta_epilogue_addend(const Epilogue& epilogue,
         return 0.0f;
 }
 
+// IEEE-754 FP64 -> FP32 round-to-odd (Boldo-Melquiond): guarantees common::bf16_rn(f) is
+// bit-for-bit identical to direct FP64 -> BF16 round-to-nearest-even for all 2^64 doubles
+// (preventing double rounding at the BF16 overflow midpoint 2^128 - 2^119 and all interior ties),
+// while remaining within <= 1 FP32 ULP for FP32 outputs.
+__device__ __forceinline__ float volta_f64_to_f32_ro(double v) {
+    if (!isfinite(v) || v == 0.0) return static_cast<float>(v);
+    const unsigned long long u      = static_cast<unsigned long long>(__double_as_longlong(v));
+    const unsigned sign             = static_cast<unsigned>((u >> 32) & 0x80000000ULL);
+    const int exp_d                 = int((u >> 52) & 0x7ffULL) - 1023;
+    const unsigned long long mant_d = u & 0x000fffffffffffffULL;
+    if (exp_d >= 128) return __uint_as_float(sign | 0x7f800000u);
+    if (exp_d >= -126) {
+        const unsigned m23    = static_cast<unsigned>(mant_d >> 29);
+        const unsigned sticky = (mant_d & ((1ULL << 29) - 1ULL)) != 0ULL ? 1u : 0u;
+        return __uint_as_float(sign | (static_cast<unsigned>(exp_d + 127) << 23) | (m23 | sticky));
+    }
+    if (exp_d >= -149) {
+        const unsigned long long sig = (1ULL << 52) | mant_d;
+        const int sh                 = 29 + (-126 - exp_d);
+        const unsigned m23           = static_cast<unsigned>(sig >> sh);
+        const unsigned sticky        = (sig & ((1ULL << sh) - 1ULL)) != 0ULL ? 1u : 0u;
+        return __uint_as_float(sign | (m23 | sticky));
+    }
+    return __uint_as_float(sign | 1u);
+}
+
 __device__ __forceinline__ double volta_silu_f64(double x) {
     if (!isfinite(x)) return isnan(x) ? x : (x > 0.0 ? x : 0.0);
     if (x >= 0.0) return x / (1.0 + exp(-x));
@@ -173,7 +199,7 @@ __device__ __forceinline__ double volta_silu_f64(double x) {
 }
 
 __device__ __forceinline__ float volta_swiglu_f64_to_f32(double g, double u) {
-    return static_cast<float>(volta_silu_f64(g) * u);
+    return volta_f64_to_f32_ro(volta_silu_f64(g) * u);
 }
 
 template <class Output, class Epilogue>
@@ -182,7 +208,8 @@ __device__ __forceinline__ void volta_apply_pair_f64(const Epilogue& epilogue, O
     if constexpr (std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
         output.store(row, token, volta_swiglu_f64_to_f32(gate, up));
     } else {
-        epilogue.apply_pair(output, row, token, static_cast<float>(gate), static_cast<float>(up));
+        epilogue.apply_pair(output, row, token, volta_f64_to_f32_ro(gate),
+                            volta_f64_to_f32_ro(up));
     }
 }
 
@@ -1062,7 +1089,7 @@ __device__ __forceinline__ double volta_fallback_dot_f64_raw(Operands p, int row
 template <class Operands>
 __device__ __forceinline__ float volta_fallback_dot_f64(Operands p, int row, int token,
                                                         double extra_add = 0.0) {
-    return static_cast<float>(volta_fallback_dot_f64_raw(p, row, token, extra_add));
+    return volta_f64_to_f32_ro(volta_fallback_dot_f64_raw(p, row, token, extra_add));
 }
 
 // Coalesced warp-cooperative exact FP64 fallback reading predecoded row-major FP16 weights
@@ -1200,7 +1227,7 @@ __device__ __forceinline__ double volta_fallback_dot_predecoded_f64_raw(
 template <class Operands>
 __device__ __forceinline__ float volta_fallback_dot_predecoded_f64(
     Operands p, const half* __restrict__ weights, int row, int token, double extra_add = 0.0) {
-    return static_cast<float>(
+    return volta_f64_to_f32_ro(
         volta_fallback_dot_predecoded_f64_raw(p, weights, row, token, extra_add));
 }
 
