@@ -1371,6 +1371,72 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             check_feature0(tag.c_str(), w, vals, exp_v);
                         }
                     }
+
+                    // Turn 11 P1: overlapping 2^-24 anchor neighborhoods (A = 1 - 2^-24,
+                    // logits [A, 1+2^-51, 1, A] with z=[-C, +C, -C, +C], C=162*2^47 -> ~0.49767396),
+                    // plus stream permutation and immediately-inside (1 - 2^-25) / outside
+                    // (1 - 2^-23) radius variants.
+                    {
+                        const int perms[4][4] = {
+                            {0, 1, 2, 3}, // exact Turn 11 ordering at boundary 1 - 2^-24
+                            {2, 3, 1, 0}, // permuted streams at boundary 1 - 2^-24
+                            {0, 1, 2, 3}, // immediately inside radius: A = 1 - 2^-25
+                            {0, 1, 2, 3}, // immediately outside radius: A = 1 - 2^-23
+                        };
+                        const int r1_exp[4] = {-16, -16, -17, -15}; // delta = 2^-24, 2^-24, 2^-25, 2^-23
+                        const float c_val   = std::ldexp(162.F, 47);
+                        const double p1     = 1.0 / (1.0 + std::exp(-1.0));
+                        const double exp_v =
+                            0.25 * double(c_val) * p1 * (1.0 - p1) * std::ldexp(1.0, -51);
+                        for (int variant = 0; variant < 4; ++variant) {
+                            f::Weights w(f::Pattern::Zero, width, rank);
+                            set_unit_scales(w);
+                            // Three down ranks read stream 0 feature 1 (+2^54); stream 1 feature 1
+                            // is -2^54 so feature 1 cancels to 0 with zero up weights.
+                            w.down.payload[1]                        = 0x48u; // rank 0: +4
+                            w.down.payload[std::size_t(w.total) + 1] = 0x48u; // rank 1: +4
+                            w.down.payload[std::size_t(2 * w.total) + 1] = 0x48u; // rank 2: +4
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 0,
+                                f32_to_bf16(std::ldexp(1.F, 8)));
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2,
+                                f32_to_bf16(std::ldexp(1.F, r1_exp[variant])));
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 4,
+                                f32_to_bf16(std::ldexp(1.F, -43)));
+                            // Logical roles: 0 -> (1,-1,0) z=-C; 1 -> (1,0,1) z=+C;
+                            //                2 -> (1,0,0)  z=-C; 3 -> (1,-1,0) z=+C.
+                            const std::uint8_t up_w[4][3] = {
+                                {0x38u, 0xb8u, 0x00u},
+                                {0x38u, 0x00u, 0x38u},
+                                {0x38u, 0x00u, 0x00u},
+                                {0x38u, 0xb8u, 0x00u},
+                            };
+                            const float z_role[4] = {-c_val, c_val, -c_val, c_val};
+                            for (int s = 0; s < 4; ++s) {
+                                const int role = perms[variant][s];
+                                for (int rk = 0; rk < 3; ++rk)
+                                    w.up.payload[std::size_t(s * width) * rank + rk] =
+                                        up_w[role][rk];
+                                quantized_weight::detail::store_u16_le(
+                                    w.up.payload, w.up.scale_plane_offset + 2 * (s * width),
+                                    f32_to_bf16(std::ldexp(1.F, -62)));
+                            }
+                            upload_w(w);
+                            std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                            for (int tok = 0; tok < f::Catalog; ++tok) {
+                                const std::size_t base = std::size_t(tok) * w.total;
+                                vals[base + 1]         = std::ldexp(1.F, 54);
+                                vals[base + width + 1] = -std::ldexp(1.F, 54);
+                                for (int s = 0; s < 4; ++s)
+                                    vals[base + s * width] = z_role[perms[variant][s]];
+                            }
+                            const std::string tag =
+                                "turn11-P1 connected-anchor-v" + std::to_string(variant);
+                            check_feature0(tag.c_str(), w, vals, exp_v);
+                        }
+                    }
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});

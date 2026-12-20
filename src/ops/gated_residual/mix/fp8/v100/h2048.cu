@@ -690,32 +690,60 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
                 p1              = 0.5 * hg;
                 p3              = (hg != 0.0) ? hc_half_tanh_rem5_f64(hg) : 0.0;
             } else {
-                // Anchor to the dominant-magnitude active stream (max |z|, tie-broken by min r)
-                // within 2^-24 in |a| (Sterbenz exact, guarantees p4 rounding error <= 2^-79 so
-                // even 1-ULP FP64 logit differences retain >=24 bits relative accuracy while
-                // distant streams like -1.25 cannot pollute a close canceling pair).
-                double best_z = fabs(zs);
-                int best_r    = s;
-                double anchor = a_abs;
+                // Partition active (z != 0, 0.5 < |a| <= 745) streams into transitive connected
+                // components under edge ||a_u| - |a_v|| <= 2^-24 (4 vertices => max 3-edge
+                // diameter <= 3 * 2^-24 < 2^-22: Sterbenz exact, p4 rounding error <= 2^-77 =>
+                // >=22 bits accuracy on 1-ULP FP64 logit diffs, and guaranteed identical canonical
+                // anchor (max |z|, min r) for every pair within 2^-24 regardless of permutation).
+                if (a_abs <= 745.0) {
+                    unsigned comp = 1u << s;
 #pragma unroll 1
-                for (int r = 0; r < 4; ++r) {
-                    const double zr = fabs(sel(r, z0, z1, z2, z3));
-                    if (zr == 0.0) continue;
-                    const double rh = sel(r, gh0, gh1, gh2, gh3);
-                    const double rl = sel(r, gl0, gl1, gl2, gl3);
-                    if (!isfinite(rh) || !isfinite(rl)) continue;
-                    const double rsm = rh + rl;
-                    const double ra  = fabs(isfinite(rsm) ? rsm : rh);
-                    if (ra > 0.5 && ra <= 745.0 && fabs(a_abs - ra) <= 0x1p-24 &&
-                        (zr > best_z || (zr == best_z && r < best_r))) {
-                        best_z = zr;
-                        best_r = r;
-                        anchor = ra;
+                    for (int pass = 0; pass < 3; ++pass) {
+                        unsigned next = comp;
+#pragma unroll 1
+                        for (int u = 0; u < 4; ++u) {
+                            if ((comp & (1u << u)) == 0u) continue;
+                            const double uh  = sel(u, gh0, gh1, gh2, gh3);
+                            const double ul  = sel(u, gl0, gl1, gl2, gl3);
+                            const double usm = uh + ul;
+                            const double ua  = fabs(isfinite(usm) ? usm : uh);
+#pragma unroll 1
+                            for (int v = 0; v < 4; ++v) {
+                                if ((next & (1u << v)) != 0u) continue;
+                                if (sel(v, z0, z1, z2, z3) == 0.0) continue;
+                                const double vh = sel(v, gh0, gh1, gh2, gh3);
+                                const double vl = sel(v, gl0, gl1, gl2, gl3);
+                                if (!isfinite(vh) || !isfinite(vl)) continue;
+                                const double vsm = vh + vl;
+                                const double va  = fabs(isfinite(vsm) ? vsm : vh);
+                                if (va > 0.5 && va <= 745.0 && fabs(ua - va) <= 0x1p-24)
+                                    next |= (1u << v);
+                            }
+                        }
+                        if (next == comp) break;
+                        comp = next;
                     }
-                }
-                if (anchor != a_abs) {
-                    d_abs = (a_abs - anchor) + d_abs;
-                    a_abs = anchor;
+                    double best_z = fabs(zs);
+                    int best_r    = s;
+                    double anchor = a_abs;
+#pragma unroll 1
+                    for (int r = 0; r < 4; ++r) {
+                        if ((comp & (1u << r)) == 0u) continue;
+                        const double zr  = fabs(sel(r, z0, z1, z2, z3));
+                        const double rh  = sel(r, gh0, gh1, gh2, gh3);
+                        const double rl  = sel(r, gl0, gl1, gl2, gl3);
+                        const double rsm = rh + rl;
+                        const double ra  = fabs(isfinite(rsm) ? rsm : rh);
+                        if (zr > best_z || (zr == best_z && r < best_r)) {
+                            best_z = zr;
+                            best_r = r;
+                            anchor = ra;
+                        }
+                    }
+                    if (anchor != a_abs) {
+                        d_abs = (a_abs - anchor) + d_abs;
+                        a_abs = anchor;
+                    }
                 }
                 if (a_abs > 2.0) {
                     const double q = hc_sigmoid_f64(-a_abs);
