@@ -15,6 +15,7 @@
 #include <math_constants.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -34,6 +35,7 @@ constexpr int kWidth   = 2048;
 constexpr int kStreams = hc::kStreams; // 4
 constexpr int kTotal   = kWidth * kStreams; // 8192
 constexpr int kRank    = 256;
+constexpr int kPartStride = kRank + kStreams; // 260 floats per stream (M <= 2)
 constexpr int kFusedGemvMaxM        = 2;
 constexpr int kFusedHmmaMaxM        = 16;
 constexpr int kFusedHmmaBatchedMaxM = 16;   // fused HMMA only for decode/spec (M <= 16)
@@ -118,6 +120,20 @@ __device__ __forceinline__ float hc_up_apply_scale_256(float acc, float inv,
                               static_cast<double>(__bfloat162float(row_scale)));
 }
 
+template <class KernelFn>
+inline void hc_prefer_max_smem_once(KernelFn kernel, cudaStream_t stream) {
+    static std::atomic<bool> configured{false};
+    if (configured.load(std::memory_order_relaxed)) return;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
+        status == cudaStreamCaptureStatusNone) {
+        (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
+                                   cudaFuncAttributePreferredSharedMemoryCarveout,
+                                   cudaSharedmemCarveoutMaxShared);
+        configured.store(true, std::memory_order_relaxed);
+    }
+}
+
 __device__ __forceinline__ bool hc_bf16_exact_bin(float y, float eb) {
     if (!isfinite(y) || !isfinite(eb)) return false;
     if (eb <= 0.0f) return true;
@@ -135,7 +151,7 @@ __device__ __forceinline__ double hc_silu_err_f64(double x64, double dx64, doubl
     if (!isfinite(x64) || !isfinite(dx64) || !isfinite(u64)) return double(CUDART_INF_F);
     if (dx64 <= 0.0) return 1.0e-14 * fabs(u64);
     double du = 1.102 * dx64 + 1.0e-14 * fabs(u64);
-    if (x64 < -2.0) {
+    if (__builtin_expect(x64 < -2.0 && dx64 > 1.0e-7, false)) {
         const double x_lo = x64 - dx64;
         const double x_hi = x64 + dx64;
         if (isfinite(x_lo) && isfinite(x_hi)) {
@@ -1297,11 +1313,11 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_v100_kernel(
 }
 
 // ---------- Down M >= 3: 2D 4x4 Register-Tiled Native Volta FP64 Split-K FMA ----------
-// Each warp computes 4 down rows x 4 tokens (16 double accumulators), amortizing FP32->FP64
-// conversions 4x (0.5 F2F/DFMA vs 2.0 F2F/DFMA) and z loads 4x, using the exact FP8 bound
-// |w_k/256| <= 1.75 so |acc - z.w| <= 1e-12 * (1.7501 * ||z||_1).
+// Each warp computes 4 down rows x 4 tokens (16 double accumulators, 0 SMEM barriers in K loop),
+// amortizing FP32->FP64 conversions 4x and z loads 4x. Only warp 0 tracks z_l1/z_nf (broadcast via
+// 16 B SMEM once after the K loop), and CacheW=true keeps the 2 MiB W_down hot in 6 MiB L2 for M>4.
 // PreFp16=false reads BF16 z_ptr; PreFp16=true reads power-of-2 scaled FP16 z_ptr.
-template <bool PreFp16 = false>
+template <bool PreFp16 = false, bool CacheW = false>
 __global__ __launch_bounds__(128, 4) void hc_down_fp64_2d_v100_kernel(
     const void* __restrict__ z_ptr, const std::uint8_t* __restrict__ codes,
     double* __restrict__ down_sum, float* __restrict__ down_abs_sum, int count, int num_splits) {
@@ -1313,6 +1329,8 @@ __global__ __launch_bounds__(128, 4) void hc_down_fp64_2d_v100_kernel(
     const int tok0        = int(blockIdx.z) * 4;
     const int local_count = min(4, count - tok0);
     if (local_count <= 0) return;
+
+    __shared__ float s_zabs[4];
 
     const int block_k = kTotal / num_splits;
     const int k_begin = split * block_k;
@@ -1328,8 +1346,9 @@ __global__ __launch_bounds__(128, 4) void hc_down_fp64_2d_v100_kernel(
         uint2 cw[4];
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            cw[r] = __ldcs(
-                reinterpret_cast<const uint2*>(codes + std::int64_t(row0 + r) * kTotal + k));
+            const auto* wp =
+                reinterpret_cast<const uint2*>(codes + std::int64_t(row0 + r) * kTotal + k);
+            cw[r] = CacheW ? __ldg(wp) : __ldcs(wp);
         }
         const int kv = k >> 3;
         uint4 zv[4]{};
@@ -1357,18 +1376,24 @@ __global__ __launch_bounds__(128, 4) void hc_down_fp64_2d_v100_kernel(
                 const unsigned w0 = (sub == 0) ? zv[t].x : zv[t].z;
                 const unsigned w1 = (sub == 0) ? zv[t].y : zv[t].w;
                 if constexpr (PreFp16) {
-                    z_nf_acc[t] |=
-                        ((w0 & 0x7fff7fffu) + 0x04000400u) | ((w1 & 0x7fff7fffu) + 0x04000400u);
+                    if (warp == 0) {
+                        z_nf_acc[t] |= ((w0 & 0x7fff7fffu) + 0x04000400u) |
+                                       ((w1 & 0x7fff7fffu) + 0x04000400u);
+                    }
                     af_lo[t] = __half22float2(*reinterpret_cast<const half2*>(&w0));
                     af_hi[t] = __half22float2(*reinterpret_cast<const half2*>(&w1));
                 } else {
-                    z_nf_acc[t] |=
-                        ((w0 & 0x7fff7fffu) + 0x00800080u) | ((w1 & 0x7fff7fffu) + 0x00800080u);
+                    if (warp == 0) {
+                        z_nf_acc[t] |= ((w0 & 0x7fff7fffu) + 0x00800080u) |
+                                       ((w1 & 0x7fff7fffu) + 0x00800080u);
+                    }
                     af_lo[t] = common::bf16x2_bits_to_float2(w0);
                     af_hi[t] = common::bf16x2_bits_to_float2(w1);
                 }
-                z_l1[t] += fabsf(af_lo[t].x) + fabsf(af_lo[t].y) + fabsf(af_hi[t].x) +
-                           fabsf(af_hi[t].y);
+                if (warp == 0) {
+                    z_l1[t] += (fabsf(af_lo[t].x) + fabsf(af_lo[t].y)) +
+                               (fabsf(af_hi[t].x) + fabsf(af_hi[t].y));
+                }
             }
             auto step_4x4 = [&](const double (&da)[4], const double (&dw)[4]) {
 #pragma unroll
@@ -1426,26 +1451,36 @@ __global__ __launch_bounds__(128, 4) void hc_down_fp64_2d_v100_kernel(
         }
     }
 
+    if (warp == 0) {
+        unsigned z_nf = 0u;
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            if ((z_nf_acc[t] & 0x80008000u) != 0u) z_nf |= (1u << t);
+        }
+        z_nf = hc_group_xor_or_u32<32>(0xffffffffu, z_nf);
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float l1_tot = z_l1[t];
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) l1_tot += __shfl_xor_sync(0xffffffffu, l1_tot, d);
+            if (lane == 0) {
+                const bool tok_nf = ((z_nf & (1u << t)) != 0u) || !isfinite(l1_tot);
+                s_zabs[t]         = tok_nf ? CUDART_INF_F : (1.7501f * l1_tot);
+            }
+        }
+    }
+    __syncthreads();
+
     unsigned w_nan_bits = 0u;
-    unsigned z_nf       = 0u;
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         if ((w_nan_acc[r] & 0x80808080u) != 0u) w_nan_bits |= (1u << r);
     }
-#pragma unroll
-    for (int t = 0; t < 4; ++t) {
-        if ((z_nf_acc[t] & 0x80008000u) != 0u) z_nf |= (1u << t);
-    }
-    z_nf       = hc_group_xor_or_u32<32>(0xffffffffu, z_nf);
     w_nan_bits = hc_group_xor_or_u32<32>(0xffffffffu, w_nan_bits);
 #pragma unroll
     for (int t = 0; t < 4; ++t) {
         if (t < local_count) {
-            float l1_tot = z_l1[t];
-#pragma unroll
-            for (int d = 16; d > 0; d >>= 1) l1_tot += __shfl_xor_sync(0xffffffffu, l1_tot, d);
-            const bool tok_nf    = ((z_nf & (1u << t)) != 0u) || !isfinite(l1_tot);
-            const float base_abs = tok_nf ? CUDART_INF_F : (1.7501f * l1_tot);
+            const float base_abs = s_zabs[t];
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const double sum_d = hc_group_xor_sum_f64<32>(0xffffffffu, acc[r][t]);
@@ -1486,30 +1521,6 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
     const int tok = int(blockIdx.x);
     const int row = int(threadIdx.x); // 0..255
     if (tok >= count) return;
-    if (inj_partials && j_out && row < 32) {
-        const auto* pt    = inj_partials + std::int64_t(tok) * kStreams * kStreams;
-        const auto* pa    = inj_abs_partials + std::int64_t(tok) * kStreams * kStreams;
-        const auto* zx_u4 = reinterpret_cast<const uint4*>(z_bf16 + std::int64_t(tok) * kTotal);
-#pragma unroll 1
-        for (int s = 0; s < kStreams; ++s) {
-            double v = (pt[0 * kStreams + s] + pt[1 * kStreams + s]) +
-                       (pt[2 * kStreams + s] + pt[3 * kStreams + s]);
-            const double va = (static_cast<double>(pa[0 * kStreams + s]) +
-                               static_cast<double>(pa[1 * kStreams + s])) +
-                              (static_cast<double>(pa[2 * kStreams + s]) +
-                               static_cast<double>(pa[3 * kStreams + s]));
-            if (__builtin_expect(
-                    w_inj && (!isfinite(v) || !isfinite(va) ||
-                              (va > 0.0 && 1.0e-12 * va > 1.0e-6 * fmax(1.0, fabs(v)))),
-                    false)) {
-                v = hc_exact_bf16_inj_dot_f64(
-                    row, w_inj + s * kTotal, [zx_u4](int vec) { return __ldg(zx_u4 + vec); });
-            }
-            if (row == 0)
-                j_out[std::int64_t(tok) * kStreams + s] =
-                    static_cast<float>(2.0 * hc_sigmoid_f64(v * 0.25));
-        }
-    }
 
     const double acc          = down_sum[std::int64_t(tok) * kRank + row];
     const float abs_sum       = down_abs_sum[std::int64_t(tok) * kRank + row];
@@ -1521,6 +1532,8 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
 
     __shared__ double s_post_dsq[8];
     __shared__ unsigned s_nf[8];
+    __shared__ double s_post_dsq2[8];
+    __shared__ unsigned s_nf2[8];
     __shared__ unsigned wmax[8];
     __shared__ unsigned s_ufb[8];
     __shared__ float s_eusq[8];
@@ -1591,7 +1604,6 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
 
     // Refine down-stage in exact 32-bin FP64 ONCE here (8 warps in parallel, ~40 us) whenever
     // non-finite, large L2 down error (||du_dn||_2 > 2e-3), or u_fb occurs.
-    // Normal tokens carry exact residual du_dn into both u_eb and u_dn_eb for lazy 2-stage check.
     const bool tok_bad =
         (any_nf != 0u) || !isfinite(du_dn_l2) || (du_dn_l2 > 2.0e-3) || u_fb;
     const bool need_fb = nf_r || (tok_bad && du_dn > 0.0);
@@ -1657,12 +1669,11 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
         eu_sq_s += __shfl_down_sync(0xffffffffu, eu_sq_s, d);
         ur_sq_s += __shfl_down_sync(0xffffffffu, ur_sq_s, d);
     }
-    __syncthreads();
     if ((row & 31) == 0) {
-        s_post_dsq[row >> 5] = post_dsq_w;
-        s_nf[row >> 5]       = post_nf_w;
-        s_eusq[row >> 5]     = eu_sq_s;
-        s_ursq[row >> 5]     = ur_sq_s;
+        s_post_dsq2[row >> 5] = post_dsq_w;
+        s_nf2[row >> 5]       = post_nf_w;
+        s_eusq[row >> 5]      = eu_sq_s;
+        s_ursq[row >> 5]      = ur_sq_s;
     }
     __syncthreads();
     if (row == 0) {
@@ -1674,14 +1685,14 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
         for (int w = 0; w < 8; ++w) {
             tot_eu += static_cast<double>(s_eusq[w]);
             tot_ur += static_cast<double>(s_ursq[w]);
-            tot_post_dq += s_post_dsq[w];
-            post_nf |= s_nf[w];
+            tot_post_dq += s_post_dsq2[w];
+            post_nf |= s_nf2[w];
         }
-        // Exact Volta HMMA.884 fused 5-term RZ step bound (<= 2u/step) with sqrt(2) Cauchy-Schwarz
-        // factor covering arbitrary ||u_hi||_2 + ||u_lo/2048||_2 split:
-        // hc_up_hmma_small (M<=16): sqrt(2) * (32u + 1u + 3u) = 50.9u < 3.6e-6;
-        // hc_up_prefill (M>16):     sqrt(2) * (128u + 1u)    = 182.4u < 1.12e-5.
-        const double gamma_up = (count <= kFusedHmmaMaxM) ? 3.6e-6 : 1.12e-5;
+        // Exact 2-level Volta HMMA.884 RZ step bound (<= 2u/step, 8 steps/chunk = 16u) directly on
+        // ur_f = |u_hi| + |u_lo|/2048 (no sqrt(2) needed):
+        // hc_up_hmma_small (M<=16): (16u + 4u + 2u + 2u) = 24u * 6.02e-8 < 1.50e-6;
+        // hc_up_prefill (M>16):     (16u + 12u + 2u)     = 30u * 6.02e-8 < 1.85e-6.
+        const double gamma_up = (count <= kFusedHmmaMaxM) ? 1.50e-6 : 1.85e-6;
         const double eb =
             1.002 * (sqrt(tot_eu) + gamma_up * sqrt(tot_ur)) * static_cast<double>(u_inv);
         const double dn_eb_d = (post_nf != 0u) ? double(CUDART_INF_F) : (1.002 * sqrt(tot_post_dq));
@@ -1692,6 +1703,30 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
         u_dn_eb_out[tok] = (!isfinite(dn_eb_d) || dn_eb_d > 3.0e38)
                                ? CUDART_INF_F
                                : (dn_eb_d > 0.0 ? fmaxf(static_cast<float>(dn_eb_d), 1.0e-38f) : 0.0f);
+    } else if (inj_partials && j_out && row >= 32 && row < 64) {
+        const int lane    = row & 31;
+        const auto* pt    = inj_partials + std::int64_t(tok) * kStreams * kStreams;
+        const auto* pa    = inj_abs_partials + std::int64_t(tok) * kStreams * kStreams;
+        const auto* zx_u4 = reinterpret_cast<const uint4*>(z_bf16 + std::int64_t(tok) * kTotal);
+#pragma unroll 1
+        for (int s = 0; s < kStreams; ++s) {
+            double v = (pt[0 * kStreams + s] + pt[1 * kStreams + s]) +
+                       (pt[2 * kStreams + s] + pt[3 * kStreams + s]);
+            const double va = (static_cast<double>(pa[0 * kStreams + s]) +
+                               static_cast<double>(pa[1 * kStreams + s])) +
+                              (static_cast<double>(pa[2 * kStreams + s]) +
+                               static_cast<double>(pa[3 * kStreams + s]));
+            if (__builtin_expect(
+                    w_inj && (!isfinite(v) || !isfinite(va) ||
+                              (va > 0.0 && 1.0e-12 * va > 1.0e-6 * fmax(1.0, fabs(v)))),
+                    false)) {
+                v = hc_exact_bf16_inj_dot_f64(
+                    lane, w_inj + s * kTotal, [zx_u4](int vec) { return __ldg(zx_u4 + vec); });
+            }
+            if (lane == 0)
+                j_out[std::int64_t(tok) * kStreams + s] =
+                    static_cast<float>(2.0 * hc_sigmoid_f64(v * 0.25));
+        }
     }
 }
 
@@ -1783,8 +1818,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
     uint4 cw0 = __ldcs(reinterpret_cast<const uint4*>(w_row + load_col * 16));
     uint4 cw1 = __ldcs(reinterpret_cast<const uint4*>(w_row + 64 + load_col * 16));
 
-    float c_hi[Tiles][8]{};
-    float c_lo[Tiles][8]{};
+    float c_acc[Tiles][8]{};
     for (int kt = 0; kt < kTiles; ++kt) {
         half2 sq_a = __float2half2_rn(0.0f);
         half2 sq_b = __float2half2_rn(0.0f);
@@ -1803,6 +1837,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
 
         const int k_base = warp * 32;
         const int u_vec0 = (kt * kBK + k_base) >> 3;
+        float t_acc[Tiles][8]{};
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const uint4 bv =
@@ -1812,12 +1847,36 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
                 const int tok     = t * 8 + r;
                 const int col     = hc_u_col(tok, u_vec0 + s);
                 const uint4 av_hi = u_hi[tok][col];
-                const uint4 av_lo = u_lo[tok][col];
-                volta_qpn_mma(c_hi[t], av_hi.x, av_hi.y, bv.x, bv.y);
-                volta_qpn_mma(c_hi[t], av_hi.z, av_hi.w, bv.z, bv.w);
-                volta_qpn_mma(c_lo[t], av_lo.x, av_lo.y, bv.x, bv.y);
-                volta_qpn_mma(c_lo[t], av_lo.z, av_lo.w, bv.z, bv.w);
+                volta_qpn_mma(t_acc[t], av_hi.x, av_hi.y, bv.x, bv.y);
+                volta_qpn_mma(t_acc[t], av_hi.z, av_hi.w, bv.z, bv.w);
             }
+        }
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                c_acc[t][i] += t_acc[t][i];
+                t_acc[t][i] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const uint4 bv =
+                *reinterpret_cast<const uint4*>(smem.w_s + phys_wr * kStride + k_base + s * 8);
+#pragma unroll
+            for (int t = 0; t < Tiles; ++t) {
+                const int tok     = t * 8 + r;
+                const int col     = hc_u_col(tok, u_vec0 + s);
+                const uint4 av_lo = u_lo[tok][col];
+                volta_qpn_mma(t_acc[t], av_lo.x, av_lo.y, bv.x, bv.y);
+                volta_qpn_mma(t_acc[t], av_lo.z, av_lo.w, bv.z, bv.w);
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < Tiles; ++t) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                c_acc[t][i] = fmaf(t_acc[t][i], 1.0f / 2048.0f, c_acc[t][i]);
         }
         __syncthreads();
     }
@@ -1834,8 +1893,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
             const int tok_idx = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
             const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
             const int ltok    = t * 8 + tok_idx;
-            smem.sm[warp][ltok * 32 + hc_pcol(ltok, qp * 8 + col_idx)] =
-                fmaf(c_lo[t][i], 1.0f / 2048.0f, c_hi[t][i]);
+            smem.sm[warp][ltok * 32 + hc_pcol(ltok, qp * 8 + col_idx)] = c_acc[t][i];
         }
     }
     __syncthreads();
@@ -1857,8 +1915,8 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
             for (int s = 0; s < kStreams; ++s) {
                 const int w_r             = s * kWidth + d;
                 const int idx             = tok * 32 + hc_pcol(tok, s * 8 + ff);
-                const float acc           = smem.sm[0][idx] + smem.sm[1][idx] + smem.sm[2][idx] +
-                                            smem.sm[3][idx];
+                const float acc           = (smem.sm[0][idx] + smem.sm[1][idx]) +
+                                            (smem.sm[2][idx] + smem.sm[3][idx]);
                 const __nv_bfloat16 sc_bf = scales[w_r];
                 const float dot           = hc_up_apply_scale_256(acc, s_inv[tok], sc_bf);
                 const float zv            = __bfloat162float(z[std::int64_t(tok) * kTotal + w_r]);
@@ -2122,8 +2180,7 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
     float w_sq1    = 0.0f;
     unsigned w_nz0 = 0u;
     unsigned w_nz1 = 0u;
-    float c_hi[2][2][8]{};
-    float c_lo[2][2][8]{};
+    float c_acc[2][2][8]{};
 #pragma unroll 1
     for (int kt = 0; kt < kTiles; ++kt) {
         const int kv = kt * 8;
@@ -2145,6 +2202,41 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
             rw1           = __ldg(reinterpret_cast<const uint4*>(wp1 + nkb + w_c16 * 16));
         }
 
+        // Reuse a single t_acc[2][2][8] tile accumulator (same 64 accum regs -> REG<=127, STACK:0):
+        // two 32-element hi halves (<= 16u each) + one 64-element lo tile (<= 0.02u) -> gamma_up=1.85e-6.
+        float t_acc[2][2][8]{};
+#pragma unroll
+        for (int half_k = 0; half_k < 2; ++half_k) {
+            const int kb = half_k * 32;
+#pragma unroll 1
+            for (int k8 = 0; k8 < 32; k8 += 8) {
+                uint4 bv[2];
+                bv[0] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr0 * kStride + kb + k8);
+                bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + kb + k8);
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const int xr = warp_n * 16 + ni * 8 + r;
+                    const uint4 ahi =
+                        *reinterpret_cast<const uint4*>(smem.stage.x_s + xr * kStride + kb + k8);
+#pragma unroll
+                    for (int mi = 0; mi < 2; ++mi) {
+                        volta_qpn_mma(t_acc[mi][ni], ahi.x, ahi.y, bv[mi].x, bv[mi].y);
+                        volta_qpn_mma(t_acc[mi][ni], ahi.z, ahi.w, bv[mi].z, bv[mi].w);
+                    }
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        c_acc[mi][ni][i] += t_acc[mi][ni][i];
+                        t_acc[mi][ni][i] = 0.0f;
+                    }
+                }
+            }
+        }
 #pragma unroll 1
         for (int k8 = 0; k8 < kBK; k8 += 8) {
             uint4 bv[2];
@@ -2152,17 +2244,23 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
             bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + k8);
 #pragma unroll
             for (int ni = 0; ni < 2; ++ni) {
-                const int xr    = warp_n * 16 + ni * 8 + r;
-                const uint4 ahi = *reinterpret_cast<const uint4*>(smem.stage.x_s + xr * kStride + k8);
+                const int xr = warp_n * 16 + ni * 8 + r;
                 const uint4 alo =
                     *reinterpret_cast<const uint4*>(smem.stage.x_lo_s + xr * kStride + k8);
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
-                    volta_qpn_mma(c_hi[mi][ni], ahi.x, ahi.y, bv[mi].x, bv[mi].y);
-                    volta_qpn_mma(c_hi[mi][ni], ahi.z, ahi.w, bv[mi].z, bv[mi].w);
-                    volta_qpn_mma(c_lo[mi][ni], alo.x, alo.y, bv[mi].x, bv[mi].y);
-                    volta_qpn_mma(c_lo[mi][ni], alo.z, alo.w, bv[mi].z, bv[mi].w);
+                    volta_qpn_mma(t_acc[mi][ni], alo.x, alo.y, bv[mi].x, bv[mi].y);
+                    volta_qpn_mma(t_acc[mi][ni], alo.z, alo.w, bv[mi].z, bv[mi].w);
                 }
+            }
+        }
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    c_acc[mi][ni][i] = fmaf(t_acc[mi][ni][i], 1.0f / 2048.0f, c_acc[mi][ni][i]);
             }
         }
         __syncthreads();
@@ -2190,8 +2288,7 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
                 const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
                 const int local_t = warp_n * 16 + ni * 8 + tok_idx;
                 const int local_r = warp_m * 64 + mi * 32 + qp * 8 + col_idx;
-                smem.out_s[local_t * kBM + local_r] =
-                    fmaf(c_lo[mi][ni][i], 1.0f / 2048.0f, c_hi[mi][ni][i]);
+                smem.out_s[local_t * kBM + local_r] = c_acc[mi][ni][i];
             }
         }
     }
@@ -2358,168 +2455,162 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
     }
 }
 
-// ---------- Fused Small-M (M <= 2) 2-Kernel FP64-Down HC Path (combine_norm+down -> reduce+up) ----------
-// Zero cudaMemsetAsync (switchable CUDA-graph legal) and zero atomicAdd: each CTA owns 4 down rows
-// (or 4 inject rows) across all 4 streams and writes 1 FP64 sum + 1 FP32 abs bound per rank/inject.
-struct FusedGemvPartials {
-    double* down_sum = nullptr;
-    float* down_abs  = nullptr;
-    double* inj      = nullptr;
-    float* inj_abs   = nullptr;
-};
-
-template <class Arena>
-FusedGemvPartials allocate_fused_gemv_partials(Arena& arena, int m) {
-    FusedGemvPartials p{};
-    const std::size_t n_down = std::size_t(m) * kRank;
-    const std::size_t n_inj  = std::size_t(m) * kStreams;
-    const std::size_t bytes  = n_down * (sizeof(double) + sizeof(float)) +
-                               n_inj * (sizeof(double) + sizeof(float));
-    void* raw                = arena.alloc_bytes(bytes, 256).data;
-    if (raw) {
-        p.down_sum = static_cast<double*>(raw);
-        p.down_abs = reinterpret_cast<float*>(p.down_sum + n_down);
-        p.inj      = reinterpret_cast<double*>(p.down_abs + n_down);
-        p.inj_abs  = reinterpret_cast<float*>(p.inj + n_inj);
-    }
-    return p;
-}
-
-// Kernel 1 (M <= 2): 256 down CTAs (+4 inject CTAs = 260, saturating all 80 V100 SMs) x 128 threads
-// (4 warps). Warp sg = 0..3 combines/RMSNorms stream sg in parallel with ZERO RMSNorm barrier into
-// flat SMEM z_s[MaxTok][8192] (only 2 barriers total for M=1), followed by one coalesced 8-iteration
-// FP64 dot over all 4 warps writing 1 FP64 sum + 1 FP32 abs bound per rank/inject (zero memset,
-// zero atomics, switchable CUDA-graph legal).
+// ---------- Fused Small-M (M <= 2) Fast Single-Kernel FP64-Down HC Path ----------
+// Zero cudaMemsetAsync (switchable CUDA-graph legal), zero atomicAdd, and bit-identical 4,160*M B
+// workspace to baseline. Kernel 1 (grid=(33,4), 256 threads/CTA, 4 KB z_s SMEM) runs exact FP64
+// RMSNorm + 1-stream FP64 down/inject dots (uint4 16B FP8 loads), writing float stream partials
+// with sound NaN sentinels whenever stream error could exceed 1e-8*|pf_s| AND 1e-8/sc64.
+// Kernel 2 prefetches up_codes before a 1-barrier Phase 1 and runs FP32 up-GEMV + cold DD fallback.
 template <int MaxTok, bool Combine, bool Unit, bool HasInject>
-__global__ __launch_bounds__(128, MaxTok == 1 ? 4 : 2) void hc_fused_combine_down_v100_kernel(
+__global__ __launch_bounds__(256, 4) void hc_fused_combine_down_v100_kernel(
     hc::Operands o, const __nv_bfloat16* __restrict__ z_in,
     __nv_bfloat16* __restrict__ residual_dst, __nv_bfloat16* __restrict__ z_norm_dst,
-    const std::uint8_t* __restrict__ dn_codes, const __nv_bfloat16* __restrict__ w_inj,
-    FusedGemvPartials part, int total_m) {
+    const std::uint8_t* __restrict__ dn_codes, const __nv_bfloat16* __restrict__ dn_scales,
+    const __nv_bfloat16* __restrict__ w_inj, float* __restrict__ partials, int total_m) {
     static_assert(MaxTok >= 1 && MaxTok <= 2);
     constexpr hc::Form Kind = Unit ? hc::Form::AddNorm : hc::Form::CombineNorm;
 
-    const int row_block   = int(blockIdx.x); // 0..255 down (1 row/CTA), 256..259 inject (1 row/CTA)
+    const int row_block   = int(blockIdx.x); // 0..31 down (8 rows/CTA), 32 inject (4 rows)
+    const int s           = int(blockIdx.y); // 0..3 stream
     const int tok0        = int(blockIdx.z) * MaxTok;
     const int local_count = min(MaxTok, total_m - tok0);
     if (local_count <= 0) return;
 
-    const int tid  = int(threadIdx.x); // 0..127
-    const int warp = tid >> 5;         // 0..3 (stream index during stage)
-    const int lane = tid & 31;         // 0..31
+    const int tid  = int(threadIdx.x); // 0..255
+    const int warp = tid >> 5;         // 0..7
+    const int lane = tid & 31;
+    const int elem = tid * 8;
 
-    __shared__ __align__(16) __nv_bfloat16 z_s[MaxTok][kTotal]; // 16 KB (M=1) or 32 KB (M=2)
-    __shared__ float warp_sums[4];
-    __shared__ unsigned warp_nf[4];
+    __shared__ __align__(16) __nv_bfloat16 z_s[MaxTok][kWidth]; // 4 KB (M=1) or 8 KB (M=2)
+    __shared__ double warp_sums_d[8];
+    __shared__ float warp_l1[8];
+    __shared__ unsigned warp_nf[8];
     __shared__ float s_z_abs[MaxTok];
-    __shared__ double s_wsum_a[4][MaxTok];
-    __shared__ double s_wsum_b[4][MaxTok];
-    __shared__ unsigned s_wnan[4];
 
-    auto vec_l1_nf = [](uint4 zv, float& l1, unsigned& nf_bits) {
-        nf_bits |=
-            (((zv.x & 0x7fff7fffu) + 0x00800080u) | ((zv.y & 0x7fff7fffu) + 0x00800080u) |
-             ((zv.z & 0x7fff7fffu) + 0x00800080u) | ((zv.w & 0x7fff7fffu) + 0x00800080u)) &
-            0x80008000u;
-        const float2 f0 = common::bf16x2_bits_to_float2(zv.x);
-        const float2 f1 = common::bf16x2_bits_to_float2(zv.y);
-        const float2 f2 = common::bf16x2_bits_to_float2(zv.z);
-        const float2 f3 = common::bf16x2_bits_to_float2(zv.w);
-        l1 += (fabsf(f0.x) + fabsf(f0.y)) + (fabsf(f1.x) + fabsf(f1.y)) +
-              (fabsf(f2.x) + fabsf(f2.y)) + (fabsf(f3.x) + fabsf(f3.y));
-    };
+    if constexpr (Combine) {
+        const uint4 gain_bits = __ldg(reinterpret_cast<const uint4*>(
+            static_cast<const __nv_bfloat16*>(o.weight) + s * kWidth + elem));
+        const auto gain      = common::load_vec<common::Bf16x8Pack>(&gain_bits);
+        const auto* in_base  = static_cast<const __nv_bfloat16*>(o.input);
+        const auto* blk_base = static_cast<const __nv_bfloat16*>(o.block);
 
-    for (int t = 0; t < local_count; ++t) {
-        const int g_tok        = tok0 + t;
-        const std::int64_t row = std::int64_t(g_tok) * kStreams + warp;
-        float l1               = 0.0f;
-        unsigned nf_bits       = 0u;
+        for (int t = 0; t < local_count; ++t) {
+            const int g_tok        = tok0 + t;
+            const std::int64_t row = std::int64_t(g_tok) * kStreams + s;
+            // Read-only during this kernel: when o.input == o.residual, residual_dst is staged.
+            const uint4 h_bits = __ldg(reinterpret_cast<const uint4*>(in_base + row * kWidth + elem));
+            const uint4 y_bits =
+                __ldg(reinterpret_cast<const uint4*>(blk_base + std::int64_t(g_tok) * kWidth + elem));
+            auto h        = common::load_vec<common::Bf16x8Pack>(&h_bits);
+            const auto y  = common::load_vec<common::Bf16x8Pack>(&y_bits);
+            const float j = Unit ? 1.0f : o.injection[row];
 
-        if constexpr (Combine) {
-            const auto* in_base  = static_cast<const __nv_bfloat16*>(o.input) + row * kWidth;
-            const auto* blk_base =
-                static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(g_tok) * kWidth;
-            const auto* gain_base = static_cast<const __nv_bfloat16*>(o.weight) + warp * kWidth;
-            const float j         = Unit ? 1.0f : o.injection[row];
-            double sq_d           = 0.0;
-#pragma unroll 2
-            for (int v = 0; v < 8; ++v) {
-                const int e        = (v * 32 + lane) * 8;
-                const uint4 h_bits = __ldg(reinterpret_cast<const uint4*>(in_base + e));
-                const uint4 y_bits = __ldg(reinterpret_cast<const uint4*>(blk_base + e));
-                auto h             = common::load_vec<common::Bf16x8Pack>(&h_bits);
-                const auto y       = common::load_vec<common::Bf16x8Pack>(&y_bits);
+            double sum_d = 0.0;
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    h.pair[p]    = hc::update<Kind>(h.pair[p], y.pair[p], j);
-                    const auto f = __bfloat1622float2(h.pair[p]);
-                    sq_d         = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sq_d));
-                }
-                const uint4 h_u4                                      = common::load_vec<uint4>(&h);
-                *reinterpret_cast<uint4*>(&z_s[t][warp * kWidth + e]) = h_u4;
-                if (row_block == 0) {
-                    *reinterpret_cast<uint4*>(residual_dst + row * kWidth + e) = h_u4;
-                }
+            for (int p = 0; p < 4; ++p) {
+                h.pair[p]    = hc::update<Kind>(h.pair[p], y.pair[p], j);
+                const auto f = __bfloat1622float2(h.pair[p]);
+                sum_d        = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sum_d));
             }
-            sq_d             = hc_group_xor_sum_f64<32>(0xffffffffu, sq_d);
-            const double inv = rsqrt(sq_d * (1.0 / double(kWidth)) + double(o.epsilon));
-#pragma unroll 2
-            for (int v = 0; v < 8; ++v) {
-                const int e           = (v * 32 + lane) * 8;
-                const uint4 gain_bits = __ldg(reinterpret_cast<const uint4*>(gain_base + e));
-                const uint4 h_u4      = *reinterpret_cast<const uint4*>(&z_s[t][warp * kWidth + e]);
-                const auto gain       = common::load_vec<common::Bf16x8Pack>(&gain_bits);
-                const auto h          = common::load_vec<common::Bf16x8Pack>(&h_u4);
-                common::Bf16x8Pack norm;
-#pragma unroll
-                for (int p = 0; p < 4; ++p)
-                    norm.pair[p] = hc::normalize_pair(h.pair[p], gain.pair[p], inv);
-                const uint4 norm_u4                                   = common::load_vec<uint4>(&norm);
-                *reinterpret_cast<uint4*>(&z_s[t][warp * kWidth + e]) = norm_u4;
-                if (row_block == 0) {
-                    *reinterpret_cast<uint4*>(z_norm_dst + row * kWidth + e) = norm_u4;
-                }
-                vec_l1_nf(norm_u4, l1, nf_bits);
-            }
-        } else {
-            const auto* src = z_in + row * kWidth;
-#pragma unroll 2
-            for (int v = 0; v < 8; ++v) {
-                const int e    = (v * 32 + lane) * 8;
-                const uint4 zv = __ldg(reinterpret_cast<const uint4*>(src + e));
-                *reinterpret_cast<uint4*>(&z_s[t][warp * kWidth + e]) = zv;
-                vec_l1_nf(zv, l1, nf_bits);
-            }
-        }
+            sum_d = hc_group_xor_sum_f64<32>(0xffffffffu, sum_d);
+            if (lane == 0) warp_sums_d[warp] = sum_d;
+            __syncthreads();
 
-        const float l1_w = common::warp_reduce_sum(l1);
-        const unsigned nf_w =
-            hc_group_xor_or_u32<32>(0xffffffffu, nf_bits != 0u ? 1u : 0u);
-        if (lane == 0) {
-            warp_sums[warp] = l1_w;
-            warp_nf[warp]   = nf_w;
+            double inv_lane = 0.0;
+            if (lane == 0) {
+                double tot_d = 0.0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) tot_d += warp_sums_d[w];
+                inv_lane = rsqrt(tot_d * (1.0 / double(kWidth)) + double(o.epsilon));
+            }
+            const double inv = __hiloint2double(
+                __shfl_sync(0xffffffffu, __double2hiint(inv_lane), 0),
+                __shfl_sync(0xffffffffu, __double2loint(inv_lane), 0));
+
+            common::Bf16x8Pack norm;
+#pragma unroll
+            for (int p = 0; p < 4; ++p) norm.pair[p] = hc::normalize_pair(h.pair[p], gain.pair[p], inv);
+            const uint4 norm_u4                 = common::load_vec<uint4>(&norm);
+            *reinterpret_cast<uint4*>(&z_s[t][elem]) = norm_u4;
+            if (row_block == 0) {
+                *reinterpret_cast<uint4*>(residual_dst + row * kWidth + elem) =
+                    common::load_vec<uint4>(&h);
+                *reinterpret_cast<uint4*>(z_norm_dst + row * kWidth + elem) = norm_u4;
+            }
+            const unsigned nf_bits =
+                (((norm_u4.x & 0x7fff7fffu) + 0x00800080u) |
+                 ((norm_u4.y & 0x7fff7fffu) + 0x00800080u) |
+                 ((norm_u4.z & 0x7fff7fffu) + 0x00800080u) |
+                 ((norm_u4.w & 0x7fff7fffu) + 0x00800080u)) &
+                0x80008000u;
+            const float2 f0 = common::bf16x2_bits_to_float2(norm_u4.x);
+            const float2 f1 = common::bf16x2_bits_to_float2(norm_u4.y);
+            const float2 f2 = common::bf16x2_bits_to_float2(norm_u4.z);
+            const float2 f3 = common::bf16x2_bits_to_float2(norm_u4.w);
+            float l1        = (fabsf(f0.x) + fabsf(f0.y)) + (fabsf(f1.x) + fabsf(f1.y)) +
+                              (fabsf(f2.x) + fabsf(f2.y)) + (fabsf(f3.x) + fabsf(f3.y));
+            l1                  = common::warp_reduce_sum(l1);
+            const unsigned nf_w = hc_group_xor_or_u32<32>(0xffffffffu, nf_bits != 0u ? 1u : 0u);
+            if (lane == 0) {
+                warp_l1[warp] = l1;
+                warp_nf[warp] = nf_w;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const float l1_tot =
+                    ((warp_l1[0] + warp_l1[1]) + (warp_l1[2] + warp_l1[3])) +
+                    ((warp_l1[4] + warp_l1[5]) + (warp_l1[6] + warp_l1[7]));
+                const unsigned any_nf = warp_nf[0] | warp_nf[1] | warp_nf[2] | warp_nf[3] |
+                                        warp_nf[4] | warp_nf[5] | warp_nf[6] | warp_nf[7];
+                s_z_abs[t] = (any_nf != 0u || !isfinite(l1_tot)) ? CUDART_INF_F : (1.7501f * l1_tot);
+            }
+            if (t == 0 && local_count > 1) __syncthreads();
         }
-        __syncthreads();
-        if (tid == 0) {
-            const float l1_tot    = (warp_sums[0] + warp_sums[1]) + (warp_sums[2] + warp_sums[3]);
-            const unsigned any_nf = warp_nf[0] | warp_nf[1] | warp_nf[2] | warp_nf[3];
-            s_z_abs[t]            = (any_nf != 0u || !isfinite(l1_tot)) ? CUDART_INF_F
-                                                                        : (1.7501f * l1_tot);
-        }
-        if constexpr (MaxTok > 1) {
+    } else {
+        for (int t = 0; t < local_count; ++t) {
+            const std::int64_t row = std::int64_t(tok0 + t) * kStreams + s;
+            const uint4 zv         = __ldg(reinterpret_cast<const uint4*>(z_in + row * kWidth + elem));
+            *reinterpret_cast<uint4*>(&z_s[t][elem]) = zv;
+            const unsigned nf_bits =
+                (((zv.x & 0x7fff7fffu) + 0x00800080u) | ((zv.y & 0x7fff7fffu) + 0x00800080u) |
+                 ((zv.z & 0x7fff7fffu) + 0x00800080u) | ((zv.w & 0x7fff7fffu) + 0x00800080u)) &
+                0x80008000u;
+            const float2 f0 = common::bf16x2_bits_to_float2(zv.x);
+            const float2 f1 = common::bf16x2_bits_to_float2(zv.y);
+            const float2 f2 = common::bf16x2_bits_to_float2(zv.z);
+            const float2 f3 = common::bf16x2_bits_to_float2(zv.w);
+            float l1        = (fabsf(f0.x) + fabsf(f0.y)) + (fabsf(f1.x) + fabsf(f1.y)) +
+                              (fabsf(f2.x) + fabsf(f2.y)) + (fabsf(f3.x) + fabsf(f3.y));
+            l1                  = common::warp_reduce_sum(l1);
+            const unsigned nf_w = hc_group_xor_or_u32<32>(0xffffffffu, nf_bits != 0u ? 1u : 0u);
+            if (lane == 0) {
+                warp_l1[warp] = l1;
+                warp_nf[warp] = nf_w;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const float l1_tot =
+                    ((warp_l1[0] + warp_l1[1]) + (warp_l1[2] + warp_l1[3])) +
+                    ((warp_l1[4] + warp_l1[5]) + (warp_l1[6] + warp_l1[7]));
+                const unsigned any_nf = warp_nf[0] | warp_nf[1] | warp_nf[2] | warp_nf[3] |
+                                        warp_nf[4] | warp_nf[5] | warp_nf[6] | warp_nf[7];
+                s_z_abs[t] = (any_nf != 0u || !isfinite(l1_tot)) ? CUDART_INF_F : (1.7501f * l1_tot);
+            }
             if (t == 0 && local_count > 1) __syncthreads();
         }
     }
+    __syncthreads();
 
     if constexpr (HasInject) {
-        if (row_block >= kRank) {
-            const int inj_row = row_block - kRank;
-            const auto* w_row = w_inj + std::int64_t(inj_row) * kTotal;
+        if (row_block == kRank / 8) {
+            if (warp >= kStreams) return;
+            const int inj_row = warp;
+            const auto* w_row = w_inj + std::int64_t(inj_row) * kTotal + s * kWidth;
             double acc[MaxTok]{};
             double abs_acc[MaxTok]{};
-#pragma unroll 1
+#pragma unroll
             for (int it = 0; it < 8; ++it) {
-                const int k   = (it * 128 + tid) * 8;
+                const int k   = (it * 32 + lane) * 8;
                 const uint4 w = __ldcs(reinterpret_cast<const uint4*>(w_row + k));
                 const float2 wf[4]{common::bf16x2_bits_to_float2(w.x),
                                    common::bf16x2_bits_to_float2(w.y),
@@ -2547,26 +2638,16 @@ __global__ __launch_bounds__(128, MaxTok == 1 ? 4 : 2) void hc_fused_combine_dow
 #pragma unroll
             for (int t = 0; t < MaxTok; ++t) {
                 if (t < local_count) {
-                    const double dot_w = hc_group_xor_sum_f64<32>(0xffffffffu, acc[t]);
-                    const double abs_w = hc_group_xor_sum_f64<32>(0xffffffffu, abs_acc[t]);
+                    const double dot  = hc_group_xor_sum_f64<32>(0xffffffffu, acc[t]);
+                    const double atot = hc_group_xor_sum_f64<32>(0xffffffffu, abs_acc[t]);
                     if (lane == 0) {
-                        s_wsum_a[warp][t] = dot_w;
-                        s_wsum_b[warp][t] = abs_w;
-                    }
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-#pragma unroll
-                for (int t = 0; t < MaxTok; ++t) {
-                    if (t < local_count) {
-                        const std::int64_t idx = std::int64_t(tok0 + t) * kStreams + inj_row;
-                        part.inj[idx] = (s_wsum_a[0][t] + s_wsum_a[1][t]) +
-                                        (s_wsum_a[2][t] + s_wsum_a[3][t]);
-                        const double atot = (s_wsum_b[0][t] + s_wsum_b[1][t]) +
-                                            (s_wsum_b[2][t] + s_wsum_b[3][t]);
-                        part.inj_abs[idx] =
-                            (!isfinite(atot) || atot > 3.0e38) ? CUDART_INF_F : static_cast<float>(atot);
+                        const double adot = fabs(dot);
+                        const bool bad = !isfinite(dot) || !isfinite(atot) || (adot > 3.0e38) ||
+                                         (dot != 0.0 && adot < 1.0e-35) ||
+                                         (3.0e-13 * atot > 1.0e-8 * fmax(1.0, adot));
+                        const std::int64_t idx =
+                            (std::int64_t(tok0 + t) * kStreams + s) * kPartStride + kRank + inj_row;
+                        partials[idx] = bad ? CUDART_NAN_F : static_cast<float>(dot);
                     }
                 }
             }
@@ -2574,70 +2655,78 @@ __global__ __launch_bounds__(128, MaxTok == 1 ? 4 : 2) void hc_fused_combine_dow
         }
     }
 
-    const int down_row = row_block;
-    const auto* w_row  = dn_codes + std::int64_t(down_row) * kTotal;
+    const int down_row = row_block * 8 + warp;
+    const auto* w_row  = dn_codes + std::int64_t(down_row) * kTotal + s * kWidth;
     double acc0[MaxTok]{};
     double acc1[MaxTok]{};
     unsigned w_nan_acc = 0u;
-#pragma unroll 2
-    for (int it = 0; it < 8; ++it) {
-        const int k    = (it * 128 + tid) * 8;
-        const uint2 cw = __ldcs(reinterpret_cast<const uint2*>(w_row + k));
-        w_nan_acc |= ((cw.x & 0x7f7f7f7fu) + 0x01010101u) | ((cw.y & 0x7f7f7f7fu) + 0x01010101u);
-        half2 h0, h1, h2, h3;
-        fp8_u32_to_half2x2_raw(cw.x, h0, h1);
-        fp8_u32_to_half2x2_raw(cw.y, h2, h3);
-        const float2 wf[4]{__half22float2(h0), __half22float2(h1), __half22float2(h2),
-                           __half22float2(h3)};
 #pragma unroll
-        for (int t = 0; t < MaxTok; ++t) {
-            if (t < local_count) {
-                const uint4 zv = *reinterpret_cast<const uint4*>(&z_s[t][k]);
-                const float2 xf[4]{common::bf16x2_bits_to_float2(zv.x),
-                                   common::bf16x2_bits_to_float2(zv.y),
-                                   common::bf16x2_bits_to_float2(zv.z),
-                                   common::bf16x2_bits_to_float2(zv.w)};
+    for (int it = 0; it < 4; ++it) {
+        const int k    = (it * 32 + lane) * 16;
+        const uint4 cw = __ldcs(reinterpret_cast<const uint4*>(w_row + k));
+        w_nan_acc |= ((cw.x & 0x7f7f7f7fu) + 0x01010101u) | ((cw.y & 0x7f7f7f7fu) + 0x01010101u) |
+                     ((cw.z & 0x7f7f7f7fu) + 0x01010101u) | ((cw.w & 0x7f7f7f7fu) + 0x01010101u);
+        const unsigned words[4]{cw.x, cw.y, cw.z, cw.w};
 #pragma unroll
-                for (int p = 0; p < 4; ++p) {
-                    acc0[t] = fma(static_cast<double>(xf[p].x), static_cast<double>(wf[p].x), acc0[t]);
-                    acc1[t] = fma(static_cast<double>(xf[p].y), static_cast<double>(wf[p].y), acc1[t]);
+        for (int sub = 0; sub < 2; ++sub) {
+            half2 h0, h1, h2, h3;
+            fp8_u32_to_half2x2_raw(words[sub * 2 + 0], h0, h1);
+            fp8_u32_to_half2x2_raw(words[sub * 2 + 1], h2, h3);
+            const float2 wf[4]{__half22float2(h0), __half22float2(h1), __half22float2(h2),
+                               __half22float2(h3)};
+#pragma unroll
+            for (int t = 0; t < MaxTok; ++t) {
+                if (t < local_count) {
+                    const uint4 zv = *reinterpret_cast<const uint4*>(&z_s[t][k + sub * 8]);
+                    const float2 xf[4]{common::bf16x2_bits_to_float2(zv.x),
+                                       common::bf16x2_bits_to_float2(zv.y),
+                                       common::bf16x2_bits_to_float2(zv.z),
+                                       common::bf16x2_bits_to_float2(zv.w)};
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        acc0[t] =
+                            fma(static_cast<double>(xf[p].x), static_cast<double>(wf[p].x), acc0[t]);
+                        acc1[t] =
+                            fma(static_cast<double>(xf[p].y), static_cast<double>(wf[p].y), acc1[t]);
+                    }
                 }
             }
         }
     }
-    const unsigned w_nan_w =
+    const unsigned w_nan =
         hc_group_xor_or_u32<32>(0xffffffffu, (w_nan_acc & 0x80808080u) != 0u ? 1u : 0u);
-    if (lane == 0) s_wnan[warp] = w_nan_w;
+    const __nv_bfloat16 sc_bf = dn_scales[down_row];
+    const unsigned sc_bits    = unsigned(__bfloat16_as_ushort(sc_bf)) & 0x7fffu;
+    const double sc64         = 64.0 * fabs(static_cast<double>(__bfloat162float(sc_bf)));
 #pragma unroll
     for (int t = 0; t < MaxTok; ++t) {
         if (t < local_count) {
-            const double sum_w = hc_group_xor_sum_f64<32>(0xffffffffu, acc0[t] + acc1[t]);
-            if (lane == 0) s_wsum_a[warp][t] = sum_w;
-        }
-    }
-    __syncthreads();
-    if (tid == 0) {
-        const bool w_nan = (s_wnan[0] | s_wnan[1] | s_wnan[2] | s_wnan[3]) != 0u;
-#pragma unroll
-        for (int t = 0; t < MaxTok; ++t) {
-            if (t < local_count) {
-                const double total =
-                    (s_wsum_a[0][t] + s_wsum_a[1][t]) + (s_wsum_a[2][t] + s_wsum_a[3][t]);
-                const float abs_f      = (w_nan || !isfinite(total)) ? CUDART_INF_F : s_z_abs[t];
-                const std::int64_t idx = std::int64_t(tok0 + t) * kRank + down_row;
-                part.down_sum[idx]     = total;
-                part.down_abs[idx]     = abs_f;
+            const double dot = hc_group_xor_sum_f64<32>(0xffffffffu, acc0[t] + acc1[t]);
+            if (lane == 0) {
+                const float z_abs_s    = s_z_abs[t];
+                const std::int64_t idx = (std::int64_t(tok0 + t) * kStreams + s) * kPartStride + down_row;
+                if (w_nan != 0u || sc_bits >= 0x7f80u || !isfinite(z_abs_s) || !isfinite(dot)) {
+                    partials[idx] = CUDART_NAN_F;
+                } else if (sc_bits == 0u) {
+                    partials[idx] = 0.0f;
+                } else {
+                    const double adot  = fabs(dot);
+                    const double err_s = 3.0e-13 * static_cast<double>(z_abs_s);
+                    const bool bad = (adot > 3.0e38) || (dot != 0.0 && adot < 1.0e-35) ||
+                                     ((err_s > 1.0e-8 * adot) && (err_s * sc64 > 1.0e-8));
+                    partials[idx] = bad ? CUDART_NAN_F : static_cast<float>(dot);
+                }
             }
         }
     }
 }
 
-// Kernel 2 (M <= 2): Exact FP64 down reduce -> 24-bit FP32 SiLU (zero BF16 rounding gap, zero
-// hot-path FP64 exp()) -> fast FP32 up GEMV (with Cauchy-Schwarz gamma_20 folded into s_u_eb) +
-// scale-invariant check + cold 32-bin FP64 Stage-1/2 fallback.
+// Kernel 2 (M <= 2): Prefetches up_codes before a 1-barrier Phase 1 (4-stream partial reduce ->
+// 24-bit FP32 SiLU), runs fast FP32 up GEMV, and executes Phase 3 check + j_out + staged copy in
+// parallel across warps 0, 1, 2 with cold 32-bin/64-bin DD Stage-1/2 fallback.
 template <int Tokens>
 __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
-    FusedGemvPartials part, const std::uint8_t* __restrict__ dn_codes,
+    const float* __restrict__ partials, const std::uint8_t* __restrict__ dn_codes,
     const __nv_bfloat16* __restrict__ dn_scales, const __nv_bfloat16* __restrict__ z,
     const std::uint8_t* __restrict__ up_codes, const __nv_bfloat16* __restrict__ up_scales,
     __nv_bfloat16* __restrict__ out_x, const __nv_bfloat16* __restrict__ w_inj,
@@ -2648,54 +2737,94 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
     __shared__ __align__(16) double s_u_fb_lo[kRank];    // 2,048 B (106-bit DD low half)
     __shared__ double s_usq[4];
     __shared__ double s_u2[4];
+    __shared__ float s_usq_f[4];
+    __shared__ float s_u2_f[4];
     __shared__ unsigned s_unf[4];
-    __shared__ float s_u_eb[Tokens];
     __shared__ float s_out_v[Tokens][8];
     __shared__ float s_out_eb[Tokens][8];
     __shared__ float s_w_l2[8 * kStreams];
 
-    const int tid   = int(threadIdx.x);
-    const int warp  = tid >> 5;
-    const int lane  = tid & 31;
-    const int feat0 = int(blockIdx.x) * 8;
+    const int tid     = int(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int feat0   = int(blockIdx.x) * 8;
+    const int feat_in = tid >> 4; // 0..7
+    const int sub     = tid & 15; // 0..15
+    const int feat    = feat0 + feat_in;
+    const int k       = sub * 16;
 
-    // Phase 1: FP64 per-rank down sum -> 24-bit FP32 SiLU into SMEM u_f32 + combined s_u_eb
-    // (accumulates ||du||_2^2 and ||u_f32||_2^2 in FP64 so tiny sub-1e-22 errors never underflow
-    // to 0 before multiplying by large up_scale).
+    // Issue first two up_codes streams immediately so Phase 1 hides under HBM2 latency.
+    uint4 w_s0 = __ldcs(reinterpret_cast<const uint4*>(
+        up_codes + std::int64_t(0 * kWidth + feat) * kRank + k));
+    uint4 w_s1 = __ldcs(reinterpret_cast<const uint4*>(
+        up_codes + std::int64_t(1 * kWidth + feat) * kRank + k));
+
+    // Phase 1: 1-barrier FP32 stream reduce + SiLU + u_eb on ordinary tokens; cold FP64 path if any
+    // rank hits NaN sentinel / subnormal / overflow / extreme negative tail.
     const __nv_bfloat16 sc0_bf = dn_scales[tid];
     const __nv_bfloat16 sc1_bf = dn_scales[tid + 128];
-    auto eval_rank_f32 = [](double s_sum, float a_sum, __nv_bfloat16 sc_bf, float& u_out,
-                            double& du_out) -> bool {
+    auto eval_rank_fast = [](float f0, float f1, float f2, float f3, __nv_bfloat16 sc_bf,
+                             float& u_out, float& du_out) -> bool {
+        const double p_tot_d   = (double(f0) + double(f1)) + (double(f2) + double(f3));
+        const float p_tot      = static_cast<float>(p_tot_d);
+        const float p_abs      = (fabsf(f0) + fabsf(f1)) + (fabsf(f2) + fabsf(f3));
         const unsigned sc_bits = unsigned(__bfloat16_as_ushort(sc_bf)) & 0x7fffu;
-        if (sc_bits == 0u && isfinite(s_sum) && isfinite(a_sum)) {
+        if (sc_bits == 0u && isfinite(p_tot) && isfinite(p_abs)) {
+            u_out  = 0.0f;
+            du_out = 0.0f;
+            return true;
+        }
+        if (sc_bits < 0x0400u || sc_bits >= 0x7b80u || !isfinite(p_tot) || !isfinite(p_abs) ||
+            p_abs >= 1.0e30f)
+            return false;
+        const float sc_f = 64.0f * __bfloat162float(sc_bf);
+        const float x_f  = p_tot * sc_f;
+        if (!isfinite(x_f) || x_f <= -80.0f || (p_tot != 0.0f && fabsf(x_f) < 1.0e-18f) ||
+            fabsf(x_f) >= 1.0e17f)
+            return false;
+        const float u_f  = common::silu(x_f);
+        const float dx_f = fmaf(7.05e-8f * p_abs, fabsf(sc_f), fmaf(1.25e-7f, fabsf(x_f), 4.01e-8f));
+        const float du_f = fmaf(1.102f, dx_f, 7.5e-7f * fabsf(u_f)) + 2.0e-38f;
+        if (!isfinite(u_f) || !isfinite(du_f) || du_f > 1.0e17f || fabsf(u_f) > 1.0e17f)
+            return false;
+        u_out  = u_f;
+        du_out = du_f;
+        return true;
+    };
+    auto eval_rank_f64 = [](float f0, float f1, float f2, float f3, __nv_bfloat16 sc_bf,
+                            float& u_out, double& du_out) -> bool {
+        const double p_tot = (double(f0) + double(f1)) + (double(f2) + double(f3));
+        const double p_abs =
+            (fabs(double(f0)) + fabs(double(f1))) + (fabs(double(f2)) + fabs(double(f3)));
+        const unsigned sc_bits = unsigned(__bfloat16_as_ushort(sc_bf)) & 0x7fffu;
+        if (sc_bits == 0u && isfinite(p_tot) && isfinite(p_abs)) {
             u_out  = 0.0f;
             du_out = 0.0;
             return true;
         }
-        if (sc_bits >= 0x7f80u || !isfinite(s_sum) || !isfinite(a_sum)) {
+        if (sc_bits >= 0x7f80u || !isfinite(p_tot) || !isfinite(p_abs)) {
             u_out  = 0.0f;
             du_out = double(CUDART_INF_F);
             return false;
         }
         const double sc_d = 64.0 * static_cast<double>(__bfloat162float(sc_bf));
-        const double x_d  = s_sum * sc_d;
+        const double x_d  = p_tot * sc_d;
         if (!isfinite(x_d)) {
             u_out  = 0.0f;
             du_out = double(CUDART_INF_F);
             return false;
         }
-        const float x_f = static_cast<float>(x_d);
+        const double dx_d = 7.0e-8 * p_abs * fabs(sc_d) + 4.0e-8 + 1.0e-7 * fabs(x_d);
+        const float x_f   = static_cast<float>(x_d);
         if (__builtin_expect(!isfinite(x_f) || x_f <= -80.0f ||
-                                 (s_sum != 0.0 && fabs(x_d) < 1.0e-35),
+                                 (p_tot != 0.0 && fabs(x_d) < 1.0e-35),
                              false)) {
             if (!isfinite(x_f)) {
                 u_out  = 0.0f;
                 du_out = double(CUDART_INF_F);
                 return false;
             }
-            const double u64 = hc_silu_f64(x_d);
-            const double dx_d =
-                1.0e-12 * static_cast<double>(a_sum) * fabs(sc_d) + 1.0e-15 * fabs(x_d);
+            const double u64  = hc_silu_f64(x_d);
             const double du64 = hc_silu_err_f64(x_d, dx_d, u64);
             double du_tot     = fabs(u64) + du64;
             if (du_tot > 0.0 && du_tot < 1.0e-150) du_tot = 1.0e-150;
@@ -2714,10 +2843,7 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
             du_out = double(CUDART_INF_F);
             return false;
         }
-        const double dx_d =
-            1.0e-12 * static_cast<double>(a_sum) * fabs(sc_d) + 1.0e-7 * fabs(x_d);
-        const double du_d = 1.102 * dx_d + 7.5e-7 * fabs(static_cast<double>(u_f)) +
-                            ((a_sum > 0.0f) ? 2.0e-38 : 0.0);
+        const double du_d = 1.102 * dx_d + 7.5e-7 * fabs(static_cast<double>(u_f)) + 2.0e-38;
         if (!isfinite(du_d) || du_d > 3.0e38) {
             u_out  = 0.0f;
             du_out = double(CUDART_INF_F);
@@ -2727,34 +2853,61 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
         du_out = du_d;
         return true;
     };
+
+    float u_eb_reg[Tokens];
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
-        const double* dp = part.down_sum + std::int64_t(t) * kRank;
-        const float* ap  = part.down_abs + std::int64_t(t) * kRank;
-        const double s0  = dp[tid];
-        const double s1  = dp[tid + 128];
-        const float a0   = ap[tid];
-        const float a1   = ap[tid + 128];
+        const float* pt = partials + std::int64_t(t) * kStreams * kPartStride;
+        const float a0 = pt[0 * kPartStride + tid];
+        const float a1 = pt[1 * kPartStride + tid];
+        const float a2 = pt[2 * kPartStride + tid];
+        const float a3 = pt[3 * kPartStride + tid];
+        const float b0 = pt[0 * kPartStride + tid + 128];
+        const float b1 = pt[1 * kPartStride + tid + 128];
+        const float b2 = pt[2 * kPartStride + tid + 128];
+        const float b3 = pt[3 * kPartStride + tid + 128];
 
         float u0 = 0.0f, u1 = 0.0f;
-        double du0 = 0.0, du1 = 0.0;
-        const bool ok0      = eval_rank_f32(s0, a0, sc0_bf, u0, du0);
-        const bool ok1      = eval_rank_f32(s1, a1, sc1_bf, u1, du1);
-        u_f32[t][tid]       = u0;
-        u_f32[t][tid + 128] = u1;
-        double usq          = (ok0 ? du0 * du0 : 0.0) + (ok1 ? du1 * du1 : 0.0);
-        double u2           = double(u0) * double(u0) + double(u1) * double(u1);
-        unsigned unf        = (!ok0 || !ok1 || !isfinite(usq) || !isfinite(u2)) ? 1u : 0u;
-        usq                 = hc_group_xor_sum_f64<32>(0xffffffffu, usq);
-        u2                  = hc_group_xor_sum_f64<32>(0xffffffffu, u2);
-        unf                 = hc_group_xor_or_u32<32>(0xffffffffu, unf);
+        float du0_f = 0.0f, du1_f = 0.0f;
+        const bool fast0     = eval_rank_fast(a0, a1, a2, a3, sc0_bf, u0, du0_f);
+        const bool fast1     = eval_rank_fast(b0, b1, b2, b3, sc1_bf, u1, du1_f);
+        u_f32[t][tid]        = u0;
+        u_f32[t][tid + 128]  = u1;
+        const float usq_f    = common::warp_reduce_sum(fmaf(du0_f, du0_f, du1_f * du1_f));
+        const float u2_f     = common::warp_reduce_sum(fmaf(u0, u0, u1 * u1));
+        const unsigned w_bad = hc_group_xor_or_u32<32>(0xffffffffu, (!fast0 || !fast1) ? 1u : 0u);
         if (lane == 0) {
-            s_usq[warp] = usq;
-            s_u2[warp]  = u2;
-            s_unf[warp] = unf;
+            s_usq_f[warp] = usq_f;
+            s_u2_f[warp]  = u2_f;
+            s_unf[warp]   = w_bad;
         }
         __syncthreads();
-        if (tid == 0) {
+
+        if (__builtin_expect((s_unf[0] | s_unf[1] | s_unf[2] | s_unf[3]) == 0u, true)) {
+            const float tot_usq = (s_usq_f[0] + s_usq_f[1]) + (s_usq_f[2] + s_usq_f[3]);
+            const float tot_u2  = (s_u2_f[0] + s_u2_f[1]) + (s_u2_f[2] + s_u2_f[3]);
+            const float ueb_f   = 1.003f * (sqrtf(tot_usq) + 2.0e-6f * sqrtf(tot_u2));
+            u_eb_reg[t] = (!isfinite(ueb_f) || (ueb_f > 0.0f && ueb_f < 1.0e-35f)) ? CUDART_INF_F
+                                                                                   : ueb_f;
+        } else {
+            double du0 = 0.0, du1 = 0.0;
+            const bool ok0      = eval_rank_f64(a0, a1, a2, a3, sc0_bf, u0, du0);
+            const bool ok1      = eval_rank_f64(b0, b1, b2, b3, sc1_bf, u1, du1);
+            u_f32[t][tid]       = u0;
+            u_f32[t][tid + 128] = u1;
+            double usq          = (ok0 ? du0 * du0 : 0.0) + (ok1 ? du1 * du1 : 0.0);
+            double u2           = double(u0) * double(u0) + double(u1) * double(u1);
+            unsigned unf        = (!ok0 || !ok1 || !isfinite(usq) || !isfinite(u2)) ? 1u : 0u;
+            usq                 = hc_group_xor_sum_f64<32>(0xffffffffu, usq);
+            u2                  = hc_group_xor_sum_f64<32>(0xffffffffu, u2);
+            unf                 = hc_group_xor_or_u32<32>(0xffffffffu, unf);
+            __syncthreads();
+            if (lane == 0) {
+                s_usq[warp] = usq;
+                s_u2[warp]  = u2;
+                s_unf[warp] = unf;
+            }
+            __syncthreads();
             const double tot_usq = (s_usq[0] + s_usq[1]) + (s_usq[2] + s_usq[3]);
             const double tot_u2  = (s_u2[0] + s_u2[1]) + (s_u2[2] + s_u2[3]);
             const unsigned u_any = s_unf[0] | s_unf[1] | s_unf[2] | s_unf[3];
@@ -2762,69 +2915,68 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
                 (u_any != 0u || !isfinite(tot_usq) || !isfinite(tot_u2))
                     ? double(CUDART_INF_F)
                     : (1.002 * (sqrt(tot_usq) + 2.0e-6 * sqrt(tot_u2)));
-            s_u_eb[t] = (!isfinite(ueb_d) || ueb_d > 3.0e38 || (ueb_d > 0.0 && ueb_d < 1.0e-35))
-                            ? CUDART_INF_F
-                            : static_cast<float>(ueb_d);
+            u_eb_reg[t] = (!isfinite(ueb_d) || ueb_d > 3.0e38 || (ueb_d > 0.0 && ueb_d < 1.0e-35))
+                              ? CUDART_INF_F
+                              : static_cast<float>(ueb_d);
         }
         if constexpr (Tokens > 1) {
             if (t == 0) __syncthreads();
         }
     }
-    if (blockIdx.x == 0 && j_out && warp == 0) {
-#pragma unroll
-        for (int t = 0; t < Tokens; ++t) {
-            const auto* zx_u4 = reinterpret_cast<const uint4*>(z + std::int64_t(t) * kTotal);
-#pragma unroll 1
-            for (int s = 0; s < kStreams; ++s) {
-                const std::int64_t ij = std::int64_t(t) * kStreams + s;
-                double v              = part.inj[ij];
-                const double va       = static_cast<double>(part.inj_abs[ij]);
-                if (__builtin_expect(
-                        w_inj && (!isfinite(v) || !isfinite(va) ||
-                                  (va > 0.0 && 1.0e-12 * va > 1.0e-6 * fmax(1.0, fabs(v)))),
-                        false)) {
-                    v = hc_exact_bf16_inj_dot_f64(
-                        lane, w_inj + s * kTotal, [zx_u4](int vec) { return __ldg(zx_u4 + vec); });
-                }
-                if (lane == 0)
-                    j_out[ij] = static_cast<float>(2.0 * hc_sigmoid_f64(v * 0.25));
-            }
-        }
-    }
-    __syncthreads();
 
-    // Phase 2: Fast FP32 Up-GEMV over 24-bit u_f32 (gamma_20 already folded into s_u_eb via Cauchy-Schwarz).
-    const int feat_in    = tid >> 4; // 0..7
-    const int sub        = tid & 15; // 0..15
-    const int feat       = feat0 + feat_in;
-    const int k          = sub * 16;
+    // Phase 2: Fast FP32 Up-GEMV over 24-bit u_f32 (gamma_20 already folded into u_eb_reg).
     const unsigned hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
-
     float out_v[Tokens]{};
     float out_eb[Tokens]{};
+    float4 u_reg[4];
+    if constexpr (Tokens == 1) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            u_reg[j] = *reinterpret_cast<const float4*>(&u_f32[0][k + j * 4]);
+    }
+    uint4 w_s2 = __ldcs(reinterpret_cast<const uint4*>(
+        up_codes + std::int64_t(2 * kWidth + feat) * kRank + k));
+    uint4 w_s3 = __ldcs(reinterpret_cast<const uint4*>(
+        up_codes + std::int64_t(3 * kWidth + feat) * kRank + k));
+    const uint4 w_all[kStreams]{w_s0, w_s1, w_s2, w_s3};
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
         const int w_row = s * kWidth + feat;
-        const uint4 w =
-            __ldcs(reinterpret_cast<const uint4*>(up_codes + std::int64_t(w_row) * kRank + k));
+        const uint4 w   = w_all[s];
         const unsigned words[4]{w.x, w.y, w.z, w.w};
         unsigned w_nan_acc = 0u;
-        float w_sq         = 0.0f;
+        unsigned w_or      = 0u;
+        half2 w_sq_a       = __float2half2_rn(0.0f);
+        half2 w_sq_b       = __float2half2_rn(0.0f);
         float d_acc[Tokens]{};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
+            w_or |= words[j];
             w_nan_acc |= (words[j] & 0x7f7f7f7fu) + 0x01010101u;
             half2 h0, h1;
             fp8_u32_to_half2x2_raw(words[j], h0, h1);
+            w_sq_a           = __hfma2(h0, h0, w_sq_a);
+            w_sq_b           = __hfma2(h1, h1, w_sq_b);
             const float2 wf0 = __half22float2(h0);
             const float2 wf1 = __half22float2(h1);
-            w_sq = fmaf(wf0.x, wf0.x, fmaf(wf0.y, wf0.y, fmaf(wf1.x, wf1.x, fmaf(wf1.y, wf1.y, w_sq))));
+            if constexpr (Tokens == 1) {
+                const float4 uv = u_reg[j];
+                d_acc[0] = fmaf(wf0.x, uv.x,
+                                fmaf(wf0.y, uv.y, fmaf(wf1.x, uv.z, fmaf(wf1.y, uv.w, d_acc[0]))));
+            } else {
 #pragma unroll
-            for (int t = 0; t < Tokens; ++t) {
-                const float4 uv = *reinterpret_cast<const float4*>(&u_f32[t][k + j * 4]);
-                d_acc[t] = fmaf(wf0.x, uv.x, fmaf(wf0.y, uv.y, fmaf(wf1.x, uv.z, fmaf(wf1.y, uv.w, d_acc[t]))));
+                for (int t = 0; t < Tokens; ++t) {
+                    const float4 uv = *reinterpret_cast<const float4*>(&u_f32[t][k + j * 4]);
+                    d_acc[t]        = fmaf(
+                        wf0.x, uv.x,
+                        fmaf(wf0.y, uv.y, fmaf(wf1.x, uv.z, fmaf(wf1.y, uv.w, d_acc[t]))));
+                }
             }
         }
+        const float2 sa = __half22float2(w_sq_a);
+        const float2 sb = __half22float2(w_sq_b);
+        float w_sq      = 1.005f * ((sa.x + sa.y) + (sb.x + sb.y)) +
+                          ((w_or & 0x7f7f7f7fu) != 0u ? 4.85e-7f : 0.0f);
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1) {
             w_sq += __shfl_xor_sync(hmask, w_sq, off, 16);
@@ -2842,13 +2994,15 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
             const bool sc_nf = (unsigned(__bfloat16_as_ushort(sc_bf)) & 0x7fffu) >= 0x7f80u;
 #pragma unroll
             for (int t = 0; t < Tokens; ++t) {
-                const float dot =
-                    (w_nan != 0u || sc_nf) ? CUDART_NAN_F : hc_up_apply_scale_256(d_acc[t], 1.0f, sc_bf);
+                const float dot = (w_nan != 0u || sc_nf)
+                                      ? CUDART_NAN_F
+                                      : hc_up_apply_scale_256(d_acc[t], 1.0f, sc_bf);
                 const float zv = __bfloat162float(z[std::int64_t(t) * kTotal + w_row]);
                 const float pv = common::sigmoid(dot);
                 out_v[t]       = fmaf(pv, zv, out_v[t]);
-                const float eg = (w_nan != 0u || sc_nf) ? CUDART_INF_F
-                                                        : hc_up_logit_err(dot, w_l2, sc_bf, s_u_eb[t]);
+                const float eg = (w_nan != 0u || sc_nf)
+                                     ? CUDART_INF_F
+                                     : hc_up_logit_err(dot, w_l2, sc_bf, u_eb_reg[t]);
                 out_eb[t] += hc_sigmoid_err(dot, eg, zv, pv) +
                              (8.0f * 5.9604645e-8f) * fabsf(zv);
             }
@@ -2863,7 +3017,8 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
     }
     __syncthreads();
 
-    // Phase 3: Scale-invariant acceptance check + cold exact FP64 / 32-bin DD fallback (0% real tokens).
+    // Phase 3: Warp 0 runs acceptance check + cold exact DD fallback; Warp 1 (CTA 0) finalizes j_out;
+    // Warp 2 copies staged -> residual_out in parallel with zero extra barriers.
     if (warp == 0) {
 #pragma unroll
         for (int t = 0; t < Tokens; ++t) {
@@ -2874,19 +3029,36 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
             const bool bad   = hc_subwarp_needs_fb<8>(act, yv, eb, &f_rms);
             unsigned fb_mask = __ballot_sync(0xffffffffu, act && bad);
             if (__builtin_expect(fb_mask != 0u, false)) {
-                // Lazily build exact FP64 s_u_fb[0..255] from FP64 down_sum only when fallback triggers.
-                const double* dp = part.down_sum + std::int64_t(t) * kRank;
-                const float* ap  = part.down_abs + std::int64_t(t) * kRank;
-                double dsq_t     = 0.0;
-                unsigned nf_t    = 0u;
+                // Lazily build exact FP64 s_u_fb[0..255] from 4-stream partials only on fallback.
+                const float* pt = partials + std::int64_t(t) * kStreams * kPartStride;
+                double dsq_t    = 0.0;
+                unsigned nf_t   = 0u;
                 for (int r = lane; r < kRank; r += 32) {
-                    const double sd = dp[r];
-                    const float ad  = ap[r];
-                    double u64       = 0.0;
-                    const double du  = hc_down_rank_u64(sd, 1.0e-12 * static_cast<double>(ad),
-                                                        dn_scales[r], u64);
-                    s_u_fb[r]        = u64;
-                    s_u_fb_lo[r]     = 0.0;
+                    const double p0        = static_cast<double>(pt[0 * kPartStride + r]);
+                    const double p1        = static_cast<double>(pt[1 * kPartStride + r]);
+                    const double p2        = static_cast<double>(pt[2 * kPartStride + r]);
+                    const double p3        = static_cast<double>(pt[3 * kPartStride + r]);
+                    const double sd        = (p0 + p1) + (p2 + p3);
+                    const double pa        = (fabs(p0) + fabs(p1)) + (fabs(p2) + fabs(p3));
+                    const __nv_bfloat16 sc = dn_scales[r];
+                    const unsigned sc_bits = unsigned(__bfloat16_as_ushort(sc)) & 0x7fffu;
+                    double u64             = 0.0;
+                    double du              = double(CUDART_INF_F);
+                    if (sc_bits == 0u && isfinite(sd) && isfinite(pa)) {
+                        u64 = 0.0;
+                        du  = 0.0;
+                    } else if (sc_bits < 0x7f80u && isfinite(sd) && isfinite(pa)) {
+                        const double sc64 = 64.0 * static_cast<double>(__bfloat162float(sc));
+                        const double x64  = sd * sc64;
+                        u64               = hc_silu_f64(x64);
+                        if (isfinite(x64) && isfinite(u64)) {
+                            const double dx64 =
+                                7.0e-8 * pa * fabs(sc64) + 4.0e-8 + 1.0e-15 * fabs(x64);
+                            du = hc_silu_err_f64(x64, dx64, u64);
+                        }
+                    }
+                    s_u_fb[r]           = u64;
+                    s_u_fb_lo[r]        = 0.0;
                     const double du_rep = isfinite(u64) ? fmax(du, 1.0e-14 * fabs(u64))
                                                         : double(CUDART_INF_F);
                     if (!isfinite(du_rep) || !isfinite(u64))
@@ -3027,10 +3199,37 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
             }
             if (act) out_x[std::int64_t(t) * kWidth + feat0 + lane] = common::bf16_rn(yv);
         }
-    }
-    if (staged && tid < Tokens * kStreams) {
-        const int t             = tid >> 2;
-        const int s             = tid & 3;
+    } else if (warp == 1 && blockIdx.x == 0 && j_out) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            const auto* zx_u4 = reinterpret_cast<const uint4*>(z + std::int64_t(t) * kTotal);
+            const float* pt   = partials + std::int64_t(t) * kStreams * kPartStride + kRank;
+#pragma unroll 1
+            for (int s = 0; s < kStreams; ++s) {
+                const double p0 = static_cast<double>(pt[0 * kPartStride + s]);
+                const double p1 = static_cast<double>(pt[1 * kPartStride + s]);
+                const double p2 = static_cast<double>(pt[2 * kPartStride + s]);
+                const double p3 = static_cast<double>(pt[3 * kPartStride + s]);
+                double v        = (p0 + p1) + (p2 + p3);
+                const double pa = (fabs(p0) + fabs(p1)) + (fabs(p2) + fabs(p3));
+                const double p  = hc_sigmoid_f64(v * 0.25);
+                const double dv = 7.0e-8 * pa + 4.0e-8;
+                const double dj = 0.5 * fmin(0.25, p * (1.0 - p) + 0.125 * dv) * dv;
+                if (__builtin_expect(
+                        w_inj && (!isfinite(v) || !isfinite(pa) || !isfinite(dj) ||
+                                  dj > (1.5e-6 + 1.5e-5 * (2.0 * p))),
+                        false)) {
+                    v = hc_exact_bf16_inj_dot_f64(
+                        lane, w_inj + s * kTotal, [zx_u4](int vec) { return __ldg(zx_u4 + vec); });
+                }
+                if (lane == 0)
+                    j_out[std::int64_t(t) * kStreams + s] =
+                        static_cast<float>(2.0 * hc_sigmoid_f64(v * 0.25));
+            }
+        }
+    } else if (warp == 2 && staged && lane < Tokens * kStreams) {
+        const int t             = lane >> 2;
+        const int s             = lane & 3;
         const std::int64_t base = (std::int64_t(t) * kStreams + s) * kWidth + feat0;
         *reinterpret_cast<uint4*>(residual_out + base) =
             *reinterpret_cast<const uint4*>(staged + base);
@@ -3040,21 +3239,24 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
 template <bool Combine, bool Unit, bool HasInject>
 void launch_fused_gemv_down_typed(hc::Operands o, const __nv_bfloat16* z_in,
                                   __nv_bfloat16* residual_dst, __nv_bfloat16* z_norm_dst,
-                                  const std::uint8_t* dn_codes, const __nv_bfloat16* w_inj,
-                                  FusedGemvPartials part, int m, cudaStream_t stream) {
-    const int row_blocks = kRank + (HasInject ? kStreams : 0);
-    const dim3 grid(row_blocks, 1, 1);
+                                  const std::uint8_t* dn_codes, const __nv_bfloat16* dn_scales,
+                                  const __nv_bfloat16* w_inj, float* partials, int m,
+                                  cudaStream_t stream) {
+    const int row_blocks = kRank / 8 + (HasInject ? 1 : 0);
+    const dim3 grid(row_blocks, kStreams, 1);
     if (m == 1) {
         hc_fused_combine_down_v100_kernel<1, Combine, Unit, HasInject>
-            <<<grid, 128, 0, stream>>>(o, z_in, residual_dst, z_norm_dst, dn_codes, w_inj, part, m);
+            <<<grid, 256, 0, stream>>>(o, z_in, residual_dst, z_norm_dst, dn_codes, dn_scales,
+                                       w_inj, partials, m);
     } else {
         hc_fused_combine_down_v100_kernel<2, Combine, Unit, HasInject>
-            <<<grid, 128, 0, stream>>>(o, z_in, residual_dst, z_norm_dst, dn_codes, w_inj, part, m);
+            <<<grid, 256, 0, stream>>>(o, z_in, residual_dst, z_norm_dst, dn_codes, dn_scales,
+                                       w_inj, partials, m);
     }
     CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_fused_gemv_up(FusedGemvPartials part, const std::uint8_t* dn_codes,
+void launch_fused_gemv_up(const float* partials, const std::uint8_t* dn_codes,
                           const __nv_bfloat16* dn_sc, const __nv_bfloat16* z,
                           const std::uint8_t* up_codes, const __nv_bfloat16* up_sc,
                           __nv_bfloat16* x_out, const __nv_bfloat16* w_inj, float* j_out,
@@ -3062,10 +3264,12 @@ void launch_fused_gemv_up(FusedGemvPartials part, const std::uint8_t* dn_codes,
                           cudaStream_t stream) {
     if (m == 1) {
         hc_fused_reduce_up_gemv_v100_kernel<1><<<kWidth / 8, 128, 0, stream>>>(
-            part, dn_codes, dn_sc, z, up_codes, up_sc, x_out, w_inj, j_out, staged, residual_out);
+            partials, dn_codes, dn_sc, z, up_codes, up_sc, x_out, w_inj, j_out, staged,
+            residual_out);
     } else {
         hc_fused_reduce_up_gemv_v100_kernel<2><<<kWidth / 8, 128, 0, stream>>>(
-            part, dn_codes, dn_sc, z, up_codes, up_sc, x_out, w_inj, j_out, staged, residual_out);
+            partials, dn_codes, dn_sc, z, up_codes, up_sc, x_out, w_inj, j_out, staged,
+            residual_out);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -3899,7 +4103,7 @@ struct V100Scratch {
     std::uint8_t* fb;
     float* u_eb;
     float* u_dn_eb;
-    FusedGemvPartials partials;
+    float* partials;
     double* down_sum;
     float* down_abs_sum;
     std::size_t zero_bytes;
@@ -3910,7 +4114,8 @@ V100Scratch allocate_v100(Arena& arena, int tokens) {
     const int n = std::min(tokens, kChunk);
     V100Scratch s{};
     if (n <= kFusedGemvMaxM) {
-        s.partials = allocate_fused_gemv_partials(arena, n);
+        s.partials = static_cast<float*>(
+            arena.alloc_bytes(std::size_t(n) * kStreams * kPartStride * sizeof(float), 256).data);
         return s;
     }
     s.u_fp16    = static_cast<half*>(arena.alloc(DType::FP16, {kRank, n}, 256).data);
@@ -4091,7 +4296,7 @@ void launch_prefill_cublas_v100(Weights w, hc::Operands o, const __nv_bfloat16* 
         }
         CUDA_CHECK(cudaGetLastError());
 
-        hc_down_fp64_2d_v100_kernel<true>
+        hc_down_fp64_2d_v100_kernel<true, true>
             <<<dim3(kRank / 16, 1, common::div_up(n, 4)), 128, 0, stream>>>(
                 c.z_fp16, dn_codes, c.down_sum, c.down_abs_sum, n, 1);
         CUDA_CHECK(cudaGetLastError());
@@ -4129,11 +4334,11 @@ void launch_v100_h2048_legacy(Weights w, const __nv_bfloat16* z_base, __nv_bfloa
         hc::Operands empty_o{};
         if (j_base)
             launch_fused_gemv_down_typed<false, false, true>(empty_o, z_base, nullptr, nullptr,
-                                                             dn_codes, w_inj, s.partials, total_m,
-                                                             stream);
+                                                             dn_codes, dn_sc, w_inj, s.partials,
+                                                             total_m, stream);
         else
             launch_fused_gemv_down_typed<false, false, false>(empty_o, z_base, nullptr, nullptr,
-                                                              dn_codes, nullptr, s.partials,
+                                                              dn_codes, dn_sc, nullptr, s.partials,
                                                               total_m, stream);
         launch_fused_gemv_up(s.partials, dn_codes, dn_sc, z_base, up_codes, up_sc, x_base, w_inj,
                              j_base, nullptr, nullptr, total_m, stream);
@@ -4152,12 +4357,12 @@ void launch_v100_h2048_legacy(Weights w, const __nv_bfloat16* z_base, __nv_bfloa
             hc::Operands empty_o{};
             if (j_out)
                 launch_fused_gemv_down_typed<false, false, true>(empty_o, z_in, nullptr, nullptr,
-                                                                 dn_codes, w_inj, s.partials, m,
-                                                                 stream);
+                                                                 dn_codes, dn_sc, w_inj, s.partials,
+                                                                 m, stream);
             else
                 launch_fused_gemv_down_typed<false, false, false>(empty_o, z_in, nullptr, nullptr,
-                                                                  dn_codes, nullptr, s.partials, m,
-                                                                  stream);
+                                                                  dn_codes, dn_sc, nullptr,
+                                                                  s.partials, m, stream);
             launch_fused_gemv_up(s.partials, dn_codes, dn_sc, z_in, up_codes, up_sc, x_out, w_inj,
                                  j_out, nullptr, nullptr, m, stream);
             continue;
@@ -4175,28 +4380,41 @@ void launch_v100_h2048_legacy(Weights w, const __nv_bfloat16* z_base, __nv_bfloa
                 reinterpret_cast<unsigned*>(s.down_sum), n_u32);
             CUDA_CHECK(cudaGetLastError());
         }
-        hc_down_fp64_2d_v100_kernel<false>
-            <<<dim3(kRank / 16, splits, common::div_up(m, 4)), 128, 0, stream>>>(
+
+        const dim3 down_grid(kRank / 16, splits, common::div_up(m, 4));
+        if (m <= kFusedHmmaMaxM) {
+            hc_down_fp64_2d_v100_kernel<false, false><<<down_grid, 128, 0, stream>>>(
                 z_in, dn_codes, s.down_sum, s.down_abs_sum, m, splits);
+        } else {
+            hc_down_fp64_2d_v100_kernel<false, true><<<down_grid, 128, 0, stream>>>(
+                z_in, dn_codes, s.down_sum, s.down_abs_sum, m, splits);
+        }
         CUDA_CHECK(cudaGetLastError());
+
         hc_down_reduce_v100_kernel<<<m, kRank, 0, stream>>>(
             s.down_sum, s.down_abs_sum, z_in, s.scales, s.fb, s.u_eb, s.u_dn_eb, dn_codes, dn_sc,
             s.u_fp16, s.u_lo_fp16, m, 1.0e-12);
         CUDA_CHECK(cudaGetLastError());
+
         if (m <= 8) {
+            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<1>, stream);
             hc_up_hmma_small_v100_kernel<1><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, z_in,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);
+            CUDA_CHECK(cudaGetLastError());
         } else if (m <= kFusedHmmaMaxM) {
+            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<2>, stream);
             hc_up_hmma_small_v100_kernel<2><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, z_in,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);
+            CUDA_CHECK(cudaGetLastError());
         } else {
+            hc_prefer_max_smem_once(hc_up_prefill_v100_kernel, stream);
             hc_up_prefill_v100_kernel<<<dim3(kWidth / 32, common::div_up(m, 64)), 256, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, z_in, up_codes, up_sc,
                 x_out, m, s.u_dn_eb, dn_codes, dn_sc);
+            CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(cudaGetLastError());
     }
 }
 
@@ -4275,7 +4493,7 @@ std::size_t fused_capacity_v100_h2048(LinearPolicy down, LinearPolicy up, bool i
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc_bytes(std::size_t(m) * kTotal * sizeof(__nv_bfloat16), 256); // z_norm
         (void)layout.alloc_bytes(std::size_t(m) * kTotal * sizeof(__nv_bfloat16), 256); // staged
-        (void)allocate_fused_gemv_partials(layout, m);
+        (void)layout.alloc_bytes(std::size_t(m) * kStreams * kPartStride * sizeof(float), 256);
         cap = std::max(cap, layout.peak_bytes(1));
     }
     if (last > kFusedGemvMaxM && first <= kFusedHmmaBatchedMaxM) {
@@ -4311,7 +4529,8 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
                 ? static_cast<__nv_bfloat16*>(
                       arena.alloc_bytes(std::size_t(m) * kTotal * sizeof(__nv_bfloat16), 256).data)
                 : nullptr;
-        const auto partials = allocate_fused_gemv_partials(arena, m);
+        auto* partials = static_cast<float*>(
+            arena.alloc_bytes(std::size_t(m) * kStreams * kPartStride * sizeof(float), 256).data);
 
         auto* residual_out   = static_cast<__nv_bfloat16*>(o.residual);
         auto* residual_dst   = staged ? staged : residual_out;
@@ -4327,20 +4546,21 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
         if (unit) {
             if (j_out)
                 launch_fused_gemv_down_typed<true, true, true>(o, nullptr, residual_dst, z_norm,
-                                                               dn_codes, w_inj, partials, m, stream);
+                                                               dn_codes, dn_sc, w_inj, partials, m,
+                                                               stream);
             else
                 launch_fused_gemv_down_typed<true, true, false>(o, nullptr, residual_dst, z_norm,
-                                                                dn_codes, nullptr, partials, m,
-                                                                stream);
+                                                                dn_codes, dn_sc, nullptr, partials,
+                                                                m, stream);
         } else {
             if (j_out)
                 launch_fused_gemv_down_typed<true, false, true>(o, nullptr, residual_dst, z_norm,
-                                                                dn_codes, w_inj, partials, m,
+                                                                dn_codes, dn_sc, w_inj, partials, m,
                                                                 stream);
             else
                 launch_fused_gemv_down_typed<true, false, false>(o, nullptr, residual_dst, z_norm,
-                                                                 dn_codes, nullptr, partials, m,
-                                                                 stream);
+                                                                 dn_codes, dn_sc, nullptr, partials,
+                                                                 m, stream);
         }
         launch_fused_gemv_up(partials, dn_codes, dn_sc, z_norm, up_codes, up_sc,
                              static_cast<__nv_bfloat16*>(x.data), w_inj, j_out, staged,
@@ -4381,27 +4601,28 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
         CUDA_CHECK(cudaGetLastError());
 
         const int splits = hc_down_fp64_2d_splits(m);
-        hc_down_fp64_2d_v100_kernel<false>
-            <<<dim3(kRank / 16, splits, common::div_up(m, 4)), 128, 0, stream>>>(
-                s.z_norm, dn_codes, s.down_sum, s.down_abs_sum, m, splits);
+        const dim3 down_grid(kRank / 16, splits, common::div_up(m, 4));
+        hc_down_fp64_2d_v100_kernel<false, false><<<down_grid, 128, 0, stream>>>(
+            s.z_norm, dn_codes, s.down_sum, s.down_abs_sum, m, splits);
         CUDA_CHECK(cudaGetLastError());
-
         hc_down_reduce_v100_kernel<<<m, kRank, 0, stream>>>(
             s.down_sum, s.down_abs_sum, s.z_norm, s.scales, s.fb, s.u_eb, s.u_dn_eb, dn_codes,
             dn_sc, s.u_fp16, s.u_lo_fp16, m, 1.0e-12, s.inj_partials, s.inj_abs_partials, w_inj,
             j_out);
         CUDA_CHECK(cudaGetLastError());
-
         if (m <= 8) {
+            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<1>, stream);
             hc_up_hmma_small_v100_kernel<1><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, s.z_norm,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);
+            CUDA_CHECK(cudaGetLastError());
         } else {
+            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<2>, stream);
             hc_up_hmma_small_v100_kernel<2><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, s.z_norm,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);
+            CUDA_CHECK(cudaGetLastError());
         }
-        CUDA_CHECK(cudaGetLastError());
         return;
     }
 
