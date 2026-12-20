@@ -1546,6 +1546,65 @@ void add_fp8_mix_cases(OpSuite& suite) {
                         }
                         check_feature0("turn13-P1 poly-anchored-3stream", w, vals, -0.9998210295);
                     }
+
+                    // Turn 14 P1: three-stream cancellation across separate components at center
+                    // 0.5 (Case A: C=211*2^47, W=1, D=6.5 -> +0.99996756 / BF16 +1.0) and 0.75
+                    // (Case B: C=215*2^47, W=1.5, D=3 -> -1.00052864 / BF16 -1.0).
+                    {
+                        struct Case14 {
+                            const char* label;
+                            float c_mant;
+                            std::uint8_t w_code; // FP8 E4M3: 1.0=0x38, 1.5=0x3c
+                            std::uint8_t d_code; // FP8 E4M3: 6.5=0x4d, 3.0=0x44
+                            double exp_v;
+                        };
+                        // Verify FP8 E4M3 encodings: 6.5 = 2^2 * (1 + 5/8) -> exp=2+7=9 (0x48) | 5 = 0x4d;
+                        // 3.0 = 2^1 * (1 + 4/8) -> exp=1+7=8 (0x40) | 4 = 0x44.
+                        const Case14 cases14[2] = {
+                            {"turn14-P1 caseA-center-0.5", 211.F, 0x38u, 0x4du, 0.99996756},
+                            {"turn14-P1 caseB-center-0.75", 215.F, 0x3cu, 0x44u, -1.00052864},
+                        };
+                        for (const auto& tc : cases14) {
+                            f::Weights w(f::Pattern::Zero, width, rank);
+                            set_unit_scales(w);
+                            w.down.payload[1]                            = 0x48u; // rank 0: +4
+                            w.down.payload[std::size_t(w.total) + 1]     = 0x48u; // rank 1: +4
+                            w.down.payload[std::size_t(2 * w.total) + 1] = 0x48u; // rank 2: +4
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 0,
+                                f32_to_bf16(std::ldexp(1.F, 8))); // u0 = 2^62
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2,
+                                f32_to_bf16(std::ldexp(1.F, -15))); // u1 = 2^39
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 4,
+                                f32_to_bf16(std::ldexp(1.F, -43))); // u2 = 2^11
+                            const std::uint8_t up_w[3][3] = {
+                                {tc.w_code, 0xb8u, 0x00u},
+                                {tc.w_code, 0x00u, 0x00u},
+                                {tc.w_code, 0x38u, tc.d_code},
+                            };
+                            for (int s = 0; s < 3; ++s) {
+                                for (int rk = 0; rk < 3; ++rk)
+                                    w.up.payload[std::size_t(s * width) * rank + rk] = up_w[s][rk];
+                                quantized_weight::detail::store_u16_le(
+                                    w.up.payload, w.up.scale_plane_offset + 2 * (s * width),
+                                    f32_to_bf16(std::ldexp(1.F, -63)));
+                            }
+                            upload_w(w);
+                            const float c_val = std::ldexp(tc.c_mant, 47);
+                            std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                            for (int tok = 0; tok < f::Catalog; ++tok) {
+                                const std::size_t base = std::size_t(tok) * w.total;
+                                vals[base + 1]         = std::ldexp(1.F, 54);
+                                vals[base + width + 1] = -std::ldexp(1.F, 54);
+                                vals[base + 0 * width] = c_val;
+                                vals[base + 1 * width] = -2.F * c_val;
+                                vals[base + 2 * width] = c_val;
+                            }
+                            check_feature0(tc.label, w, vals, tc.exp_v);
+                        }
+                    }
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});

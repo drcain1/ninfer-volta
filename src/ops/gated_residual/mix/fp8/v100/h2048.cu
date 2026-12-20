@@ -547,35 +547,107 @@ __device__ __forceinline__ int hc_bin64_f64(double v) {
     return b < 0 ? 0 : (b > 63 ? 63 : b);
 }
 
-// 5th-order and higher remainder of 0.5*tanh(x) = 0.5*x - x^3/6 + p3(x) for |x| <= 0.25
-// (max relative error < 5e-16 across (0, 0.25], exact 15-term Bernoulli Horner expansion x^5..x^33).
-__device__ __forceinline__ double hc_half_tanh_rem5_f64(double x) {
-    const double x2 = x * x;
-    double poly     = 2.1474555391369029e-07;
-    poly            = fma(poly, x2, -5.2986341600523272e-07);
-    poly            = fma(poly, x2, 1.3073855756453773e-06);
-    poly            = fma(poly, x2, -3.2258446078277153e-06);
-    poly            = fma(poly, x2, 7.9594525346644819e-06);
-    poly            = fma(poly, x2, -1.9639161941658416e-05);
-    poly            = fma(poly, x2, 4.8457689784647255e-05);
-    poly            = fma(poly, x2, -1.1956455712177624e-04);
-    poly            = fma(poly, x2, 2.9501372047279297e-04);
-    poly            = fma(poly, x2, -7.2791719352565916e-04);
-    poly            = fma(poly, x2, 1.7960640182862406e-03);
-    poly            = fma(poly, x2, -4.4316177649510987e-03);
-    poly            = fma(poly, x2, 1.0934744268077602e-02);
-    poly            = fma(poly, x2, -2.6984126984126985e-02);
-    poly            = fma(poly, x2, 6.6666666666666666e-02);
-    return (x * x2 * x2) * poly;
+__device__ __forceinline__ void hc_dd_add2(double ah, double al, double bh, double bl,
+                                           double& oh, double& ol) {
+    const double sh = ah + bh;
+    const double vs = sh - ah;
+    const double sl = (ah - (sh - vs)) + (bh - vs);
+    const double th = al + bl;
+    const double vt = th - al;
+    const double tl = (al - (th - vt)) + (bl - vt);
+    const double c  = sl + th;
+    const double vh = sh + c;
+    const double vl = c - (vh - sh);
+    const double w  = tl + vl;
+    oh              = vh + w;
+    ol              = w - (oh - vh);
+}
+
+__device__ __forceinline__ void hc_dd_mul(double ah, double al, double bh, double bl, double& oh,
+                                          double& ol) {
+    const double ph = ah * bh;
+    const double pl = fma(ah, bh, -ph) + (ah * bl + al * bh);
+    oh              = ph + pl;
+    ol              = pl - (oh - ph);
+}
+
+__device__ __forceinline__ void hc_dd_div(double ah, double al, double bh, double bl, double& oh,
+                                          double& ol) {
+    const double q1 = ah / bh;
+    double ph = 0.0, pl = 0.0;
+    hc_dd_mul(q1, 0.0, bh, bl, ph, pl);
+    double rh = 0.0, rl = 0.0;
+    hc_dd_add2(ah, al, -ph, -pl, rh, rl);
+    const double q2 = (rh + rl) / bh;
+    oh              = q1 + q2;
+    ol              = q2 - (oh - q1);
+}
+
+// Table-free 106-bit DD expm1(x) (want_m1=true, 0<=x<=2) or exp(x) (want_m1=false, -745<=x<-2).
+// Cody-Waite 106-bit range reduction r = x - k*ln(2) (|r| <= 0.347), quarter-angle forward Taylor
+// sum_{n=1..17} (r/4)^n / n! (|r/4|^18/18! < 2^-114), and two exact expm1(2t) = 2e + e^2 doublings.
+__device__ __forceinline__ void hc_dd_exp_reduce(double xh, double xl, bool want_m1, double& oh,
+                                                 double& ol) {
+    constexpr double kLn2Hi = 0x1.62e42fefa39efp-1;
+    constexpr double kLn2Lo = 0x1.abc9e3b39803fp-56;
+    const int k             = static_cast<int>(rint(xh / kLn2Hi));
+    double rh = xh, rl = xl;
+    if (k != 0) {
+        const double kd = static_cast<double>(k);
+        const double p1 = kd * kLn2Hi;
+        const double e1 = fma(kd, kLn2Hi, -p1);
+        const double p2 = kd * kLn2Lo;
+        const double e2 = fma(kd, kLn2Lo, -p2);
+        double kh = 0.0, kl = 0.0;
+        hc_dd_add2(p1, e1, p2, e2, kh, kl);
+        hc_dd_add2(xh, xl, -kh, -kl, rh, rl);
+    }
+    const double qh = 0.25 * rh;
+    const double ql = 0.25 * rl;
+    double sh = qh, sl = ql;
+    double th = qh, tl = ql;
+#pragma unroll 1
+    for (int n = 2; n <= 17; ++n) {
+        hc_dd_mul(th, tl, qh, ql, th, tl);
+        hc_dd_div(th, tl, static_cast<double>(n), 0.0, th, tl);
+        if (th == 0.0 && tl == 0.0) break;
+        hc_dd_add2(sh, sl, th, tl, sh, sl);
+    }
+#pragma unroll 1
+    for (int d = 0; d < 2; ++d) {
+        double e2h = 0.0, e2l = 0.0;
+        hc_dd_mul(sh, sl, sh, sl, e2h, e2l);
+        hc_dd_add2(2.0 * sh, 2.0 * sl, e2h, e2l, sh, sl);
+    }
+    if (want_m1 && k == 0) {
+        oh = sh;
+        ol = sl;
+        return;
+    }
+    double eh = 0.0, el = 0.0;
+    hc_dd_add2(1.0, 0.0, sh, sl, eh, el);
+    if (k < -1022) {
+        eh = ldexp(ldexp(eh, k + 512), -512);
+        el = ldexp(ldexp(el, k + 512), -512);
+    } else {
+        eh = ldexp(eh, k);
+        el = ldexp(el, k);
+    }
+    if (want_m1) {
+        hc_dd_add2(eh, el, -1.0, 0.0, oh, ol);
+    } else {
+        oh = eh;
+        ol = el;
+    }
 }
 
 // Exact 4-stream collapse (1/4) * sum_{s=0..3} sigmoid(g_hi[s] + g_lo[s]) * z[s] -> FP32 (round-to-odd).
-// - Preserves 106-bit DD logit tails `g_lo[s]` via exact algebraic identity
-//   sigma(a + d) - sigma(a) = sigma(a)*sigma(-a)*expm1(d) / (1 + sigma(a)*expm1(d)).
-// - For |a| <= 0.5, splits sigmoid(a) into constant (0.5), linear (0.25*a), exact cubic
-//   ((-1/6) * sum(hg^3 * z) summed across streams BEFORE scaling by 106-bit -1/6), and exact
-//   5th+-order remainder hc_half_tanh_rem5_f64(hg), surviving 2-, 3-, and 4-stream cancellation.
-// - Sums all terms across 64 x 32-bit exponent bins ([-1024, +1023]) in 106-bit DD (low reg pressure).
+// Evaluates each finite stream independently in 106-bit double-double via symmetric identities:
+//   - |g| <= 2:        sigma(sgn*|g|) = 0.5 + sgn * 0.5 * expm1(|g|) / (2 + expm1(|g|))
+//   - 2 < |g| <= 745:  sigma(sgn*|g|) = (sgn>0 ? 1 : 0) - sgn * exp(-|g|) / (1 + exp(-|g|))
+//   - |g| > 745:       sigma(sgn*|g|) = (sgn>0 ? 1 : 0)
+// Zero cross-stream anchoring, zero piecewise seams, exact complementary symmetry sigma(-x)=1-sigma(x),
+// and 64 x 32-bit exponent-binned DD accumulation across [-1024, +1023].
 __device__ __forceinline__ float hc_collapse4_exact_dd(
     double gh0, double gh1, double gh2, double gh3, double gl0, double gl1, double gl2, double gl3,
     double z0, double z1, double z2, double z3) {
@@ -598,164 +670,7 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
         return (nf & 2u) != 0u ? __uint_as_float(0x7f800000u) : __uint_as_float(0xff800000u);
     }
 
-    // Partition ALL active finite streams (z != 0, |a| <= 745) into transitive connected
-    // components under edge ||a_u| - |a_v|| <= 2^-24 (4 vertices => max 3-edge diameter
-    // <= 3 * 2^-24 < 2^-22). Every component wholly within |a| <= 0.5 enters poly_mask and uses
-    // the exact 106-bit linear+cubic+rem5 polynomial decomposition: components with max |a| <= 2^-18
-    // evaluate directly at each stream's logit (exact small-angle cubic/quintic), while components
-    // with 2^-18 < max |a| <= 0.5 evaluate the polynomial at their shared canonical anchor
-    // (max |z|, min r) in both c3s and visit_terms and apply antisymmetric p4 for member offsets.
-    // Components with max |a| > 0.5 use the shared canonical anchor + antisymmetric tanh/p4.
-    auto stream_comp = [&](int s, unsigned& out_comp, double& out_anchor, double& out_max_a) {
-        unsigned comp    = 1u << s;
-        const double sh  = sel(s, gh0, gh1, gh2, gh3);
-        const double sl  = sel(s, gl0, gl1, gl2, gl3);
-        const double ssm = sh + sl;
-        const double sa  = fabs(isfinite(ssm) ? ssm : sh);
-        double best_z    = fabs(sel(s, z0, z1, z2, z3));
-        int best_r       = s;
-        double anchor    = sa;
-        double max_a     = sa;
-        if (sa <= 745.0) {
-#pragma unroll 1
-            for (int pass = 0; pass < 3; ++pass) {
-                unsigned next = comp;
-#pragma unroll 1
-                for (int u = 0; u < 4; ++u) {
-                    if ((comp & (1u << u)) == 0u) continue;
-                    const double uh  = sel(u, gh0, gh1, gh2, gh3);
-                    const double ul  = sel(u, gl0, gl1, gl2, gl3);
-                    const double usm = uh + ul;
-                    const double ua  = fabs(isfinite(usm) ? usm : uh);
-#pragma unroll 1
-                    for (int v = 0; v < 4; ++v) {
-                        if ((next & (1u << v)) != 0u) continue;
-                        if (sel(v, z0, z1, z2, z3) == 0.0) continue;
-                        const double vh = sel(v, gh0, gh1, gh2, gh3);
-                        const double vl = sel(v, gl0, gl1, gl2, gl3);
-                        if (!isfinite(vh) || !isfinite(vl)) continue;
-                        const double vsm = vh + vl;
-                        const double va  = fabs(isfinite(vsm) ? vsm : vh);
-                        if (va <= 745.0 && fabs(ua - va) <= 0x1p-24) next |= (1u << v);
-                    }
-                }
-                if (next == comp) break;
-                comp = next;
-            }
-#pragma unroll 1
-            for (int r = 0; r < 4; ++r) {
-                if ((comp & (1u << r)) == 0u) continue;
-                const double zr  = fabs(sel(r, z0, z1, z2, z3));
-                const double rh  = sel(r, gh0, gh1, gh2, gh3);
-                const double rl  = sel(r, gl0, gl1, gl2, gl3);
-                const double rsm = rh + rl;
-                const double ra  = fabs(isfinite(rsm) ? rsm : rh);
-                if (ra > max_a) max_a = ra;
-                if (zr > best_z || (zr == best_z && r < best_r)) {
-                    best_z = zr;
-                    best_r = r;
-                    anchor = ra;
-                }
-            }
-        }
-        out_comp   = comp;
-        out_anchor = anchor;
-        out_max_a  = max_a;
-    };
-
-    unsigned poly_mask = 0u;
-#pragma unroll 1
-    for (int s = 0; s < 4; ++s) {
-        const double zs = sel(s, z0, z1, z2, z3);
-        const double a  = sel(s, gh0, gh1, gh2, gh3);
-        const double d  = sel(s, gl0, gl1, gl2, gl3);
-        if (zs != 0.0 && isfinite(a) && isfinite(d)) {
-            unsigned comp = 0u;
-            double anchor = 0.0, max_a = 0.0;
-            stream_comp(s, comp, anchor, max_a);
-            if (max_a <= 0.5) poly_mask |= (1u << s);
-        }
-    }
-
-    // Exact 64-bin DD accumulation of sum_{s in poly_mask} (hg_s^3 * z_s), then scaled by 106-bit
-    // -1/6 so 4-stream cancellation of the cubic term leaves zero 1/6 rounding noise in rem5.
-    unsigned long long c3_bins = 0ULL;
-#pragma unroll 1
-    for (int s = 0; s < 4; ++s) {
-        if ((poly_mask & (1u << s)) == 0u) continue;
-        double a        = sel(s, gh0, gh1, gh2, gh3);
-        const double d  = sel(s, gl0, gl1, gl2, gl3);
-        const double sm = a + d;
-        if (isfinite(sm)) a = sm;
-        unsigned comp = 0u;
-        double anchor = fabs(a), max_a = fabs(a);
-        stream_comp(s, comp, anchor, max_a);
-        const double a_base = (max_a > 0x1p-18) ? ((a >= 0.0) ? anchor : -anchor) : a;
-        const double zs     = sel(s, z0, z1, z2, z3);
-        if (a_base != 0.0) {
-            const double hg    = 0.5 * a_base;
-            const double hg2   = hg * hg;
-            const double hg2_e = fma(hg, hg, -hg2);
-            const double hg3   = hg2 * hg;
-            const double hg3_e = fma(hg2, hg, -hg3) + hg2_e * hg;
-            const double t0    = hg3 * zs;
-            const double t1    = fma(hg3, zs, -t0);
-            const double t2    = hg3_e * zs;
-            if (t0 != 0.0) c3_bins |= (1ULL << hc_bin64_f64(t0));
-            if (t1 != 0.0) c3_bins |= (1ULL << hc_bin64_f64(t1));
-            if (t2 != 0.0) c3_bins |= (1ULL << hc_bin64_f64(t2));
-        }
-    }
-    double c3_hi = 0.0, c3_lo = 0.0;
-#pragma unroll 1
-    while (c3_bins != 0ULL) {
-        const int b = 63 - __clzll(c3_bins);
-        c3_bins &= ~(1ULL << b);
-        double bhi = 0.0, blo = 0.0;
-#pragma unroll 1
-        for (int s = 0; s < 4; ++s) {
-            if ((poly_mask & (1u << s)) == 0u) continue;
-            double a        = sel(s, gh0, gh1, gh2, gh3);
-            const double d  = sel(s, gl0, gl1, gl2, gl3);
-            const double sm = a + d;
-            if (isfinite(sm)) a = sm;
-            unsigned comp = 0u;
-            double anchor = fabs(a), max_a = fabs(a);
-            stream_comp(s, comp, anchor, max_a);
-            const double a_base = (max_a > 0x1p-18) ? ((a >= 0.0) ? anchor : -anchor) : a;
-            const double zs     = sel(s, z0, z1, z2, z3);
-            if (a_base != 0.0) {
-                const double hg    = 0.5 * a_base;
-                const double hg2   = hg * hg;
-                const double hg2_e = fma(hg, hg, -hg2);
-                const double hg3   = hg2 * hg;
-                const double hg3_e = fma(hg2, hg, -hg3) + hg2_e * hg;
-                const double t0    = hg3 * zs;
-                const double t1    = fma(hg3, zs, -t0);
-                const double t2    = hg3_e * zs;
-                if (t0 != 0.0 && hc_bin64_f64(t0) == b) hc_dd_add(bhi, blo, t0);
-                if (t1 != 0.0 && hc_bin64_f64(t1) == b) hc_dd_add(bhi, blo, t1);
-                if (t2 != 0.0 && hc_bin64_f64(t2) == b) hc_dd_add(bhi, blo, t2);
-            }
-        }
-        if (bhi != 0.0) hc_dd_add(c3_hi, c3_lo, bhi);
-        if (blo != 0.0) hc_dd_add(c3_hi, c3_lo, blo);
-    }
-    double c3s_hi = 0.0, c3s_lo = 0.0;
-    if (c3_hi != 0.0 || c3_lo != 0.0) {
-        constexpr double kNegSixthHi = -0.1666666666666666574148081281236954964697360992431640625;
-        constexpr double kNegSixthLo = -9.2518585385429706760869435688835181167502138042006944586e-18;
-        const double q0 = c3_hi * kNegSixthHi;
-        const double q1 = fma(c3_hi, kNegSixthHi, -q0);
-        const double q2 = c3_lo * kNegSixthHi + c3_hi * kNegSixthLo;
-        hc_dd_add(c3s_hi, c3s_lo, q0);
-        if (q1 != 0.0) hc_dd_add(c3s_hi, c3s_lo, q1);
-        if (q2 != 0.0) hc_dd_add(c3s_hi, c3s_lo, q2);
-    }
-
     auto visit_terms = [&](auto&& fn) {
-        if (c3s_hi != 0.0) fn(c3s_hi);
-        if (c3s_lo != 0.0) fn(c3s_lo);
 #pragma unroll 1
         for (int s = 0; s < 4; ++s) {
             const double zs = sel(s, z0, z1, z2, z3);
@@ -772,62 +687,45 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
                 d = d - (sm - a);
                 a = sm;
             }
-            double p0 = 0.0, p1 = 0.0, p3 = 0.0;
-            const double sgn = (a >= 0.0) ? 1.0 : -1.0;
-            double a_abs     = fabs(a);
-            double d_abs     = sgn * d;
-            if (a_abs <= 745.0) {
-                unsigned comp = 0u;
-                double anchor = a_abs, max_a = a_abs;
-                stream_comp(s, comp, anchor, max_a);
-                if (max_a > 0x1p-18 && anchor != a_abs) {
-                    d_abs = (a_abs - anchor) + d_abs;
-                    a_abs = anchor;
-                }
-            }
-            if ((poly_mask & (1u << s)) != 0u) {
-                const double hg = 0.5 * (sgn * a_abs);
-                p0              = 0.5;
-                p1              = 0.5 * hg;
-                p3              = (hg != 0.0) ? hc_half_tanh_rem5_f64(hg) : 0.0;
-            } else if (a_abs > 2.0) {
-                const double q = hc_sigmoid_f64(-a_abs);
-                p0             = (sgn > 0.0) ? 1.0 : 0.0;
-                p1             = (sgn > 0.0) ? -q : q;
-            } else {
+            const double sgn = (a > 0.0 || (a == 0.0 && d >= 0.0)) ? 1.0 : -1.0;
+            const double ah  = (sgn > 0.0) ? a : -a;
+            const double al  = (sgn > 0.0) ? d : -d;
+            double p0 = 0.0, qh = 0.0, ql = 0.0;
+            if (ah > 745.0) {
+                p0 = (sgn > 0.0) ? 1.0 : 0.0;
+            } else if (ah <= 2.0) {
                 p0 = 0.5;
-                p1 = sgn * (0.5 * tanh(0.5 * a_abs));
+                if (ah != 0.0 || al != 0.0) {
+                    double eh = 0.0, el = 0.0, dh = 0.0, dl = 0.0;
+                    hc_dd_exp_reduce(ah, al, true, eh, el);
+                    hc_dd_add2(2.0, 0.0, eh, el, dh, dl);
+                    hc_dd_div(eh, el, dh, dl, qh, ql);
+                    qh *= 0.5 * sgn;
+                    ql *= 0.5 * sgn;
+                }
+            } else {
+                p0 = (sgn > 0.0) ? 1.0 : 0.0;
+                double eh = 0.0, el = 0.0, dh = 0.0, dl = 0.0;
+                hc_dd_exp_reduce(-ah, -al, false, eh, el);
+                hc_dd_add2(1.0, 0.0, eh, el, dh, dl);
+                hc_dd_div(eh, el, dh, dl, qh, ql);
+                if (sgn > 0.0) {
+                    qh = -qh;
+                    ql = -ql;
+                }
             }
             if (p0 != 0.0) fn(p0 * zs);
-            if (p1 != 0.0) {
-                const double m0 = p1 * zs;
-                const double m1 = fma(p1, zs, -m0);
+            if (qh != 0.0) {
+                const double m0 = qh * zs;
+                const double m1 = fma(qh, zs, -m0);
                 if (m0 != 0.0) fn(m0);
                 if (m1 != 0.0) fn(m1);
             }
-            if (p3 != 0.0) {
-                const double m0 = p3 * zs;
-                const double m1 = fma(p3, zs, -m0);
-                if (m0 != 0.0) fn(m0);
-                if (m1 != 0.0) fn(m1);
-            }
-            // Provably saturated logits (a_abs > 745) have |sigma(a+d) - sigma(a)| < 2^-1074
-            // (and guard |d_abs| <= 1.0 so expm1(d_abs) can never overflow or reach -1 -> 0/0).
-            // Antisymmetry sigma(-x - dx) - sigma(-x) = -(sigma(x + dx) - sigma(x)) preserves
-            // exact complementary-logit cancellation.
-            if (d_abs != 0.0 && a_abs <= 745.0 && fabs(d_abs) <= 1.0) {
-                const double pa  = hc_sigmoid_f64(a_abs);
-                const double qa  = hc_sigmoid_f64(-a_abs);
-                const double em1 =
-                    (fabs(d_abs) < 1.0e-8) ? (d_abs * (1.0 + 0.5 * d_abs)) : expm1(d_abs);
-                const double denom = 1.0 + pa * em1;
-                const double p4    = (denom > 0.0) ? (sgn * ((pa * qa * em1) / denom)) : 0.0;
-                if (isfinite(p4) && p4 != 0.0) {
-                    const double m0 = p4 * zs;
-                    const double m1 = fma(p4, zs, -m0);
-                    if (m0 != 0.0) fn(m0);
-                    if (m1 != 0.0) fn(m1);
-                }
+            if (ql != 0.0) {
+                const double m2 = ql * zs;
+                const double m3 = fma(ql, zs, -m2);
+                if (m2 != 0.0) fn(m2);
+                if (m3 != 0.0) fn(m3);
             }
         }
     };
