@@ -748,6 +748,78 @@ void add_combine_mix_cases(OpSuite& suite) {
                     }
                 }
             }
+
+            // Turn 7 P1 #5: RMSNorm affine underflow before large finite gain restores magnitude.
+            // Stream 0: h[:]=2^60, h[1]=2^-100, gain[:]=-1, gain[0]=0, gain[1]=2^127, other streams 0.
+            // h[1]*inv ~= 2^-160 underflows FP32, but (h[1]*inv)*(1+gain[1]) ~= 2^-33 in FP64.
+            // Amplified via down rank 0 (w[1]=4, sc=2^33) -> up row 0 (w[0]=4, sc=1) -> ~0.23726.
+            {
+                mix::fp8::Weights w5(mix::fp8::Pattern::Zero, 2048, 256);
+                for (int r = 0; r < 256; ++r) {
+                    quantized_weight::detail::store_u16_le(
+                        w5.down.payload, w5.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                }
+                for (int r = 0; r < 8192; ++r) {
+                    quantized_weight::detail::store_u16_le(
+                        w5.up.payload, w5.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                }
+                w5.down.payload[1] = 0x48u; // rank 0, k=1: 4
+                quantized_weight::detail::store_u16_le(w5.down.payload,
+                                                       w5.down.scale_plane_offset + 0,
+                                                       f32_to_bf16(std::ldexp(1.F, 33)));
+                w5.up.payload[0] = 0x48u; // row 0, rank 0: 4
+                std::fill(w5.inject.bits.begin(), w5.inject.bits.end(), f32_to_bf16(0.F));
+                w5.dd.copy_from_host(w5.down.payload.data(), w5.dd.bytes());
+                w5.du.copy_from_host(w5.up.payload.data(), w5.du.bytes());
+                w5.dj.copy_from_host(w5.inject.bits.data(), w5.dj.bytes());
+
+                const double inv0   = std::ldexp(1.0, -60) * std::sqrt(2048.0 / 2047.0);
+                const double z0_val = 2048.0 / 2047.0; // approx sqrt(2048/2047)
+                (void)z0_val;
+                const double z1_val  = std::ldexp(1.0, -33) * std::sqrt(2048.0 / 2047.0);
+                const double u0_val  = (z1_val * std::ldexp(1.0, 33)) / (1.0 + std::exp(-z1_val * std::ldexp(1.0, 33)));
+                const double g0_val  = 4.0 * u0_val;
+                const double exp_x0  = 0.25 * (1.0 / (1.0 + std::exp(-g0_val))) * (std::ldexp(1.0, 60) * inv0);
+
+                for (int m : {1, 2, 4, 16, 20, 32, 33, 1025}) {
+                    hc::Fixture n(Form::CombineNorm, m, false, 2048);
+                    n.epsilon = 1e-5F;
+                    std::fill(n.h.begin(), n.h.end(), 0.F);
+                    std::fill(n.block.begin(), n.block.end(), 0.F);
+                    std::fill(n.injection.begin(), n.injection.end(), 1.F);
+                    std::fill(n.weight.begin(), n.weight.end(), -1.F);
+                    n.weight[0] = 0.F;
+                    n.weight[1] = std::ldexp(1.F, 127);
+                    for (int c = 0; c < m; ++c) {
+                        const std::size_t base = std::size_t(c) * 4 * 2048;
+                        for (int d = 0; d < 2048; ++d) n.h[base + d] = huge60;
+                        n.h[base + 1] = std::ldexp(1.F, -100);
+                    }
+                    n.upload(e.stream());
+
+                    mix::fp8::Fixture v(w5, m, false, A16Only);
+                    const auto cap =
+                        ops::hc_combine_norm_mix_workspace_capacity_bytes(w5.bound, m, m);
+                    GuardedDeviceBuffer storage(std::max<std::size_t>(256, cap));
+                    MemoryArena arena(storage.span());
+                    ops::hc_combine_norm_mix(n.th, n.tb, n.tj, n.tw, n.epsilon, w5.bound, arena,
+                                             n.tr, v.x, v.j, e);
+                    cuda_synchronize(e.stream());
+
+                    const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                    for (int c = 0; c < m; ++c) {
+                        const float gx = ax[std::size_t(c) * 2048 + 0];
+                        if (!std::isfinite(gx) ||
+                            std::fabs(gx - float(exp_x0)) > float(exp_x0) * 0.02F) {
+                            std::cerr << "combine-norm-mix turn7-P1#5 affine-underflow M=" << m
+                                      << " col=" << c << " gx=" << gx << " (expected " << exp_x0
+                                      << ")\n";
+                            ++failed;
+                            break;
+                        }
+                    }
+                }
+            }
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});

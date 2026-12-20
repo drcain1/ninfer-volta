@@ -247,15 +247,15 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                                         ? static_cast<double>(
                                               volta_epilogue_addend(epilogue, r, token))
                                         : 0.0;
-                const double val_d =
-                    volta_fallback_dot_predecoded_f64_raw(p, weights, r, token, ex_a);
+                double val_hi = 0.0, val_lo = 0.0;
+                volta_fallback_dot_predecoded_dd_f64(p, weights, r, token, ex_a, val_hi, val_lo);
                 if constexpr (Paired) {
                     const double up_d =
                         volta_fallback_dot_predecoded_f64_raw(p, weights, r + rows, token);
                     if ((threadIdx.x & 31) == 0)
-                        volta_apply_pair_f64(epilogue, output, r, token, val_d, up_d);
+                        volta_apply_pair_f64(epilogue, output, r, token, val_hi + val_lo, up_d);
                 } else if ((threadIdx.x & 31) == 0) {
-                    const float value = volta_f64_to_f32_ro(val_d);
+                    const float value = volta_dd_to_f32_ro(val_hi, val_lo);
                     if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                         output.store(r, token, value);
                     else
@@ -385,15 +385,17 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                                             ? static_cast<double>(
                                                   volta_epilogue_addend(epilogue, fb_row, token))
                                             : 0.0;
-                    const double val_d =
-                        volta_fallback_dot_predecoded_f64_raw(p, weights, fb_row, token, ex_a);
+                    double val_hi = 0.0, val_lo = 0.0;
+                    volta_fallback_dot_predecoded_dd_f64(p, weights, fb_row, token, ex_a, val_hi,
+                                                         val_lo);
                     if constexpr (Paired) {
                         const double up_d = volta_fallback_dot_predecoded_f64_raw(
                             p, weights, fb_row + rows, token);
                         if ((threadIdx.x & 31) == 0)
-                            volta_apply_pair_f64(epilogue, output, fb_row, token, val_d, up_d);
+                            volta_apply_pair_f64(epilogue, output, fb_row, token, val_hi + val_lo,
+                                                 up_d);
                     } else if ((threadIdx.x & 31) == 0) {
-                        const float value = volta_f64_to_f32_ro(val_d);
+                        const float value = volta_dd_to_f32_ro(val_hi, val_lo);
                         if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                             output.store(fb_row, token, value);
                         else
@@ -422,15 +424,15 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared,
                                     ? static_cast<double>(
                                           volta_epilogue_addend(epilogue, row, token))
                                     : 0.0;
-            const double val_d =
-                volta_fallback_dot_predecoded_f64_raw(p, weights, row, token, ex_a);
+            double val_hi = 0.0, val_lo = 0.0;
+            volta_fallback_dot_predecoded_dd_f64(p, weights, row, token, ex_a, val_hi, val_lo);
             if constexpr (Paired) {
                 const double up_d =
                     volta_fallback_dot_predecoded_f64_raw(p, weights, row + rows, token);
                 if (threadIdx.x % 32 == 0)
-                    volta_apply_pair_f64(epilogue, output, row, token, val_d, up_d);
+                    volta_apply_pair_f64(epilogue, output, row, token, val_hi + val_lo, up_d);
             } else if (threadIdx.x % 32 == 0) {
-                const float value = volta_f64_to_f32_ro(val_d);
+                const float value = volta_dd_to_f32_ro(val_hi, val_lo);
                 if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                     output.store(row, token, value);
                 else
@@ -514,15 +516,17 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared,
                                         ? static_cast<double>(
                                               volta_epilogue_addend(epilogue, fb_row, token))
                                         : 0.0;
-                const double val_d =
-                    volta_fallback_dot_predecoded_f64_raw(p, weights, fb_row, token, ex_a);
+                double val_hi = 0.0, val_lo = 0.0;
+                volta_fallback_dot_predecoded_dd_f64(p, weights, fb_row, token, ex_a, val_hi,
+                                                     val_lo);
                 if constexpr (Paired) {
                     const double up_d =
                         volta_fallback_dot_predecoded_f64_raw(p, weights, fb_row + rows, token);
                     if ((threadIdx.x & 31) == 0)
-                        volta_apply_pair_f64(epilogue, output, fb_row, token, val_d, up_d);
+                        volta_apply_pair_f64(epilogue, output, fb_row, token, val_hi + val_lo,
+                                             up_d);
                 } else if ((threadIdx.x & 31) == 0) {
-                    const float exact = volta_f64_to_f32_ro(val_d);
+                    const float exact = volta_dd_to_f32_ro(val_hi, val_lo);
                     if constexpr (volta_epilogue_has_addend_v<Epilogue>)
                         output.store(fb_row, token, exact);
                     else

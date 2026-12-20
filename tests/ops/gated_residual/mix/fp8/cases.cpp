@@ -1042,6 +1042,167 @@ void add_fp8_mix_cases(OpSuite& suite) {
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
+
+            // Turn 7 P1 #2, #3, #4 (plus 4-stream g^5 stress test):
+            // End-to-end 106-bit DD cold HC pipeline (down-dot DD -> SiLU DD -> up-dot DD -> collapse DD).
+            suite.add(
+                "block-mix/fp8/h2048/turn7-adversarial",
+                [=] {
+                    auto e     = cuda_environment().context.execution_view();
+                    int failed = 0;
+                    auto set_unit_scales = [&](f::Weights& w) {
+                        for (int r = 0; r < rank; ++r) {
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * r,
+                                f32_to_bf16(1.F));
+                        }
+                        for (int r = 0; r < w.total; ++r) {
+                            quantized_weight::detail::store_u16_le(
+                                w.up.payload, w.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                        }
+                    };
+                    auto upload_w = [&](f::Weights& w) {
+                        w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                        w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+                    };
+                    auto check_feature0 = [&](const char* label, f::Weights& w,
+                                              const std::vector<float>& vals, double expected,
+                                              double rel_tol) {
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, true, A16Only);
+                            fixture.upload(vals, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got = actual[std::size_t(c) * width + 0];
+                                if (!std::isfinite(got) ||
+                                    std::fabs(got - float(expected)) >
+                                        std::fabs(float(expected)) * float(rel_tol)) {
+                                    std::cerr << "HC " << label << " M=" << m << " col=" << c
+                                              << " got=" << got << " expected=" << expected
+                                              << "\n";
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    // Turn 7 P1 #2: large-rank DD difference (2^60 + 1 vs 2^60 -> 0.182764645).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[0]                        = 0x48u; // rank 0, k=0: 4
+                        w.down.payload[1]                        = 0x48u; // rank 0, k=1: 4
+                        w.down.payload[std::size_t(w.total) + 0] = 0x48u; // rank 1, k=0: 4
+                        for (int r : {0, 1}) {
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * r,
+                                f32_to_bf16(std::ldexp(1.F, 60)));
+                        }
+                        w.up.payload[0] = 0x38u; // +1
+                        w.up.payload[1] = 0xb8u; // -1
+                        upload_w(w);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            vals[std::size_t(tok) * w.total + 0] = 1.F;
+                            vals[std::size_t(tok) * w.total + 1] = std::ldexp(1.F, -60);
+                        }
+                        const double exp_v = 0.25 / (1.0 + std::exp(-1.0)); // 0.182764645
+                        check_feature0("turn7-P1#2 down-dd-rank-diff", w, vals, exp_v, 0.02);
+                    }
+
+                    // Turn 7 P1 #3: up-dot DD logit difference (1 + 2^-60 vs 1 -> 0.786447733).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[0]                        = 0x48u; // rank 0, k=0: 4
+                        w.down.payload[std::size_t(w.total) + 0] = 0x48u; // rank 1, k=0: 4
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, 6)));
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2,
+                            f32_to_bf16(std::ldexp(1.F, -54)));
+                        w.up.payload[0]                         = 0x38u; // row 0, r0=+1
+                        w.up.payload[1]                         = 0x38u; // row 0, r1=+1
+                        w.up.payload[std::size_t(width) * rank] = 0x38u; // row 2048, r0=+1
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -70)));
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 2 * width,
+                            f32_to_bf16(std::ldexp(1.F, -70)));
+                        upload_w(w);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            vals[std::size_t(tok) * w.total + 0]     = std::ldexp(1.F, 64);
+                            vals[std::size_t(tok) * w.total + width] = -std::ldexp(1.F, 64);
+                        }
+                        const double p1 = 1.0 / (1.0 + std::exp(-1.0));
+                        const double exp_v =
+                            std::ldexp(1.0, 62) * p1 * (1.0 - p1) * std::ldexp(1.0, -60);
+                        check_feature0("turn7-P1#3 up-dd-logit-diff", w, vals, exp_v, 0.02);
+                    }
+
+                    // Turn 7 P1 #4a: 3-stream cubic cancellation (g=[2^-30, 2^-29, 0] -> 0.03125).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[0] = 0x48u; // rank 0, k=0: 4
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -85)));
+                        w.up.payload[0]                         = 0x38u; // row 0: +1
+                        w.up.payload[std::size_t(width) * rank] = 0x40u; // row 2048: +2
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -36)));
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 2 * width,
+                            f32_to_bf16(std::ldexp(1.F, -36)));
+                        upload_w(w);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            vals[std::size_t(tok) * w.total + 0]         = std::ldexp(1.F, 91);
+                            vals[std::size_t(tok) * w.total + width]     = -std::ldexp(1.F, 90);
+                            vals[std::size_t(tok) * w.total + 2 * width] = -std::ldexp(1.F, 90);
+                        }
+                        check_feature0("turn7-P1#4a cubic-3stream", w, vals, 0.03125, 0.02);
+                    }
+
+                    // Turn 7 P1 #4b: 4-stream 5th-order cancellation (1, g, g^3 all cancel -> 0.0625).
+                    // z = [-2, 5, -4, 1] * 2^100, g = [0, 2^-20, 2*2^-20, 3*2^-20].
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[std::size_t(3) * width] = 0x48u; // rank 0, z[3*2048]=2^100: 4
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -94))); // u[0] = 64
+                        w.up.payload[std::size_t(1) * width * rank] = 0x38u; // s=1: +1 -> g=2^-20
+                        w.up.payload[std::size_t(2) * width * rank] = 0x40u; // s=2: +2 -> g=2*2^-20
+                        w.up.payload[std::size_t(3) * width * rank] = 0x44u; // s=3: +3 -> g=3*2^-20
+                        for (int s : {1, 2, 3}) {
+                            quantized_weight::detail::store_u16_le(
+                                w.up.payload, w.up.scale_plane_offset + 2 * s * width,
+                                f32_to_bf16(std::ldexp(1.F, -26)));
+                        }
+                        upload_w(w);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            vals[std::size_t(tok) * w.total + 0 * width] = -2.F * std::ldexp(1.F, 100);
+                            vals[std::size_t(tok) * w.total + 1 * width] = 5.F * std::ldexp(1.F, 100);
+                            vals[std::size_t(tok) * w.total + 2 * width] = -4.F * std::ldexp(1.F, 100);
+                            vals[std::size_t(tok) * w.total + 3 * width] = 1.F * std::ldexp(1.F, 100);
+                        }
+                        check_feature0("turn7-P1#4b quintic-4stream", w, vals, 0.0625, 0.02);
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
         }
     }
 }
