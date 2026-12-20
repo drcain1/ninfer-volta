@@ -690,22 +690,32 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
                 p1              = 0.5 * hg;
                 p3              = (hg != 0.0) ? hc_half_tanh_rem5_f64(hg) : 0.0;
             } else {
-                // Anchor to earliest active (z != 0) stream r < s within 0.25 in |a| (Sterbenz
-                // exact): zero live anchor state across visit_terms, handles all |a| clusters, and
-                // derives -x via sigma(-x) = 1 - sigma(x) for exact complementary cancellation.
+                // Anchor to the dominant-magnitude active stream (max |z|, tie-broken by min r)
+                // within 2^-24 in |a| (Sterbenz exact, guarantees p4 rounding error <= 2^-79 so
+                // even 1-ULP FP64 logit differences retain >=24 bits relative accuracy while
+                // distant streams like -1.25 cannot pollute a close canceling pair).
+                double best_z = fabs(zs);
+                int best_r    = s;
+                double anchor = a_abs;
 #pragma unroll 1
-                for (int r = 0; r < s; ++r) {
-                    if (sel(r, z0, z1, z2, z3) == 0.0) continue;
+                for (int r = 0; r < 4; ++r) {
+                    const double zr = fabs(sel(r, z0, z1, z2, z3));
+                    if (zr == 0.0) continue;
                     const double rh = sel(r, gh0, gh1, gh2, gh3);
                     const double rl = sel(r, gl0, gl1, gl2, gl3);
                     if (!isfinite(rh) || !isfinite(rl)) continue;
                     const double rsm = rh + rl;
                     const double ra  = fabs(isfinite(rsm) ? rsm : rh);
-                    if (ra > 0.5 && ra <= 745.0 && fabs(a_abs - ra) <= 0.25) {
-                        d_abs = (a_abs - ra) + d_abs;
-                        a_abs = ra;
-                        break;
+                    if (ra > 0.5 && ra <= 745.0 && fabs(a_abs - ra) <= 0x1p-24 &&
+                        (zr > best_z || (zr == best_z && r < best_r))) {
+                        best_z = zr;
+                        best_r = r;
+                        anchor = ra;
                     }
+                }
+                if (anchor != a_abs) {
+                    d_abs = (a_abs - anchor) + d_abs;
+                    a_abs = anchor;
                 }
                 if (a_abs > 2.0) {
                     const double q = hc_sigmoid_f64(-a_abs);

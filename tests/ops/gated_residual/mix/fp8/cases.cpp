@@ -1328,6 +1328,49 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             check_feature0(tag.c_str(), w, vals, exp_v);
                         }
                     }
+
+                    // Turn 10 P1: distant active stream (-1.25 or -0.75 with z=2^-30) must not
+                    // pollute adjacent-logit cancellation (z=[2^-30, C, -C, 0], C=162*2^47,
+                    // g=[-1.25|-0.75, 1+2^-51, 1, 0] -> ~0.49767396).
+                    {
+                        for (int variant = 0; variant < 2; ++variant) {
+                            f::Weights w(f::Pattern::Zero, width, rank);
+                            set_unit_scales(w);
+                            w.down.payload[0]                        = 0x48u; // rank 0: +4
+                            w.down.payload[std::size_t(w.total) + 0] = 0x48u; // rank 1: +4
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 0,
+                                f32_to_bf16(std::ldexp(1.F, 92)));
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2,
+                                f32_to_bf16(std::ldexp(1.F, 41)));
+                            // s=0: -1.25 (0xbau) or -0.75 (0xb4u); s=1: (1, 1); s=2: (1, 0).
+                            w.up.payload[0] = (variant == 0) ? 0xbau : 0xb4u;
+                            w.up.payload[std::size_t(width) * rank + 0]     = 0x38u;
+                            w.up.payload[std::size_t(width) * rank + 1]     = 0x38u;
+                            w.up.payload[std::size_t(2 * width) * rank + 0] = 0x38u;
+                            for (int s = 0; s < 3; ++s) {
+                                quantized_weight::detail::store_u16_le(
+                                    w.up.payload, w.up.scale_plane_offset + 2 * (s * width),
+                                    f32_to_bf16(std::ldexp(1.F, -62)));
+                            }
+                            upload_w(w);
+                            const float c_val = std::ldexp(162.F, 47);
+                            std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                            for (int tok = 0; tok < f::Catalog; ++tok) {
+                                const std::size_t base = std::size_t(tok) * w.total;
+                                vals[base + 0]         = std::ldexp(1.F, -30);
+                                vals[base + width]     = c_val;
+                                vals[base + 2 * width] = -c_val;
+                            }
+                            const double p1 = 1.0 / (1.0 + std::exp(-1.0));
+                            const double exp_v =
+                                0.25 * double(c_val) * p1 * (1.0 - p1) * std::ldexp(1.0, -51);
+                            const std::string tag =
+                                "turn10-P1 distant-anchor-v" + std::to_string(variant);
+                            check_feature0(tag.c_str(), w, vals, exp_v);
+                        }
+                    }
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
