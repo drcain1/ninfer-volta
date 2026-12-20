@@ -11,11 +11,11 @@ namespace ninfer::ops::detail {
 
 // Two-level Volta HMMA.884 pipelined mainloop: accumulates FlushTiles consecutive BK=32 tiles
 // (FlushTiles * 8 HMMA.884 RZ steps, <= 16*FlushTiles*u error) in FP32 `inner`, then folds into
-// FP32 `outer` registers. Compiled sm_70 configs use 132..220 regs/thread (64x64: 132, 128x128:
-// 204, 128x64: 214, 64x128: 220; 1 CTA/SM, STACK:0 LOCAL:0) with wider warp tiles for Tensor Core
-// throughput. Yields a deterministic Higham Cauchy-Schwarz bound ((16*FlushTiles +
-// ceil(K/(32*FlushTiles)) + 2) * 6.02e-8 * ||x||_2 * ||w||_2) in a single GEMM launch for any K
-// (eager and CUDA-graph captured).
+// FP32 `outer` registers. Compiled sm_70 resources (all STACK:0 LOCAL:0): 64x64 (128 thr, 132
+// regs, 16 KiB SMEM), 128x64 (128 thr, 214 regs, 24 KiB SMEM), 64x128 (128 thr, 220 regs, 24 KiB
+// SMEM), 128x128 (256 thr, 204 regs, 32 KiB SMEM). Yields a deterministic Higham Cauchy-Schwarz
+// bound ((16*FlushTiles + ceil(K/(32*FlushTiles)) + 2) * 6.02e-8 * ||x||_2 * ||w||_2) in a single
+// GEMM launch for any K (eager and CUDA-graph captured).
 template <typename BaseMma, int FlushTiles>
 class Volta2LevelMma : public BaseMma {
 public:

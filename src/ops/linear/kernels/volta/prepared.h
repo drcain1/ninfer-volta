@@ -22,7 +22,7 @@ inline constexpr int kVoltaTokenCapacity = 2048;
 // Route wide projections (n >= 4096 or k >= 4096, e.g. GDN in_proj 12288x2048, QKV 10240x2048,
 // GDN out_proj 2048x4096, Attn o_proj 2048x5120) to single-launch 2-level predecoded Tensor Core
 // GEMM at T >= 48, while keeping compact 2048x2048 projections zero-weight-scratch (< 512 KiB)
-// via thin_qpn_hmma until T >= 128.
+// via direct QPN until T >= 128.
 inline constexpr int volta_cublas_min_tokens(int n, int k) {
     return (n >= 4096 || k >= 4096) ? 48 : 128;
 }
