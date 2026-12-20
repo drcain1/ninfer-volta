@@ -35,20 +35,34 @@ struct ControlOperands {
 };
 
 template <int Tokens, class Publish>
-__device__ __forceinline__ void gdn_check_conv_batch(
+__device__ __forceinline__ bool gdn_check_conv_batch(
     const GdnConvEpilogue<Publish>& conv, int b_row, int row, const float* partial_val,
-    const float* partial_eb, int lb_tok0, unsigned& fb_tok_mask, bool& need_conv_f64) {
+    float* partial_eb, int lb_tok0, unsigned& fb_tok_mask, bool& need_conv_f64) {
     const int lane     = threadIdx.x & 31;
     std::int32_t valid = conv.valid_columns == nullptr ? Tokens : conv.valid_columns[b_row];
     valid              = valid < 0 ? 0 : (valid > Tokens ? Tokens : valid);
     fb_tok_mask        = 0u;
     need_conv_f64      = false;
-    if (valid <= 0) return;
+    const CausalConvOutputColumn<__nv_bfloat16> destination =
+        row < conv.query_rows
+            ? CausalConvOutputColumn<__nv_bfloat16>{conv.query + row, conv.query_rows}
+        : row < conv.query_rows + conv.key_rows
+            ? CausalConvOutputColumn<__nv_bfloat16>{conv.key + row - conv.query_rows, conv.key_rows}
+            : CausalConvOutputColumn<__nv_bfloat16>{
+                  conv.value + row - conv.query_rows - conv.key_rows, conv.value_rows};
+    const std::int64_t first = static_cast<std::int64_t>(b_row) * conv.width;
+    if (valid <= 0) {
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) *destination.at(first + t) = __float2bfloat16_rn(0.0f);
+        return true;
+    }
 
     const std::int64_t sbase = conv.source_offsets[b_row] / 2;
     float s0                 = __bfloat162float(conv.state_read[sbase + row]);
     float s1                 = __bfloat162float(conv.state_read[sbase + kChannels + row]);
     float s2                 = __bfloat162float(conv.state_read[sbase + 2LL * kChannels + row]);
+    const float init_s1      = s1;
+    const float init_s2      = s2;
     const float w0           = __bfloat162float(conv.conv_weight[row]);
     const float w1           = __bfloat162float(conv.conv_weight[kChannels + row]);
     const float w2           = __bfloat162float(conv.conv_weight[2LL * kChannels + row]);
@@ -65,6 +79,8 @@ __device__ __forceinline__ void gdn_check_conv_batch(
         const float t3  = w3 * pt;
         const float cv  = ((t0 + t1) + t2) + t3;
         const float yt  = common::silu(cv);
+        // partial_eb[idx] is dead once et is read; stash yt in place for zero-reload fast store.
+        partial_eb[idx] = yt;
         const float ecv = (fabsf(w0) * es0 + fabsf(w1) * es1 + fabsf(w2) * es2 + fabsf(w3) * et) +
                           (8.0f * 5.9604645e-8f) * (fabsf(t0) + fabsf(t1) + fabsf(t2) + fabsf(t3));
         float ey;
@@ -78,7 +94,9 @@ __device__ __forceinline__ void gdn_check_conv_batch(
                                                                    : __uint_as_float(0x7f800000u);
         } else {
             ey = 1.102f * ecv + (4.0f * 1.1920929e-7f) * fabsf(yt);
-            if (cv < 0.0f && ecv > 0.0f) {
+            // Skip redundant 2x silu() interval tightening when ey is already <= 0.01% of |yt|
+            // (provably far below both the 0.0026 gross and 0.0039 BF16-ulp thresholds).
+            if (__builtin_expect(cv < 0.0f && ecv > 0.0f && ey > 1.0e-4f * fabsf(yt), false)) {
                 const float pad_c = fmaf(1.001f, ecv, (2.0f * 1.1920929e-7f) * fabsf(cv));
                 const float c_lo  = cv - pad_c;
                 const float c_hi  = cv + pad_c;
@@ -119,6 +137,26 @@ __device__ __forceinline__ void gdn_check_conv_batch(
         es1 = es2;
         es2 = et;
     }
+
+    if (__builtin_expect(!need_conv_f64 && fb_tok_mask == 0u, true)) {
+        float ps1 = init_s1;
+        float ps2 = init_s2;
+#pragma unroll
+        for (int t = 0; t < Tokens; ++t) {
+            if (t >= valid) {
+                *destination.at(first + t) = __float2bfloat16_rn(0.0f);
+                continue;
+            }
+            const int idx              = (lb_tok0 + t) * 32 + lane;
+            const float pt             = partial_val[idx];
+            *destination.at(first + t) = common::bf16_rn(partial_eb[idx]);
+            conv.publish.publish(t, b_row, row, ps1, ps2, pt);
+            ps1 = ps2;
+            ps2 = pt;
+        }
+        return true;
+    }
+    return false;
 }
 
 __device__ __forceinline__ int gdn_conv_bin26(double p) {
@@ -613,13 +651,13 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
     const auto* x          = p.x + std::int64_t(batch_row) * Tokens * kInputRows;
 
     __shared__ alignas(8) float partial[kWarps][8 * 32];
-    __shared__ float s_peak[kWarps][Tokens * 32];
     __shared__ float s_wsq[kWarps][32];
     __shared__ unsigned s_max[8];
     __shared__ float s_xsq[8];
     __shared__ float s_xerr_l1[8];
     __shared__ unsigned s_row_fb_mask[8];
     __shared__ unsigned s_conv_f64_mask;
+    __shared__ unsigned s_fast_done_mask;
 
     // Extra tail-wave CTAs compute the 64 BF16 GDN control rows concurrently with the FP8
     // input projection, keeping the 384 FP8 CTAs at zero extra register overhead.
@@ -686,7 +724,10 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
     }
 
     if (tid < Tokens) s_row_fb_mask[tid] = 0u;
-    if (tid == 0) s_conv_f64_mask = 0u;
+    if (tid == 0) {
+        s_conv_f64_mask  = 0u;
+        s_fast_done_mask = 0u;
+    }
 
     volta_scan_scaled64_slice_block<kThreads>(x, kInputRows, 0, kInputRows, Tokens, s_max, s_xsq,
                                               s_xerr_l1);
@@ -694,19 +735,16 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
     const int qp = (lane >> 2) & 3;
     const int r  = (lane & 3) + ((lane & 16) ? 4 : 0);
 
-    constexpr int kChunks         = kInputRows / 16; // 128
-    constexpr int kChunksPerWarp  = kChunks / kWarps; // 32
-    // Exact per-kBatch=4 (16 Volta HMMA.884 fused 5-term RZ steps, <=2u/step) bound:
-    // |err| <= (8.04*32 + 4)*u * peak_out + 18.04*u * ||x||_2 * ||w||_2 + exact ||dx||_1 bound.
-    constexpr float kPeakCoeff    = (8.04f * float(kChunksPerWarp) + float(kWarps)) * 5.9604645e-8f;
-    constexpr float kBatchL2Coeff = 18.04f * 5.9604645e-8f;
+    constexpr int kChunks        = kInputRows / 16;   // 128
+    constexpr int kChunksPerWarp = kChunks / kWarps;  // 32
+    // Exact 2-level Volta HMMA.884 bound: each 2-chunk pair (8 HMMA.884 RZ steps -> <= 16u) folds
+    // into FP32 c (16 pairs -> <= 16u) + 4-warp tree sum (<= 2u) + 2u safety = 36u * 6.02e-8.
+    constexpr float kL2ErrCoeff = 36.0f * 6.02e-8f;
 
     bool thread_fb = false;
     {
         const int weight_row = int(blockIdx.x) * 32 + qp * 8 + r;
         float c[8]{};
-        constexpr int kPeakElem = (Tokens <= 2) ? 4 : 8;
-        float pk_r[kPeakElem]{};
         float w_sq = 0.0f;
 
         const int begin              = warp * kChunksPerWarp;
@@ -725,39 +763,36 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
             half2 w_sq_a = __float2half2_rn(0.0f);
             half2 w_sq_b = __float2half2_rn(0.0f);
 #pragma unroll
-            for (int u = 0; u < kBatch; ++u) {
-                w_or |= cw[u].x | cw[u].y | cw[u].z | cw[u].w;
-                half2 b[8];
-                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
+            for (int pair = 0; pair < 2; ++pair) {
+                float in[8]{};
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
-                    w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
-                }
-                const auto* bv = reinterpret_cast<const unsigned*>(b);
-                uint4 raw[2]{};
-                if (r < Tokens) {
-                    const auto* source = x + std::int64_t(r) * kInputRows + (cb + u) * 16;
-                    raw[0] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
-                        __ldg(reinterpret_cast<const uint4*>(source)));
-                    raw[1] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
-                        __ldg(reinterpret_cast<const uint4*>(source + 8)));
-                }
-                const auto* av = reinterpret_cast<const unsigned*>(raw);
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int u = pair * 2 + sub;
+                    w_or |= cw[u].x | cw[u].y | cw[u].z | cw[u].w;
+                    half2 b[8];
+                    volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
 #pragma unroll
-                for (int j = 0; j < 8; j += 2) {
-                    volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
+                    for (int i = 0; i < 4; ++i) {
+                        w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
+                        w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
+                    }
+                    const auto* bv = reinterpret_cast<const unsigned*>(b);
+                    uint4 raw[2]{};
+                    if (r < Tokens) {
+                        const auto* source = x + std::int64_t(r) * kInputRows + (cb + u) * 16;
+                        raw[0] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                            __ldg(reinterpret_cast<const uint4*>(source)));
+                        raw[1] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                            __ldg(reinterpret_cast<const uint4*>(source + 8)));
+                    }
+                    const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+                    for (int j = 0; j < 8; j += 2) {
+                        volta_qpn_mma(in, av[j], av[j + 1], bv[j], bv[j + 1]);
+                    }
                 }
-            }
-            pk_r[0] = fmaxf(pk_r[0], fabsf(c[0]));
-            pk_r[1] = fmaxf(pk_r[1], fabsf(c[1]));
-            pk_r[2] = fmaxf(pk_r[2], fabsf(c[4]));
-            pk_r[3] = fmaxf(pk_r[3], fabsf(c[5]));
-            if constexpr (Tokens > 2) {
-                pk_r[4] = fmaxf(pk_r[4], fabsf(c[2]));
-                pk_r[5] = fmaxf(pk_r[5], fabsf(c[3]));
-                pk_r[6] = fmaxf(pk_r[6], fabsf(c[6]));
-                pk_r[7] = fmaxf(pk_r[7], fabsf(c[7]));
+#pragma unroll
+                for (int i = 0; i < 8; ++i) c[i] += in[i];
             }
             const float2 wa = __half22float2(w_sq_a);
             const float2 wb = __half22float2(w_sq_b);
@@ -765,7 +800,7 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
             cp += kBatch * 32;
         }
         const unsigned w_nz = w_or & 0x7f7f7f7fu;
-        w_sq = 1.008f * w_sq + (w_nz != 0u ? (float(kChunksPerWarp) * 4.85e-7f) : 0.0f);
+        w_sq = 1.009f * w_sq + (w_nz != 0u ? (float(kChunksPerWarp) * 4.85e-7f) : 0.0f);
         if (__builtin_expect(__any_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u), false)) {
             volta_qpn_propagate_fp8_nan_1(weight_nan, lane, qp, c);
         }
@@ -775,64 +810,39 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
             const int col   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
             partial[warp][token * 32 + volta_qpn_partial_col(token, qp * 8 + col)] = c[i];
         }
-
-        {
-            const int cbase  = qp * 8 + (lane & 2);
-            const int t_even = ((lane & 16) ? 4 : 0) | (lane & 1);
-            if (t_even < Tokens) {
-                s_peak[warp][t_even * 32 + cbase]     = pk_r[0];
-                s_peak[warp][t_even * 32 + cbase + 1] = pk_r[1];
-                s_peak[warp][t_even * 32 + cbase + 4] = pk_r[2];
-                s_peak[warp][t_even * 32 + cbase + 5] = pk_r[3];
-            }
-            if constexpr (Tokens > 2) {
-                const int t_odd = t_even + 2;
-                if (t_odd < Tokens) {
-                    s_peak[warp][t_odd * 32 + cbase]     = pk_r[4];
-                    s_peak[warp][t_odd * 32 + cbase + 1] = pk_r[5];
-                    s_peak[warp][t_odd * 32 + cbase + 4] = pk_r[6];
-                    s_peak[warp][t_odd * 32 + cbase + 5] = pk_r[7];
-                }
-            }
-        }
         s_wsq[warp][qp * 8 + r] = w_sq;
         __syncthreads();
 
         const bool is_qkv = int(blockIdx.x) * 32 < kChannels;
         for (int e = tid; e < Tokens * 32; e += kThreads) {
-            const int ltok = e >> 5;
-            const int lrow = e & 31;
-            const int pe   = ltok * 32 + volta_qpn_partial_col(ltok, lrow);
-            float value    = 0.0f;
-#pragma unroll
-            for (int w = 0; w < kWarps; ++w) value += partial[w][pe];
+            const int ltok    = e >> 5;
+            const int lrow    = e & 31;
+            const int pe      = ltok * 32 + volta_qpn_partial_col(ltok, lrow);
+            const float value = (partial[0][pe] + partial[1][pe]) +
+                                (partial[2][pe] + partial[3][pe]);
             __syncwarp();
-            const int pk_idx = ltok * 32 + lrow;
-            const float peak_sum =
-                (s_peak[0][pk_idx] + s_peak[1][pk_idx]) + (s_peak[2][pk_idx] + s_peak[3][pk_idx]);
             const float w_sq_tot =
                 (s_wsq[0][lrow] + s_wsq[1][lrow]) + (s_wsq[2][lrow] + s_wsq[3][lrow]);
-            const unsigned mx   = s_max[ltok];
+            const unsigned mx    = s_max[ltok];
             const float x_sq_tot = s_xsq[ltok];
             const float err_l1   = s_xerr_l1[ltok];
-            const int row      = int(blockIdx.x) * 32 + lrow;
-            const float wf     = volta_weight_factor(p, row);
-            const float val    = volta_apply_scales_safe(value, 4.0f, wf);
-            const float pk_out = fabsf(volta_apply_scales_safe(peak_sum, 4.0f, wf));
-            const float wf_abs = fabsf(wf);
-            const bool ok_mx   = mx < 0x4480u;
-            const float w_l2   = sqrtf(w_sq_tot);
-            const float xw_l2  = sqrtf(x_sq_tot) * w_l2;
-            const bool l2_bad  = !isfinite(xw_l2) || !isfinite(w_l2) || !isfinite(pk_out) ||
-                                 (x_sq_tot > 0.0f && w_sq_tot > 0.0f && xw_l2 == 0.0f);
+            const int row        = int(blockIdx.x) * 32 + lrow;
+            const float wf       = volta_weight_factor(p, row);
+            const float val      = volta_apply_scales_safe(value, 4.0f, wf);
+            const float wf_abs   = fabsf(wf);
+            const bool ok_mx     = mx < 0x4480u;
+            const float w_l2     = sqrtf(w_sq_tot);
+            const float xw_l2    = sqrtf(x_sq_tot) * w_l2;
+            const bool l2_bad    = !isfinite(xw_l2) || !isfinite(w_l2) ||
+                                   (x_sq_tot > 0.0f && w_sq_tot > 0.0f && xw_l2 == 0.0f);
             const float under_eb = volta_scaled64_under_eb(err_l1, w_l2, wf_abs, 448.0f);
             const float raw_eb =
                 (!ok_mx || l2_bad)
                     ? __uint_as_float(0x7f800000u)
-                    : (kPeakCoeff * pk_out + kBatchL2Coeff * (4.0f * xw_l2 * wf_abs) + under_eb +
+                    : (kL2ErrCoeff * (4.0f * xw_l2 * wf_abs) + under_eb +
                        (2.0f * 5.9604645e-8f) * fabsf(val));
-            const bool nz_sup = (x_sq_tot > 0.0f && w_sq_tot > 0.0f) || (peak_sum > 0.0f) ||
-                                (err_l1 > 0.0f && w_sq_tot > 0.0f);
+            const bool nz_sup =
+                (x_sq_tot > 0.0f && w_sq_tot > 0.0f) || (err_l1 > 0.0f && w_sq_tot > 0.0f);
             const float eb_exact = volta_guard_proj_underflow(val, value, wf, nz_sup, raw_eb);
             if (!ok_mx) {
                 atomicOr(&s_row_fb_mask[ltok], 1u << lrow);
@@ -852,8 +862,11 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
             if (warp == 0) {
                 unsigned fb_tok_mask = 0u;
                 bool need_cf64       = false;
-                gdn_check_conv_batch<Tokens>(conv, batch_row, int(blockIdx.x) * 32 + lane,
-                                             partial[0], partial[1], 0, fb_tok_mask, need_cf64);
+                const bool fast_ok =
+                    gdn_check_conv_batch<Tokens>(conv, batch_row, int(blockIdx.x) * 32 + lane,
+                                                 partial[0], partial[1], 0, fb_tok_mask, need_cf64);
+                const unsigned fast_mask = __ballot_sync(0xffffffffu, fast_ok);
+                if (lane == 0) s_fast_done_mask = fast_mask;
                 if (__builtin_expect(need_cf64, false)) {
                     atomicOr(&s_conv_f64_mask, 1u << lane);
                     thread_fb = true;
@@ -890,8 +903,8 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
     if (warp == 0) {
         const int row = int(blockIdx.x) * 32 + lane;
         if (is_qkv_out) {
-            const unsigned cf64 = s_conv_f64_mask;
-            if ((cf64 & (1u << lane)) == 0u) {
+            const unsigned skip_mask = s_fast_done_mask | s_conv_f64_mask;
+            if (__builtin_expect((skip_mask & (1u << lane)) == 0u, false)) {
                 float vals[Tokens];
 #pragma unroll
                 for (int t = 0; t < Tokens; ++t) vals[t] = partial[0][t * 32 + lane];
@@ -949,13 +962,13 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
     const auto* x_base     = p.x + std::int64_t(b0) * Tokens * kInputRows;
 
     __shared__ alignas(8) float partial[kWarps][kSlotTokens * 32];
-    __shared__ float s_peak[kWarps][kSlotTokens][4];
     __shared__ float s_wsq[kWarps][32];
     __shared__ unsigned s_max[kSlotTokens];
     __shared__ float s_xsq[kSlotTokens];
     __shared__ float s_xerr_l1[kSlotTokens];
     __shared__ unsigned s_row_fb_mask[kSlotTokens];
     __shared__ unsigned s_conv_f64_mask[kBatchChunk];
+    __shared__ unsigned s_fast_done_mask[kBatchChunk];
 
     if (int(blockIdx.x) >= kFp8Blocks) {
         const int ctrl_row = (int(blockIdx.x) - kFp8Blocks) * kWarps + warp;
@@ -1025,7 +1038,10 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
     }
 
     if (tid < local_tokens) s_row_fb_mask[tid] = 0u;
-    if (tid < local_batches) s_conv_f64_mask[tid] = 0u;
+    if (tid < local_batches) {
+        s_conv_f64_mask[tid]  = 0u;
+        s_fast_done_mask[tid] = 0u;
+    }
 
     volta_scan_scaled64_slice_block<kThreads>(x_base, kInputRows, 0, kInputRows, local_tokens,
                                               s_max, s_xsq, s_xerr_l1);
@@ -1033,17 +1049,14 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
     const int qp = (lane >> 2) & 3;
     const int r  = (lane & 3) + ((lane & 16) ? 4 : 0);
 
-    constexpr int kChunks         = kInputRows / 16; // 128
-    constexpr int kChunksPerWarp  = kChunks / kWarps; // 32
-    constexpr float kPeakCoeff    = (8.04f * float(kChunksPerWarp) + float(kWarps)) * 5.9604645e-8f;
-    constexpr float kBatchL2Coeff = 18.04f * 5.9604645e-8f;
+    constexpr int kChunks        = kInputRows / 16;   // 128
+    constexpr int kChunksPerWarp = kChunks / kWarps;  // 32
+    constexpr float kL2ErrCoeff  = 36.0f * 6.02e-8f;
 
     bool thread_fb = false;
     {
         const int weight_row = int(blockIdx.x) * 32 + qp * 8 + r;
         float c[Tiles][8]{};
-        float pk_e[Tiles]{};
-        float pk_o[Tiles]{};
         float w_sq = 0.0f;
 
         const int begin              = warp * kChunksPerWarp;
@@ -1051,6 +1064,7 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
         const std::int64_t tile_base = volta_qpn_tile_base(weight_row, kInputRows);
 
         constexpr int kBatch = (Tiles == 4) ? 2 : 4;
+        constexpr int kPairs = kBatch / 2;
         const auto* cp =
             reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
         unsigned weight_nan = 0u;
@@ -1062,40 +1076,53 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
             half2 w_sq_a = __float2half2_rn(0.0f);
             half2 w_sq_b = __float2half2_rn(0.0f);
 #pragma unroll
-            for (int u = 0; u < kBatch; ++u) {
-                w_or |= cw[u].x | cw[u].y | cw[u].z | cw[u].w;
-                half2 b[8];
-                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
+            for (int pair = 0; pair < kPairs; ++pair) {
+                const int u0 = pair * 2;
+                const int u1 = u0 + 1;
+                w_or |= cw[u0].x | cw[u0].y | cw[u0].z | cw[u0].w | cw[u1].x | cw[u1].y | cw[u1].z |
+                        cw[u1].w;
+                half2 b0[8], b1[8];
+                volta_decode_fp8_u4_track_nan(cw[u0], b0, weight_nan);
+                volta_decode_fp8_u4_track_nan(cw[u1], b1, weight_nan);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
-                    w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
+                    w_sq_a = __hfma2(b0[2 * i], b0[2 * i], w_sq_a);
+                    w_sq_b = __hfma2(b0[2 * i + 1], b0[2 * i + 1], w_sq_b);
+                    w_sq_a = __hfma2(b1[2 * i], b1[2 * i], w_sq_a);
+                    w_sq_b = __hfma2(b1[2 * i + 1], b1[2 * i + 1], w_sq_b);
                 }
-                const auto* bv = reinterpret_cast<const unsigned*>(b);
+                const auto* bv0 = reinterpret_cast<const unsigned*>(b0);
+                const auto* bv1 = reinterpret_cast<const unsigned*>(b1);
 #pragma unroll
                 for (int ti = 0; ti < Tiles; ++ti) {
                     const int ltok = ti * 8 + r;
-                    uint4 raw[2]{};
+                    float in[8]{};
+                    uint4 raw0[2]{};
+                    uint4 raw1[2]{};
                     if (ltok < local_tokens) {
-                        const auto* source = x_base + std::int64_t(ltok) * kInputRows + (cb + u) * 16;
-                        raw[0] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
-                            __ldg(reinterpret_cast<const uint4*>(source)));
-                        raw[1] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
-                            __ldg(reinterpret_cast<const uint4*>(source + 8)));
+                        const auto* src0 = x_base + std::int64_t(ltok) * kInputRows + (cb + u0) * 16;
+                        raw0[0] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                            __ldg(reinterpret_cast<const uint4*>(src0)));
+                        raw0[1] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                            __ldg(reinterpret_cast<const uint4*>(src0 + 8)));
+                        raw1[0] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                            __ldg(reinterpret_cast<const uint4*>(src0 + 16)));
+                        raw1[1] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                            __ldg(reinterpret_cast<const uint4*>(src0 + 24)));
                     }
-                    const auto* av = reinterpret_cast<const unsigned*>(raw);
+                    const auto* av0 = reinterpret_cast<const unsigned*>(raw0);
+                    const auto* av1 = reinterpret_cast<const unsigned*>(raw1);
 #pragma unroll
                     for (int j = 0; j < 8; j += 2) {
-                        volta_qpn_mma(c[ti], av[j], av[j + 1], bv[j], bv[j + 1]);
+                        volta_qpn_mma(in, av0[j], av0[j + 1], bv0[j], bv0[j + 1]);
                     }
-                }
-            }
 #pragma unroll
-            for (int ti = 0; ti < Tiles; ++ti) {
-                pk_e[ti] = fmaxf(pk_e[ti], fmaxf(fmaxf(fabsf(c[ti][0]), fabsf(c[ti][1])),
-                                                 fmaxf(fabsf(c[ti][4]), fabsf(c[ti][5]))));
-                pk_o[ti] = fmaxf(pk_o[ti], fmaxf(fmaxf(fabsf(c[ti][2]), fabsf(c[ti][3])),
-                                                 fmaxf(fabsf(c[ti][6]), fabsf(c[ti][7]))));
+                    for (int j = 0; j < 8; j += 2) {
+                        volta_qpn_mma(in, av1[j], av1[j + 1], bv1[j], bv1[j + 1]);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) c[ti][i] += in[i];
+                }
             }
             const float2 wa = __half22float2(w_sq_a);
             const float2 wb = __half22float2(w_sq_b);
@@ -1103,7 +1130,7 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
             cp += kBatch * 32;
         }
         const unsigned w_nz = w_or & 0x7f7f7f7fu;
-        w_sq = 1.008f * w_sq + (w_nz != 0u ? (float(kChunksPerWarp) * 4.85e-7f) : 0.0f);
+        w_sq = 1.009f * w_sq + (w_nz != 0u ? (float(kChunksPerWarp) * 4.85e-7f) : 0.0f);
         if (__builtin_expect(__any_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u), false)) {
             volta_qpn_propagate_fp8_nan<Tiles>(weight_nan, lane, qp, c);
         }
@@ -1119,53 +1146,38 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
         }
 
         s_wsq[warp][qp * 8 + r] = w_sq;
-        const int t_even        = ((lane & 16) ? 4 : 0) | (lane & 1);
-#pragma unroll
-        for (int ti = 0; ti < Tiles; ++ti) {
-            const float pe = fmaxf(pk_e[ti], __shfl_xor_sync(0xffffffffu, pk_e[ti], 2));
-            const float po = fmaxf(pk_o[ti], __shfl_xor_sync(0xffffffffu, pk_o[ti], 2));
-            if ((lane & 2) == 0) {
-                s_peak[warp][ti * 8 + t_even][qp]     = pe;
-                s_peak[warp][ti * 8 + t_even + 2][qp] = po;
-            }
-        }
         __syncthreads();
 
         const bool is_qkv = int(blockIdx.x) * 32 < kChannels;
         for (int e = tid; e < local_tokens * 32; e += kThreads) {
-            const int ltok = e >> 5;
-            const int lrow = e & 31;
-            const int qp_r = lrow >> 3;
-            const int pe   = ltok * 32 + volta_qpn_partial_col(ltok, lrow);
-            float value    = 0.0f;
-#pragma unroll
-            for (int w = 0; w < kWarps; ++w) value += partial[w][pe];
+            const int ltok    = e >> 5;
+            const int lrow    = e & 31;
+            const int pe      = ltok * 32 + volta_qpn_partial_col(ltok, lrow);
+            const float value = (partial[0][pe] + partial[1][pe]) +
+                                (partial[2][pe] + partial[3][pe]);
             __syncwarp();
-            const float peak_sum = (s_peak[0][ltok][qp_r] + s_peak[1][ltok][qp_r]) +
-                                   (s_peak[2][ltok][qp_r] + s_peak[3][ltok][qp_r]);
             const float w_sq_tot =
                 (s_wsq[0][lrow] + s_wsq[1][lrow]) + (s_wsq[2][lrow] + s_wsq[3][lrow]);
-            const unsigned mx   = s_max[ltok];
+            const unsigned mx    = s_max[ltok];
             const float x_sq_tot = s_xsq[ltok];
             const float err_l1   = s_xerr_l1[ltok];
-            const int row      = int(blockIdx.x) * 32 + lrow;
-            const float wf     = volta_weight_factor(p, row);
-            const float val    = volta_apply_scales_safe(value, 4.0f, wf);
-            const float pk_out = fabsf(volta_apply_scales_safe(peak_sum, 4.0f, wf));
-            const float wf_abs = fabsf(wf);
-            const bool ok_mx   = mx < 0x4480u;
-            const float w_l2   = sqrtf(w_sq_tot);
-            const float xw_l2  = sqrtf(x_sq_tot) * w_l2;
-            const bool l2_bad  = !isfinite(xw_l2) || !isfinite(w_l2) || !isfinite(pk_out) ||
-                                 (x_sq_tot > 0.0f && w_sq_tot > 0.0f && xw_l2 == 0.0f);
+            const int row        = int(blockIdx.x) * 32 + lrow;
+            const float wf       = volta_weight_factor(p, row);
+            const float val      = volta_apply_scales_safe(value, 4.0f, wf);
+            const float wf_abs   = fabsf(wf);
+            const bool ok_mx     = mx < 0x4480u;
+            const float w_l2     = sqrtf(w_sq_tot);
+            const float xw_l2    = sqrtf(x_sq_tot) * w_l2;
+            const bool l2_bad    = !isfinite(xw_l2) || !isfinite(w_l2) ||
+                                   (x_sq_tot > 0.0f && w_sq_tot > 0.0f && xw_l2 == 0.0f);
             const float under_eb = volta_scaled64_under_eb(err_l1, w_l2, wf_abs, 448.0f);
             const float raw_eb =
                 (!ok_mx || l2_bad)
                     ? __uint_as_float(0x7f800000u)
-                    : (kPeakCoeff * pk_out + kBatchL2Coeff * (4.0f * xw_l2 * wf_abs) + under_eb +
+                    : (kL2ErrCoeff * (4.0f * xw_l2 * wf_abs) + under_eb +
                        (2.0f * 5.9604645e-8f) * fabsf(val));
-            const bool nz_sup = (x_sq_tot > 0.0f && w_sq_tot > 0.0f) || (peak_sum > 0.0f) ||
-                                (err_l1 > 0.0f && w_sq_tot > 0.0f);
+            const bool nz_sup =
+                (x_sq_tot > 0.0f && w_sq_tot > 0.0f) || (err_l1 > 0.0f && w_sq_tot > 0.0f);
             const float eb_exact = volta_guard_proj_underflow(val, value, wf, nz_sup, raw_eb);
             if (!ok_mx) {
                 atomicOr(&s_row_fb_mask[ltok], 1u << lrow);
@@ -1185,9 +1197,12 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
             for (int lb = warp; lb < local_batches; lb += kWarps) {
                 unsigned fb_tok_mask = 0u;
                 bool need_cf64       = false;
-                gdn_check_conv_batch<Tokens>(conv, b0 + lb, int(blockIdx.x) * 32 + lane,
-                                             partial[0], partial[1], lb * Tokens, fb_tok_mask,
-                                             need_cf64);
+                const bool fast_ok =
+                    gdn_check_conv_batch<Tokens>(conv, b0 + lb, int(blockIdx.x) * 32 + lane,
+                                                 partial[0], partial[1], lb * Tokens, fb_tok_mask,
+                                                 need_cf64);
+                const unsigned fast_mask = __ballot_sync(0xffffffffu, fast_ok);
+                if (lane == 0) s_fast_done_mask[lb] = fast_mask;
                 if (__builtin_expect(need_cf64, false)) {
                     atomicOr(&s_conv_f64_mask[lb], 1u << lane);
                     thread_fb = true;
@@ -1225,9 +1240,10 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
         const int b_row = b0 + lb;
         const int row   = int(blockIdx.x) * 32 + lane;
         if (row < kChannels) {
-            const unsigned cf64 = s_conv_f64_mask[lb];
+            const unsigned cf64      = s_conv_f64_mask[lb];
+            const unsigned skip_mask = s_fast_done_mask[lb] | cf64;
             any_cf64 |= cf64;
-            if ((cf64 & (1u << lane)) == 0u) {
+            if (__builtin_expect((skip_mask & (1u << lane)) == 0u, false)) {
                 float vals[Tokens];
 #pragma unroll
                 for (int t = 0; t < Tokens; ++t) vals[t] = partial[0][(lb * Tokens + t) * 32 + lane];

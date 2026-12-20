@@ -113,38 +113,48 @@ __device__ __forceinline__ bool volta_warp_needs_fb(bool active, float y, float 
         sum_y2 += __shfl_xor_sync(0xffffffffu, sum_y2, d);
     const float rms_s = sqrtf(sum_y2 * (1.0f / float(LaneSpan)));
 
-    bool lane_fb = active && !finite_ok;
-    bool pos_ex  = false;
-    float ex     = 0.0f;
+    bool lane_fb      = active && !finite_ok;
+    bool gross        = false;
+    float raw_ex      = 0.0f;
+    float b_f         = 0.0f;
     if (active && finite_ok) {
         if (__builtin_expect(!scale_ok, false)) {
             lane_fb = !volta_bf16_exact_bin(y, eb);
         } else {
-            const float b_f    = __bfloat162float(common::bf16_rn(y));
+            b_f                = __bfloat162float(common::bf16_rn(y));
             const float e_s    = (1.0002f * (fabsf(b_f - y) + eb)) * inv_max;
             const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
-            const float raw_ex = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
-            const bool gross   = (y == 0.0f && eb > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s));
-            if (__builtin_expect(gross || raw_ex > 0.0f, false)) {
-                const bool exact_bin = volta_bf16_exact_bin(y, eb);
-                if (gross && !exact_bin) {
-                    lane_fb = true;
-                } else {
-                    const bool ex_norm = exact_bin && (fabsf(b_f) >= 1.185e-38f);
-                    ex                 = ex_norm ? fminf(0.0f, raw_ex) : raw_ex;
-                    pos_ex             = !exact_bin && (ex > 0.0f);
-                }
-            } else {
-                ex = raw_ex;
-            }
+            raw_ex             = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
+            gross              = (y == 0.0f && eb > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s));
         }
     }
-    float tot_ex = ex;
+    float raw_tot_ex   = raw_ex;
+    unsigned any_gross = gross ? 1u : 0u;
 #pragma unroll
-    for (int d = LaneSpan >> 1; d > 0; d >>= 1)
-        tot_ex += __shfl_xor_sync(0xffffffffu, tot_ex, d);
-    if (__builtin_expect(scale_ok && tot_ex > 0.0f, false)) {
-        if (pos_ex) lane_fb = true;
+    for (int d = LaneSpan >> 1; d > 0; d >>= 1) {
+        raw_tot_ex += __shfl_xor_sync(0xffffffffu, raw_tot_ex, d);
+        any_gross |= __shfl_xor_sync(0xffffffffu, any_gross, d);
+    }
+    const bool need_exact = scale_ok && (any_gross != 0u || raw_tot_ex > 0.0f);
+    if (__builtin_expect(__any_sync(0xffffffffu, need_exact), false)) {
+        bool pos_ex = false;
+        float ex    = raw_ex;
+        if (need_exact && active && finite_ok && (gross || raw_ex > 0.0f)) {
+            const bool exact_bin = volta_bf16_exact_bin(y, eb);
+            if (gross && !exact_bin) {
+                lane_fb = true;
+                ex      = 0.0f;
+            } else {
+                const bool ex_norm = exact_bin && (fabsf(b_f) >= 1.185e-38f);
+                ex                 = ex_norm ? fminf(0.0f, raw_ex) : raw_ex;
+                pos_ex             = !exact_bin && (ex > 0.0f);
+            }
+        }
+        float tot_ex = ex;
+#pragma unroll
+        for (int d = LaneSpan >> 1; d > 0; d >>= 1)
+            tot_ex += __shfl_xor_sync(0xffffffffu, tot_ex, d);
+        if (need_exact && tot_ex > 0.0f && pos_ex) lane_fb = true;
     }
     return lane_fb;
 }
@@ -452,15 +462,18 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
     for (int d = 16; d > 0; d >>= 1) sum_y2 += __shfl_xor_sync(0xffffffffu, sum_y2, d);
     const float rms_s = sqrtf(sum_y2 * (1.0f / 256.0f));
 
-    unsigned bad_bits    = 0u;
-    unsigned pos_ex_bits = 0u;
-    float tot_ex         = 0.0f;
+    unsigned bad_bits   = 0u;
+    unsigned gross_bits = 0u;
+    float raw_tot_ex    = 0.0f;
+    float bfv[8]{};
+    float raw_ex_v[8]{};
     if (in_bounds) {
         const float2 bf0 = common::bf16x2_bits_to_float2(out_packed.x);
         const float2 bf1 = common::bf16x2_bits_to_float2(out_packed.y);
         const float2 bf2 = common::bf16x2_bits_to_float2(out_packed.z);
         const float2 bf3 = common::bf16x2_bits_to_float2(out_packed.w);
-        const float bfv[8]{bf0.x, bf0.y, bf1.x, bf1.y, bf2.x, bf2.y, bf3.x, bf3.y};
+        bfv[0] = bf0.x; bfv[1] = bf0.y; bfv[2] = bf1.x; bfv[3] = bf1.y;
+        bfv[4] = bf2.x; bfv[5] = bf2.y; bfv[6] = bf3.x; bfv[7] = bf3.y;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             if ((finite_mask & (1u << j)) == 0u) {
@@ -469,19 +482,36 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
             }
             const float y_s    = fabsf(y[j]) * inv_max;
             const float eb_s   = eb[j] * inv_max;
-            const float b_f    = bfv[j];
-            const float e_s    = (1.0002f * (fabsf(b_f - y[j]) + eb[j])) * inv_max;
+            const float e_s    = (1.0002f * (fabsf(bfv[j] - y[j]) + eb[j])) * inv_max;
             const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
-            const float raw_ex = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
-            const bool gross =
-                (y[j] == 0.0f && eb[j] > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s));
-            if (__builtin_expect(gross || raw_ex > 0.0f, false)) {
+            raw_ex_v[j]        = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
+            raw_tot_ex += raw_ex_v[j];
+            if ((y[j] == 0.0f && eb[j] > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s))) {
+                gross_bits |= (1u << j);
+            }
+        }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1)
+        raw_tot_ex += __shfl_xor_sync(0xffffffffu, raw_tot_ex, d);
+    const bool need_exact = __any_sync(0xffffffffu, gross_bits != 0u) || (raw_tot_ex > 0.0f);
+    if (__builtin_expect(!need_exact, true)) return in_bounds ? bad_bits : 0u;
+
+    unsigned pos_ex_bits = 0u;
+    float tot_ex         = 0.0f;
+    if (in_bounds) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if ((finite_mask & (1u << j)) == 0u) continue;
+            const bool is_gross = (gross_bits & (1u << j)) != 0u;
+            const float raw_ex  = raw_ex_v[j];
+            if (is_gross || raw_ex > 0.0f) {
                 const bool exb = volta_bf16_exact_bin(y[j], eb[j]);
-                if (gross && !exb) {
+                if (is_gross && !exb) {
                     bad_bits |= (1u << j);
                     continue;
                 }
-                const bool ex_norm = exb && (fabsf(b_f) >= 1.185e-38f);
+                const bool ex_norm = exb && (fabsf(bfv[j]) >= 1.185e-38f);
                 const float ex     = ex_norm ? fminf(0.0f, raw_ex) : raw_ex;
                 tot_ex += ex;
                 if (!exb && ex > 0.0f) pos_ex_bits |= (1u << j);
@@ -663,13 +693,14 @@ __device__ __forceinline__ void volta_scan_scaled64_slice_block(
     const int v1         = k_end >> 3;
 
     if (tokens >= kWarps) {
-        // 1 warp per token (e.g., M=4 on 4-warp CTAs): zero inter-warp sync inside the loop.
+        // 1 warp per token (e.g., M=4 on 4-warp CTAs): zero inter-warp sync and zero branches in
+        // the hot scan loop; exact underflow ||x - x_hat||_1 only rescans when under_acc != 0.
         for (int t = warp; t < tokens; t += kWarps) {
-            const auto* x_u4 = reinterpret_cast<const uint4*>(x + std::int64_t(t) * k_stride);
-            unsigned mx      = 0u;
-            float sq0        = 0.0f;
-            float sq1        = 0.0f;
-            float err_l1     = 0.0f;
+            const auto* x_u4   = reinterpret_cast<const uint4*>(x + std::int64_t(t) * k_stride);
+            unsigned mx        = 0u;
+            unsigned under_acc = 0u;
+            float sq0          = 0.0f;
+            float sq1          = 0.0f;
             for (int v = v0 + lane; v < v1; v += 32) {
                 const uint4 raw         = __ldg(x_u4 + v);
                 const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -678,22 +709,33 @@ __device__ __forceinline__ void volta_scan_scaled64_slice_block(
                     const unsigned w  = words[j];
                     const unsigned m  = w & 0x7fff7fffu;
                     mx                = max(mx, max(m & 0xffffu, m >> 16));
+                    under_acc |= (m + 0x7fff7fffu) & ~(m + 0x4c004c00u);
                     const unsigned ws = w + 0x03000300u;
                     const float2 fv   = common::bf16x2_bits_to_float2(ws);
                     sq0               = fmaf(fv.x, fv.x, sq0);
                     sq1               = fmaf(fv.y, fv.y, sq1);
-                    if (__builtin_expect(
-                            (((m + 0x7fff7fffu) & ~(m + 0x4c004c00u)) & 0x80008000u) != 0u,
-                            false)) {
-                        const float2 orig = common::bf16x2_bits_to_float2(w);
-                        const half2 h     = __floats2half2_rn(orig.x * 64.0f, orig.y * 64.0f);
-                        const float2 rep  = __half22float2(h);
-                        err_l1 += fabsf(orig.x - rep.x * (1.0f / 64.0f)) +
-                                  fabsf(orig.y - rep.y * (1.0f / 64.0f));
+                }
+            }
+            float err_l1 = 0.0f;
+            if (__builtin_expect(__any_sync(0xffffffffu, (under_acc & 0x80008000u) != 0u), false)) {
+                for (int v = v0 + lane; v < v1; v += 32) {
+                    const uint4 raw         = __ldg(x_u4 + v);
+                    const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const unsigned w = words[j];
+                        const unsigned m = w & 0x7fff7fffu;
+                        if ((((m + 0x7fff7fffu) & ~(m + 0x4c004c00u)) & 0x80008000u) != 0u) {
+                            const float2 orig = common::bf16x2_bits_to_float2(w);
+                            const half2 h     = __floats2half2_rn(orig.x * 64.0f, orig.y * 64.0f);
+                            const float2 rep  = __half22float2(h);
+                            err_l1 += fabsf(orig.x - rep.x * (1.0f / 64.0f)) +
+                                      fabsf(orig.y - rep.y * (1.0f / 64.0f));
+                        }
                     }
                 }
             }
-            float sq = sq0 + sq1;
+            float sq = (sq0 + sq1) * 1.002f;
 #pragma unroll
             for (int d = 16; d > 0; d >>= 1) {
                 mx = max(mx, __shfl_down_sync(0xffffffffu, mx, d));
@@ -713,11 +755,11 @@ __device__ __forceinline__ void volta_scan_scaled64_slice_block(
     __shared__ float w_xsq[kWarps];
     __shared__ float w_err[kWarps];
     for (int t = 0; t < tokens; ++t) {
-        const auto* x_u4 = reinterpret_cast<const uint4*>(x + std::int64_t(t) * k_stride);
-        unsigned mx      = 0u;
-        float sq0        = 0.0f;
-        float sq1        = 0.0f;
-        float err_l1     = 0.0f;
+        const auto* x_u4   = reinterpret_cast<const uint4*>(x + std::int64_t(t) * k_stride);
+        unsigned mx        = 0u;
+        unsigned under_acc = 0u;
+        float sq0          = 0.0f;
+        float sq1          = 0.0f;
         for (int v = v0 + tid; v < v1; v += Threads) {
             const uint4 raw         = __ldg(x_u4 + v);
             const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
@@ -726,21 +768,33 @@ __device__ __forceinline__ void volta_scan_scaled64_slice_block(
                 const unsigned w  = words[j];
                 const unsigned m  = w & 0x7fff7fffu;
                 mx                = max(mx, max(m & 0xffffu, m >> 16));
+                under_acc |= (m + 0x7fff7fffu) & ~(m + 0x4c004c00u);
                 const unsigned ws = w + 0x03000300u;
                 const float2 fv   = common::bf16x2_bits_to_float2(ws);
                 sq0               = fmaf(fv.x, fv.x, sq0);
                 sq1               = fmaf(fv.y, fv.y, sq1);
-                if (__builtin_expect((((m + 0x7fff7fffu) & ~(m + 0x4c004c00u)) & 0x80008000u) != 0u,
-                                     false)) {
-                    const float2 orig = common::bf16x2_bits_to_float2(w);
-                    const half2 h     = __floats2half2_rn(orig.x * 64.0f, orig.y * 64.0f);
-                    const float2 rep  = __half22float2(h);
-                    err_l1 += fabsf(orig.x - rep.x * (1.0f / 64.0f)) +
-                              fabsf(orig.y - rep.y * (1.0f / 64.0f));
+            }
+        }
+        float err_l1 = 0.0f;
+        if (__builtin_expect(__any_sync(0xffffffffu, (under_acc & 0x80008000u) != 0u), false)) {
+            for (int v = v0 + tid; v < v1; v += Threads) {
+                const uint4 raw         = __ldg(x_u4 + v);
+                const unsigned words[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned w = words[j];
+                    const unsigned m = w & 0x7fff7fffu;
+                    if ((((m + 0x7fff7fffu) & ~(m + 0x4c004c00u)) & 0x80008000u) != 0u) {
+                        const float2 orig = common::bf16x2_bits_to_float2(w);
+                        const half2 h     = __floats2half2_rn(orig.x * 64.0f, orig.y * 64.0f);
+                        const float2 rep  = __half22float2(h);
+                        err_l1 += fabsf(orig.x - rep.x * (1.0f / 64.0f)) +
+                                  fabsf(orig.y - rep.y * (1.0f / 64.0f));
+                    }
                 }
             }
         }
-        float sq = sq0 + sq1;
+        float sq = (sq0 + sq1) * 1.002f;
 #pragma unroll
         for (int d = 16; d > 0; d >>= 1) {
             mx = max(mx, __shfl_down_sync(0xffffffffu, mx, d));

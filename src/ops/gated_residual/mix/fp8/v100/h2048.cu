@@ -283,7 +283,6 @@ __device__ __forceinline__ bool hc_subwarp_needs_fb(bool active, float y, float 
                                                     float* out_rms = nullptr) {
     constexpr float kTau2 = 0.0055f * 0.0055f;
     const bool finite_ok  = !active || (isfinite(y) && isfinite(eb));
-    const bool exact_bin  = !active || hc_bf16_exact_bin(y, eb);
     const bool well       = active && finite_ok && (eb <= 0.125f * fabsf(y));
     float max_y           = well ? fabsf(y) : 0.0f;
 #pragma unroll
@@ -300,26 +299,49 @@ __device__ __forceinline__ bool hc_subwarp_needs_fb(bool active, float y, float 
         sum_y2 += __shfl_xor_sync(0xffffffffu, sum_y2, d);
     const float rms_s = sqrtf(sum_y2 * (1.0f / float(LaneSpan)));
     if (out_rms) *out_rms = scale_ok ? (rms_s * max_y) : 0.0f;
-    bool lane_fb =
-        active && (!scale_ok ? !exact_bin
-                             : (!finite_ok || (!exact_bin && ((y == 0.0f && eb > 0.0f) ||
-                                                              (eb_s > 0.003f * fmaxf(y_s, rms_s))))));
-    const bool kept = active && scale_ok && !lane_fb;
-    float ex        = 0.0f;
-    if (kept) {
-        const float b_f    = __bfloat162float(common::bf16_rn(y));
-        const float e_s    = (1.0002f * (fabsf(b_f - y) + eb)) * inv_max;
-        const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
-        const float raw_ex = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
-        const bool ex_norm = exact_bin && (fabsf(b_f) >= 1.185e-38f);
-        ex                 = ex_norm ? fminf(0.0f, raw_ex) : raw_ex;
+
+    bool lane_fb = active && !finite_ok;
+    bool gross   = false;
+    float raw_ex = 0.0f;
+    float b_f    = 0.0f;
+    if (active && finite_ok) {
+        if (__builtin_expect(!scale_ok, false)) {
+            lane_fb = !hc_bf16_exact_bin(y, eb);
+        } else {
+            b_f                = __bfloat162float(common::bf16_rn(y));
+            const float e_s    = (1.0002f * (fabsf(b_f - y) + eb)) * inv_max;
+            const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
+            raw_ex             = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
+            gross              = (y == 0.0f && eb > 0.0f) || (eb_s > 0.003f * fmaxf(y_s, rms_s));
+        }
     }
-    float tot_ex = ex;
+    float raw_tot_ex   = raw_ex;
+    unsigned any_gross = gross ? 1u : 0u;
 #pragma unroll
-    for (int d = LaneSpan >> 1; d > 0; d >>= 1)
-        tot_ex += __shfl_xor_sync(0xffffffffu, tot_ex, d);
-    if (__builtin_expect(scale_ok && tot_ex > 0.0f, false)) {
-        if (active && !exact_bin && ex > 0.0f) lane_fb = true;
+    for (int d = LaneSpan >> 1; d > 0; d >>= 1) {
+        raw_tot_ex += __shfl_xor_sync(0xffffffffu, raw_tot_ex, d);
+        any_gross |= __shfl_xor_sync(0xffffffffu, any_gross, d);
+    }
+    const bool need_exact = scale_ok && (any_gross != 0u || raw_tot_ex > 0.0f);
+    if (__builtin_expect(__any_sync(0xffffffffu, need_exact), false)) {
+        bool pos_ex = false;
+        float ex    = raw_ex;
+        if (need_exact && active && finite_ok && (gross || raw_ex > 0.0f)) {
+            const bool exact_bin = hc_bf16_exact_bin(y, eb);
+            if (gross && !exact_bin) {
+                lane_fb = true;
+                ex      = 0.0f;
+            } else {
+                const bool ex_norm = exact_bin && (fabsf(b_f) >= 1.185e-38f);
+                ex                 = ex_norm ? fminf(0.0f, raw_ex) : raw_ex;
+                pos_ex             = !exact_bin && (ex > 0.0f);
+            }
+        }
+        float tot_ex = ex;
+#pragma unroll
+        for (int d = LaneSpan >> 1; d > 0; d >>= 1)
+            tot_ex += __shfl_xor_sync(0xffffffffu, tot_ex, d);
+        if (need_exact && tot_ex > 0.0f && pos_ex) lane_fb = true;
     }
     return lane_fb;
 }
@@ -2711,7 +2733,8 @@ __global__ __launch_bounds__(256, 4) void hc_fused_combine_down_v100_kernel(
                     partials[idx] = 0.0f;
                 } else {
                     const double adot  = fabs(dot);
-                    const double err_s = 3.0e-13 * static_cast<double>(z_abs_s);
+                    // 2048-term FP64 dot (64/lane + 32-lane tree = 71*u_f64 = 7.9e-15 < 1.0e-14).
+                    const double err_s = 1.0e-14 * static_cast<double>(z_abs_s);
                     const bool bad = (adot > 3.0e38) || (dot != 0.0 && adot < 1.0e-35) ||
                                      ((err_s > 1.0e-8 * adot) && (err_s * sc64 > 1.0e-8));
                     partials[idx] = bad ? CUDART_NAN_F : static_cast<float>(dot);

@@ -132,13 +132,13 @@ public:
     }
 };
 
-template <int TileM, int TileN, int FlushTiles = 2>
+template <int TileM, int TileN, int FlushTiles = 2, int WarpM = 32, int WarpN = 32>
 struct Volta2LevelGemmConfig {
     using BaseDeviceGemm = cutlass::gemm::device::Gemm<
         cutlass::half_t, cutlass::layout::RowMajor, cutlass::half_t, cutlass::layout::ColumnMajor,
         float, cutlass::layout::RowMajor, float, cutlass::arch::OpClassTensorOp,
         cutlass::arch::Sm70, cutlass::gemm::GemmShape<TileM, TileN, 32>,
-        cutlass::gemm::GemmShape<32, 32, 32>, cutlass::gemm::GemmShape<8, 8, 4>,
+        cutlass::gemm::GemmShape<WarpM, WarpN, 32>, cutlass::gemm::GemmShape<8, 8, 4>,
         cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
         cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, 2>;
 
@@ -176,13 +176,13 @@ struct Volta2LevelGemmConfig {
 inline void launch_volta_2level_gemm_f32(const half* x_ptr, const half* w_ptr, float* dst, int m,
                                          int n, int k, cudaStream_t stream) {
     if (m <= 96) {
-        Volta2LevelGemmConfig<64, 64, 2>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+        Volta2LevelGemmConfig<64, 64, 2, 32, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
     } else if (m >= 128 && n >= 4096) {
-        Volta2LevelGemmConfig<128, 128, 2>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+        Volta2LevelGemmConfig<128, 128, 2, 64, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
     } else if (n >= 4096) {
-        Volta2LevelGemmConfig<64, 128, 2>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+        Volta2LevelGemmConfig<64, 128, 2, 32, 64>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
     } else {
-        Volta2LevelGemmConfig<128, 64, 2>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+        Volta2LevelGemmConfig<128, 64, 2, 64, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
     }
 }
 
