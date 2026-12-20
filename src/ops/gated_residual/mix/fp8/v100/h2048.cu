@@ -600,11 +600,12 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
 
     // Partition ALL active finite streams (z != 0, |a| <= 745) into transitive connected
     // components under edge ||a_u| - |a_v|| <= 2^-24 (4 vertices => max 3-edge diameter
-    // <= 3 * 2^-24 < 2^-22). A component uses the small-angle polynomial (0.25*a - (0.5*a)^3/6
-    // + rem5(0.5*a)) iff max |a| <= 0.5 AND either it is a singleton or max |a| <= 2^-18
-    // (where ULP(rem5) <= 2^-151 => error <= 2^-24 even at z=2^127). Every other component
-    // (including clusters straddling |a|=0.5 or multi-stream clusters in (2^-18, 0.5]) uses the
-    // shared canonical anchor (max |z|, min r) + antisymmetric tanh/p4 across all its members.
+    // <= 3 * 2^-24 < 2^-22). Every component wholly within |a| <= 0.5 enters poly_mask and uses
+    // the exact 106-bit linear+cubic+rem5 polynomial decomposition: components with max |a| <= 2^-18
+    // evaluate directly at each stream's logit (exact small-angle cubic/quintic), while components
+    // with 2^-18 < max |a| <= 0.5 evaluate the polynomial at their shared canonical anchor
+    // (max |z|, min r) in both c3s and visit_terms and apply antisymmetric p4 for member offsets.
+    // Components with max |a| > 0.5 use the shared canonical anchor + antisymmetric tanh/p4.
     auto stream_comp = [&](int s, unsigned& out_comp, double& out_anchor, double& out_max_a) {
         unsigned comp    = 1u << s;
         const double sh  = sel(s, gh0, gh1, gh2, gh3);
@@ -672,7 +673,7 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
             unsigned comp = 0u;
             double anchor = 0.0, max_a = 0.0;
             stream_comp(s, comp, anchor, max_a);
-            if (max_a <= 0.5 && (comp == (1u << s) || max_a <= 0x1p-18)) poly_mask |= (1u << s);
+            if (max_a <= 0.5) poly_mask |= (1u << s);
         }
     }
 
@@ -686,9 +687,13 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
         const double d  = sel(s, gl0, gl1, gl2, gl3);
         const double sm = a + d;
         if (isfinite(sm)) a = sm;
-        const double zs = sel(s, z0, z1, z2, z3);
-        if (a != 0.0) {
-            const double hg    = 0.5 * a;
+        unsigned comp = 0u;
+        double anchor = fabs(a), max_a = fabs(a);
+        stream_comp(s, comp, anchor, max_a);
+        const double a_base = (max_a > 0x1p-18) ? ((a >= 0.0) ? anchor : -anchor) : a;
+        const double zs     = sel(s, z0, z1, z2, z3);
+        if (a_base != 0.0) {
+            const double hg    = 0.5 * a_base;
             const double hg2   = hg * hg;
             const double hg2_e = fma(hg, hg, -hg2);
             const double hg3   = hg2 * hg;
@@ -714,9 +719,13 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
             const double d  = sel(s, gl0, gl1, gl2, gl3);
             const double sm = a + d;
             if (isfinite(sm)) a = sm;
-            const double zs = sel(s, z0, z1, z2, z3);
-            if (a != 0.0) {
-                const double hg    = 0.5 * a;
+            unsigned comp = 0u;
+            double anchor = fabs(a), max_a = fabs(a);
+            stream_comp(s, comp, anchor, max_a);
+            const double a_base = (max_a > 0x1p-18) ? ((a >= 0.0) ? anchor : -anchor) : a;
+            const double zs     = sel(s, z0, z1, z2, z3);
+            if (a_base != 0.0) {
+                const double hg    = 0.5 * a_base;
                 const double hg2   = hg * hg;
                 const double hg2_e = fma(hg, hg, -hg2);
                 const double hg3   = hg2 * hg;
@@ -767,29 +776,27 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
             const double sgn = (a >= 0.0) ? 1.0 : -1.0;
             double a_abs     = fabs(a);
             double d_abs     = sgn * d;
+            if (a_abs <= 745.0) {
+                unsigned comp = 0u;
+                double anchor = a_abs, max_a = a_abs;
+                stream_comp(s, comp, anchor, max_a);
+                if (max_a > 0x1p-18 && anchor != a_abs) {
+                    d_abs = (a_abs - anchor) + d_abs;
+                    a_abs = anchor;
+                }
+            }
             if ((poly_mask & (1u << s)) != 0u) {
-                const double hg = 0.5 * a;
+                const double hg = 0.5 * (sgn * a_abs);
                 p0              = 0.5;
                 p1              = 0.5 * hg;
                 p3              = (hg != 0.0) ? hc_half_tanh_rem5_f64(hg) : 0.0;
+            } else if (a_abs > 2.0) {
+                const double q = hc_sigmoid_f64(-a_abs);
+                p0             = (sgn > 0.0) ? 1.0 : 0.0;
+                p1             = (sgn > 0.0) ? -q : q;
             } else {
-                if (a_abs <= 745.0) {
-                    unsigned comp = 0u;
-                    double anchor = a_abs, max_a = a_abs;
-                    stream_comp(s, comp, anchor, max_a);
-                    if (anchor != a_abs) {
-                        d_abs = (a_abs - anchor) + d_abs;
-                        a_abs = anchor;
-                    }
-                }
-                if (a_abs > 2.0) {
-                    const double q = hc_sigmoid_f64(-a_abs);
-                    p0             = (sgn > 0.0) ? 1.0 : 0.0;
-                    p1             = (sgn > 0.0) ? -q : q;
-                } else {
-                    p0 = 0.5;
-                    p1 = sgn * (0.5 * tanh(0.5 * a_abs));
-                }
+                p0 = 0.5;
+                p1 = sgn * (0.5 * tanh(0.5 * a_abs));
             }
             if (p0 != 0.0) fn(p0 * zs);
             if (p1 != 0.0) {

@@ -1501,6 +1501,51 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             check_feature0(tag.c_str(), w, vals, exp_v);
                         }
                     }
+
+                    // Turn 13 P1: three-stream cancellation across a multi-stream component
+                    // {B-R, B} and a nearby singleton {B+R+2^-54} inside |g|<=0.5 (B=0.4375,
+                    // R=2^-24, C=168*2^47, z=[+C, -2C, +C, 0] -> ~-0.9998 -> BF16 -1.0).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[1]                            = 0x48u; // rank 0: +4
+                        w.down.payload[std::size_t(w.total) + 1]     = 0x48u; // rank 1: +4
+                        w.down.payload[std::size_t(2 * w.total) + 1] = 0x48u; // rank 2: +4
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, 8))); // u0 = 2^62
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2,
+                            f32_to_bf16(std::ldexp(1.F, -15))); // u1 = 2^39
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 4,
+                            f32_to_bf16(std::ldexp(1.F, -43))); // u2 = 2^11
+                        // FP8 E4M3 codes: 0.875=0x36, +1=0x38, -1=0xb8, +0.25=0x28.
+                        const std::uint8_t up_w[3][3] = {
+                            {0x36u, 0xb8u, 0x00u}, // s=0: B - R
+                            {0x36u, 0x00u, 0x00u}, // s=1: B
+                            {0x36u, 0x38u, 0x28u}, // s=2: B + R + 2^-54
+                        };
+                        for (int s = 0; s < 3; ++s) {
+                            for (int rk = 0; rk < 3; ++rk)
+                                w.up.payload[std::size_t(s * width) * rank + rk] = up_w[s][rk];
+                            quantized_weight::detail::store_u16_le(
+                                w.up.payload, w.up.scale_plane_offset + 2 * (s * width),
+                                f32_to_bf16(std::ldexp(1.F, -63)));
+                        }
+                        upload_w(w);
+                        const float c_val = std::ldexp(168.F, 47);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            const std::size_t base = std::size_t(tok) * w.total;
+                            vals[base + 1]         = std::ldexp(1.F, 54);
+                            vals[base + width + 1] = -std::ldexp(1.F, 54);
+                            vals[base + 0 * width] = c_val;
+                            vals[base + 1 * width] = -2.F * c_val;
+                            vals[base + 2 * width] = c_val;
+                        }
+                        check_feature0("turn13-P1 poly-anchored-3stream", w, vals, -0.9998210295);
+                    }
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
