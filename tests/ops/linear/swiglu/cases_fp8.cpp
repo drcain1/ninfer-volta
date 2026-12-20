@@ -161,6 +161,84 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                     }
                 }
             }
+
+            // Turn 8 P1 #7: SwiGLU BF16 overflow midpoint preservation (g=64, u=2^122-2^113-2^60).
+            // Product SiLU(64) * u < 2^128 - 2^119 -> must round to finite 0x7f7f across direct,
+            // thin-HMMA (T=17), and predecoded GEMM (T=97) in both eager and captured modes.
+            {
+                auto packed = qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, rows, k, 9199U);
+                std::fill(packed.payload.begin(), packed.payload.end(), 0);
+                const auto g_sc = test::f32_to_bf16(std::ldexp(1.0F, -10));
+                const auto u_sc = test::f32_to_bf16(1.0F);
+                for (int r = 0; r < half; ++r) {
+                    packed.payload[std::size_t(r) * k + 0] = 0x38u; // gate w[0] = 1
+                    std::memcpy(packed.payload.data() + packed.scale_plane_offset + 2 * r, &g_sc, 2);
+                    for (int c = 1; c <= 4; ++c)
+                        packed.payload[std::size_t(r + half) * k + c] = 0x38u; // up w[1..4] = 1
+                    std::memcpy(packed.payload.data() + packed.scale_plane_offset + 2 * (r + half),
+                                &u_sc, 2);
+                }
+                auto& env       = test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer dw(env.context.device(), packed.payload.size());
+                dw.copy_from_host(packed.payload.data(), packed.payload.size());
+                Weight w = packed.device_weight(dw.span());
+                ops::volta_prepack_fp8_qpn(w, exec);
+                test::cuda_synchronize(exec.stream());
+                for (int T : {5, 17, 97}) {
+                    std::vector<std::uint16_t> x(std::size_t(k) * T, 0);
+                    for (int t = 0; t < T; ++t) {
+                        x[std::size_t(t) * k + 0] = test::f32_to_bf16(std::ldexp(1.0F, 16));
+                        x[std::size_t(t) * k + 1] = test::f32_to_bf16(std::ldexp(1.0F, 121));
+                        x[std::size_t(t) * k + 2] = test::f32_to_bf16(std::ldexp(1.0F, 121));
+                        x[std::size_t(t) * k + 3] = test::f32_to_bf16(-std::ldexp(1.0F, 113));
+                        x[std::size_t(t) * k + 4] = test::f32_to_bf16(-std::ldexp(1.0F, 60));
+                    }
+                    DeviceBuffer dx(env.context.device(), x.size() * 2);
+                    dx.copy_from_host(x.data(), x.size() * 2);
+                    DeviceBuffer dout(env.context.device(), std::size_t(half) * T * 2);
+                    Tensor tx(dx.span(), DType::BF16, {k, T});
+                    Tensor tout(dout.span(), DType::BF16, {half, T});
+                    const std::size_t ws = ops::linear_swiglu_workspace_capacity_bytes(
+                        QType::FP8_E4M3FN_ROW_BF16, rows, k, ops::LinearPolicy::A16Only, T, T);
+                    DeviceBuffer dws(env.context.device(), std::max<std::size_t>(256, ws));
+                    const std::vector<std::uint16_t> poison(std::size_t(half) * T, 0xdeadu);
+                    for (int mode = 0; mode < 2; ++mode) {
+                        const bool captured = (mode == 1);
+                        dout.copy_from_host(poison.data(), dout.size());
+                        MemoryArena arena(dws.span());
+                        if (!captured) {
+                            ops::linear_swiglu(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                        } else {
+                            cudaGraph_t graph        = nullptr;
+                            cudaGraphExec_t graph_ex = nullptr;
+                            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(),
+                                                              cudaStreamCaptureModeThreadLocal));
+                            ops::linear_swiglu(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+                            CUDA_CHECK(cudaGraphInstantiate(&graph_ex, graph, nullptr, nullptr, 0));
+                            CUDA_CHECK(cudaGraphLaunch(graph_ex, exec.stream()));
+                            test::cuda_synchronize(exec.stream());
+                            CUDA_CHECK(cudaGraphExecDestroy(graph_ex));
+                            CUDA_CHECK(cudaGraphDestroy(graph));
+                        }
+                        test::cuda_synchronize(exec.stream());
+                        std::vector<std::uint16_t> got(std::size_t(half) * T);
+                        CUDA_CHECK(
+                            cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
+                        for (int idx = 0; idx < half * T; ++idx) {
+                            if (got[idx] != 0x7f7fu) {
+                                std::cerr << "volta swiglu turn8-P1#7 midpoint T=" << T
+                                          << " captured=" << captured << " idx=" << idx
+                                          << " got=0x" << std::hex << got[idx]
+                                          << " expected=0x7f7f" << std::dec << '\n';
+                                ++failures;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
             return failures;
         });
 #endif

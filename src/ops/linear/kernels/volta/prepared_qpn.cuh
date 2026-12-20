@@ -495,9 +495,7 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
                 const int u_row = volta_qpn_row<true>(local + 16, p.rows);
                 float value     = 0.f;
                 if (g_row < p.rows / 2) {
-                    const double g_d = volta_fallback_dot_f64_raw(p, g_row, token0 + ltok);
-                    const double u_d = volta_fallback_dot_f64_raw(p, u_row, token0 + ltok);
-                    value            = volta_swiglu_f64_to_f32(g_d, u_d);
+                    value = volta_fallback_swiglu_f64(p, g_row, u_row, token0 + ltok);
                 }
                 if (lane == 0) partial[0][ltok * 32 + volta_qpn_partial_col(ltok, local)] = value;
             }
@@ -1049,9 +1047,7 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
                 const int u_row = volta_qpn_row<true>(local + 16, p.rows);
                 float value     = 0.f;
                 if (g_row < p.rows / 2) {
-                    const double g_d = volta_fallback_dot_f64_raw(p, g_row, token0 + ltok);
-                    const double u_d = volta_fallback_dot_f64_raw(p, u_row, token0 + ltok);
-                    value            = volta_swiglu_f64_to_f32(g_d, u_d);
+                    value = volta_fallback_swiglu_f64(p, g_row, u_row, token0 + ltok);
                 }
                 if (lane == 0) partial[0][ltok * 32 + volta_qpn_partial_col(ltok, local)] = value;
             }

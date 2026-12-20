@@ -807,13 +807,82 @@ void add_combine_mix_cases(OpSuite& suite) {
                     cuda_synchronize(e.stream());
 
                     const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                    std::vector<double> ref_col(2048, 0.0);
+                    ref_col[0] = exp_x0;
                     for (int c = 0; c < m; ++c) {
-                        const float gx = ax[std::size_t(c) * 2048 + 0];
-                        if (!std::isfinite(gx) ||
-                            std::fabs(gx - float(exp_x0)) > float(exp_x0) * 0.02F) {
+                        const auto col = std::span(ax).subspan(std::size_t(c) * 2048, 2048);
+                        if (verify_reduction("combine-norm-mix turn7-P1#5 M=" + std::to_string(m) +
+                                                 " col=" + std::to_string(c),
+                                             col, ref_col, kMixOutput) != 0) {
                             std::cerr << "combine-norm-mix turn7-P1#5 affine-underflow M=" << m
-                                      << " col=" << c << " gx=" << gx << " (expected " << exp_x0
+                                      << " col=" << c << " gx=" << col[0] << " (expected " << exp_x0
                                       << ")\n";
+                            ++failed;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Turn 8 P1 #5: ordinary-range RMSNorm inverse rounding (h[:]=32, eps=1e-5,
+            // gain[:]=-1, gain[0]=3/256, gain[1]=2/256, down=[+4,-4] sc=128, up=[+4] sc=1).
+            // FP64 inv keeps 1024 + 1e-5 -> z[0] and z[1] both round to 1.0078125 -> x[0]=0.1259765625.
+            {
+                mix::fp8::Weights w8(mix::fp8::Pattern::Zero, 2048, 256);
+                for (int r = 0; r < 256; ++r) {
+                    quantized_weight::detail::store_u16_le(
+                        w8.down.payload, w8.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                }
+                for (int r = 0; r < 8192; ++r) {
+                    quantized_weight::detail::store_u16_le(
+                        w8.up.payload, w8.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                }
+                w8.down.payload[0] = 0x48u; // rank 0, k=0: +4
+                w8.down.payload[1] = 0xc8u; // rank 0, k=1: -4
+                quantized_weight::detail::store_u16_le(
+                    w8.down.payload, w8.down.scale_plane_offset + 0, f32_to_bf16(128.F));
+                w8.up.payload[0] = 0x48u; // row 0, rank 0: +4
+                std::fill(w8.inject.bits.begin(), w8.inject.bits.end(), f32_to_bf16(0.F));
+                w8.dd.copy_from_host(w8.down.payload.data(), w8.dd.bytes());
+                w8.du.copy_from_host(w8.up.payload.data(), w8.du.bytes());
+                w8.dj.copy_from_host(w8.inject.bits.data(), w8.dj.bytes());
+
+                std::vector<double> ref_col(2048, 0.0);
+                ref_col[0] = 0.1259765625;
+                ref_col[1] = 0.1259765625;
+                for (int m : {1, 2, 4, 16, 20, 32, 33, 1025}) {
+                    hc::Fixture n(Form::CombineNorm, m, false, 2048);
+                    n.epsilon = 1e-5F;
+                    std::fill(n.h.begin(), n.h.end(), 0.F);
+                    std::fill(n.block.begin(), n.block.end(), 0.F);
+                    std::fill(n.injection.begin(), n.injection.end(), 1.F);
+                    std::fill(n.weight.begin(), n.weight.end(), -1.F);
+                    n.weight[0] = 3.F / 256.F;
+                    n.weight[1] = 2.F / 256.F;
+                    for (int c = 0; c < m; ++c) {
+                        const std::size_t base = std::size_t(c) * 4 * 2048;
+                        for (int d = 0; d < 2048; ++d) n.h[base + d] = 32.F;
+                    }
+                    n.upload(e.stream());
+
+                    mix::fp8::Fixture v(w8, m, false, A16Only);
+                    const auto cap =
+                        ops::hc_combine_norm_mix_workspace_capacity_bytes(w8.bound, m, m);
+                    GuardedDeviceBuffer storage(std::max<std::size_t>(256, cap));
+                    MemoryArena arena(storage.span());
+                    ops::hc_combine_norm_mix(n.th, n.tb, n.tj, n.tw, n.epsilon, w8.bound, arena,
+                                             n.tr, v.x, v.j, e);
+                    cuda_synchronize(e.stream());
+
+                    const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                    for (int c = 0; c < m; ++c) {
+                        const auto col = std::span(ax).subspan(std::size_t(c) * 2048, 2048);
+                        if (verify_reduction("combine-norm-mix turn8-P1#5 M=" + std::to_string(m) +
+                                                 " col=" + std::to_string(c),
+                                             col, ref_col, kMixOutput) != 0) {
+                            std::cerr << "combine-norm-mix turn8-P1#5 inv-rounding M=" << m
+                                      << " col=" << c << " gx0=" << col[0] << " gx1=" << col[1]
+                                      << " (expected 0.1259765625)\n";
                             ++failed;
                             break;
                         }

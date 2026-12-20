@@ -822,6 +822,90 @@ int run_v100_qpn_adversarial() {
             }
         }
     }
+
+    // Turn 8 P1 #6: GDN convolution fallback BF16 overflow midpoint preservation on both output
+    // and published conv_record (x=[2^127, 2^127, -2^119, -2^70], unit Q0 weights & tap 3 -> 0x7f7f).
+    {
+        auto packed_m =
+            quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, 12288, kHidden, 9127U);
+        std::fill(packed_m.payload.begin(), packed_m.payload.end(), 0);
+        for (int r = 0; r < 12288; ++r) {
+            quantized_weight::detail::store_u16_le(
+                packed_m.payload, packed_m.scale_plane_offset + 2 * r, f32_to_bf16(1.0F));
+        }
+        for (int k = 0; k < 4; ++k) packed_m.payload[k] = 0x38u; // +1
+        DevicePackedWeight w_m(std::move(packed_m), /*volta_packed=*/true);
+        const ops::ProjectionWeights proj_m = ops::SingleProjectionWeight{
+            w_m.view(), ops::LinearPolicy::A16Only};
+        for (int batch : {1, 2}) {
+            constexpr int width = 4;
+            const int columns   = width * batch;
+            std::vector<float> x_host(std::size_t(columns) * kHidden, 0.0F);
+            for (int b = 0; b < batch; ++b) {
+                const std::size_t base = std::size_t(b * width + 0) * kHidden;
+                x_host[base + 0]       = std::ldexp(1.0F, 127);
+                x_host[base + 1]       = std::ldexp(1.0F, 127);
+                x_host[base + 2]       = -std::ldexp(1.0F, 119);
+                x_host[base + 3]       = -std::ldexp(1.0F, 70);
+            }
+            std::vector<std::uint16_t> conv_bits(std::size_t(kChannels) * 4, f32_to_bf16(0.0F));
+            conv_bits[3 * kChannels + 0] = f32_to_bf16(1.0F);
+            std::vector<std::uint16_t> state_bits(std::size_t(kChannels) * 3 * 4, 0u);
+            std::vector<std::int32_t> valid_host(batch, width);
+
+            auto dx     = to_device_bf16(x_host);
+            auto dconv  = to_device(conv_bits);
+            auto dstate = to_device(state_bits);
+            auto dvalid = to_device(valid_host);
+            const Tensor x_t(dx.span(), DType::BF16, {kHidden, width, batch});
+            const Tensor conv_t(dconv.span(), DType::BF16, {kChannels, 4});
+            const Tensor hist_t(dstate.span(), DType::BF16, {kChannels, 3, 4});
+            RecordStateFixture history(hist_t, 2);
+            std::vector<int> slots(batch, 0);
+            for (int b = 0; b < batch; ++b) slots[b] = b;
+            auto offsets = history.record_offsets(slots);
+            auto doff    = to_device(offsets);
+            const Tensor init_t(doff.span(), DType::I64, {batch});
+            const Tensor valid_t(dvalid.span(), DType::I32, {batch});
+            GuardedBf16Tensor query(kQkRows, columns), key(kQkRows, columns);
+            GuardedBf16Tensor value(kValueRows, columns), z(kValueRows, columns);
+            GuardedBf16Tensor record(kChannels, columns);
+            auto conv_record = record.tensor().view({kChannels, width, batch});
+            const ops::GdnConvOutputs outs{query.tensor().view({kQkRows, width, batch}),
+                                           key.tensor().view({kQkRows, width, batch}),
+                                           value.tensor().view({kValueRows, width, batch}),
+                                           z.tensor().view({kValueRows, width, batch})};
+            gdn_control::Fixture ctrl(gdn_control::Profile{32, kHidden}, gdn_control::Case{columns},
+                                      false);
+            std::fill(ctrl.weights.a.begin(), ctrl.weights.a.end(), 0.0F);
+            std::fill(ctrl.weights.b.begin(), ctrl.weights.b.end(), 0.0F);
+            ctrl.weights.upload();
+            std::fill(ctrl.a_log.begin(), ctrl.a_log.end(), 0.0F);
+            std::fill(ctrl.dt_bias.begin(), ctrl.dt_bias.end(), 0.0F);
+            ctrl.upload();
+
+            DeviceBuffer empty_buf(context.device(), 256);
+            MemoryArena zero_workspace(empty_buf.span().subspan(0, 0));
+            ops::gdn_input_proj_conv_control(
+                x_t, proj_m, conv_t, history.view(init_t), conv_record, valid_t, outs,
+                {ctrl.weights.prepared, ctrl.a_log_tensor, ctrl.dt_bias_tensor, ctrl.outputs},
+                zero_workspace, execution);
+            cuda_synchronize();
+
+            const auto qb = query.bits();
+            const auto rb = record.bits();
+            for (int b = 0; b < batch; ++b) {
+                const std::uint16_t got_q = qb[std::size_t(b * width) * kQkRows + 0];
+                const std::uint16_t got_r = rb[std::size_t(b * width) * kChannels + 0];
+                if (got_q != 0x7f7fu || got_r != 0x7f7fu) {
+                    std::cerr << "v100 qpn turn8-P1#6 conv-midpoint batch=" << batch << " b=" << b
+                              << " got_q=0x" << std::hex << got_q << " got_r=0x" << got_r
+                              << " expected=0x7f7f" << std::dec << "\n";
+                    ++failures;
+                }
+            }
+        }
+    }
     return failures;
 }
 #endif

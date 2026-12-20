@@ -226,8 +226,63 @@ __device__ __forceinline__ double volta_silu_f64(double x) {
     return (x * e) / (1.0 + e);
 }
 
+__device__ __forceinline__ void volta_silu_dd(double x_hi, double x_lo, double& u_hi,
+                                              double& u_lo) {
+    if (isfinite(x_hi) && isfinite(x_lo)) {
+        const double s = x_hi + x_lo;
+        if (isfinite(s)) {
+            x_lo = x_lo - (s - x_hi);
+            x_hi = s;
+        }
+    }
+    if (!isfinite(x_hi)) {
+        u_hi = isnan(x_hi) ? x_hi : (x_hi > 0.0 ? x_hi : 0.0);
+        u_lo = 0.0;
+        return;
+    }
+    if (x_hi > 40.0) {
+        u_hi = x_hi;
+        u_lo = x_lo;
+        if (x_hi < 745.0) {
+            const double e    = exp(-x_hi);
+            const double corr = -x_hi * (e / (1.0 + e));
+            if (corr != 0.0) volta_dd_add(u_hi, u_lo, corr);
+        }
+        return;
+    }
+    if (x_hi < -40.0) {
+        if (x_hi > -745.0) {
+            const double e = exp(x_hi);
+            u_hi           = (x_hi * e) / (1.0 + e);
+            u_lo           = (u_hi != 0.0 && x_lo != 0.0) ? (u_hi * (1.0 + 1.0 / x_hi) * x_lo) : 0.0;
+        } else {
+            u_hi = 0.0;
+            u_lo = 0.0;
+        }
+        return;
+    }
+    const double sg = (x_hi >= 0.0) ? (1.0 / (1.0 + exp(-x_hi))) : (exp(x_hi) / (1.0 + exp(x_hi)));
+    const double qg = (x_hi >= 0.0) ? (exp(-x_hi) / (1.0 + exp(-x_hi))) : (1.0 / (1.0 + exp(x_hi)));
+    const double p0 = x_hi * sg;
+    const double p1 = fma(x_hi, sg, -p0) + (sg * (1.0 + x_hi * qg)) * x_lo;
+    const double s  = p0 + p1;
+    u_hi            = s;
+    u_lo            = isfinite(s) ? (p1 - (s - p0)) : 0.0;
+}
+
+__device__ __forceinline__ float volta_swiglu_dd_to_f32(double g_hi, double g_lo, double u_hi,
+                                                        double u_lo) {
+    double sg_hi = 0.0, sg_lo = 0.0;
+    volta_silu_dd(g_hi, g_lo, sg_hi, sg_lo);
+    if (!isfinite(sg_hi) || !isfinite(u_hi)) return volta_f64_to_f32_ro(sg_hi * u_hi);
+    const double p0 = sg_hi * u_hi;
+    if (!isfinite(p0)) return static_cast<float>(p0);
+    const double p1 = fma(sg_hi, u_hi, -p0) + sg_hi * u_lo + sg_lo * u_hi;
+    return volta_dd_to_f32_ro(p0, p1);
+}
+
 __device__ __forceinline__ float volta_swiglu_f64_to_f32(double g, double u) {
-    return volta_f64_to_f32_ro(volta_silu_f64(g) * u);
+    return volta_swiglu_dd_to_f32(g, 0.0, u, 0.0);
 }
 
 template <class Output, class Epilogue>
@@ -1132,6 +1187,29 @@ __device__ __forceinline__ float volta_fallback_dot_f64(Operands p, int row, int
     return volta_dd_to_f32_ro(hi, lo);
 }
 
+template <class Operands>
+__device__ __forceinline__ float volta_fallback_swiglu_f64(Operands p, int g_row, int u_row,
+                                                           int token) {
+    double g_hi = 0.0, g_lo = 0.0, g_err = 0.0;
+    double u_hi = 0.0, u_lo = 0.0, u_err = 0.0;
+    volta_fallback_dot_dd_f64(p, g_row, token, 0.0, g_hi, g_lo, &g_err, false);
+    volta_fallback_dot_dd_f64(p, u_row, token, 0.0, u_hi, u_lo, &u_err, false);
+    constexpr double kBf16OvfMid = 0x1.ffp+127; // exact 2^128 - 2^119 (0x7f7f8000)
+    const double sg              = volta_silu_f64(g_hi);
+    const double y_est           = sg * u_hi;
+    const double p_err =
+        2.0 * g_err * fabs(u_hi) + fabs(sg) * u_err + 2.0 * g_err * u_err + 1.0e-12 * fabs(y_est);
+    const bool crosses_ovf =
+        (g_err > 0.0 || u_err > 0.0) &&
+        (!isfinite(y_est) || !isfinite(p_err) ||
+         (fabs(y_est) + 2.0 * p_err >= kBf16OvfMid && fabs(y_est) - 2.0 * p_err <= kBf16OvfMid));
+    if (__builtin_expect(crosses_ovf, false)) {
+        if (g_err > 0.0) volta_fallback_dot_dd_f64(p, g_row, token, 0.0, g_hi, g_lo, nullptr, true);
+        if (u_err > 0.0) volta_fallback_dot_dd_f64(p, u_row, token, 0.0, u_hi, u_lo, nullptr, true);
+    }
+    return volta_swiglu_dd_to_f32(g_hi, g_lo, u_hi, u_lo);
+}
+
 // Coalesced warp-cooperative exact FP64 double-double fallback reading predecoded row-major FP16
 // weights (exact bit-for-bit representation of all FP8 E4M3 and NVFP4 E2M1*E4M3 weights, including
 // NaNs). Pass 1 is 100% branchless pure FP64; exact non-finite & 32-bin Knuth TwoSum runs on
@@ -1139,52 +1217,55 @@ __device__ __forceinline__ float volta_fallback_dot_f64(Operands p, int row, int
 template <class Operands>
 __device__ __forceinline__ void volta_fallback_dot_predecoded_dd_f64(
     Operands p, const half* __restrict__ weights, int row, int token, double extra_add,
-    double& out_hi, double& out_lo) {
+    double& out_hi, double& out_lo, double* out_err = nullptr, bool force_binned = false) {
     const int lane           = threadIdx.x & 31;
     const std::int64_t tbase = std::int64_t(token) * p.k;
     const std::int64_t wbase = std::int64_t(row) * p.k;
     const int vecs           = p.k >> 3;
-    double sum               = 0.0;
-    double abs_sum           = 0.0;
     const auto* x_u4         = reinterpret_cast<const uint4*>(p.x + tbase);
     const auto* w_u4         = reinterpret_cast<const uint4*>(weights + wbase);
+    const double wf          = static_cast<double>(volta_weight_factor(p, row));
+    if (!force_binned) {
+        double sum     = 0.0;
+        double abs_sum = 0.0;
 #pragma unroll 1
-    for (int v = lane; v < vecs; v += 32) {
-        const uint4 xv = __ldg(x_u4 + v);
-        const uint4 wv = __ldg(w_u4 + v);
-        const unsigned xw[4]{xv.x, xv.y, xv.z, xv.w};
-        const half2* wh = reinterpret_cast<const half2*>(&wv);
+        for (int v = lane; v < vecs; v += 32) {
+            const uint4 xv = __ldg(x_u4 + v);
+            const uint4 wv = __ldg(w_u4 + v);
+            const unsigned xw[4]{xv.x, xv.y, xv.z, xv.w};
+            const half2* wh = reinterpret_cast<const half2*>(&wv);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float2 a  = common::bf16x2_bits_to_float2(xw[i]);
-            const float2 w  = __half22float2(wh[i]);
-            const double p0 = double(a.x) * double(w.x);
-            const double p1 = double(a.y) * double(w.y);
-            sum += p0 + p1;
-            abs_sum += fabs(p0) + fabs(p1);
+            for (int i = 0; i < 4; ++i) {
+                const float2 a  = common::bf16x2_bits_to_float2(xw[i]);
+                const float2 w  = __half22float2(wh[i]);
+                const double p0 = double(a.x) * double(w.x);
+                const double p1 = double(a.y) * double(w.y);
+                sum += p0 + p1;
+                abs_sum += fabs(p0) + fabs(p1);
+            }
         }
-    }
-    const double wf       = static_cast<double>(volta_weight_factor(p, row));
-    const double tot_sum  = volta_warp_reduce_sum_f64(sum);
-    const double tot_abs  = volta_warp_reduce_sum_f64(abs_sum);
-    const double scaled_s = tot_sum * wf;
-    const double scaled_a = tot_abs * fabs(wf);
-    const double final_s  = scaled_s + extra_add;
-    const double final_a  = scaled_a + fabs(extra_add);
-    constexpr double kBf16OvfMid = 0x1.ffp+127; // exact 2^128 - 2^119 (0x7f7f8000)
-    const double f_err           = final_a * (static_cast<double>(p.k + 2) * 1.15e-16);
-    const bool crosses_ovf =
-        (fabs(final_s) + 2.0 * f_err >= kBf16OvfMid) &&
-        (fabs(final_s) - 2.0 * f_err <= kBf16OvfMid);
-    if (__builtin_expect(
-            isfinite(scaled_s) && isfinite(scaled_a) && isfinite(final_s) && isfinite(final_a) &&
-                !crosses_ovf &&
-                (final_a == 0.0 ||
-                 final_a * (static_cast<double>(p.k + 2) * 1.12e-11) <= fabs(final_s)),
-            true)) {
-        out_hi = final_s;
-        out_lo = 0.0;
-        return;
+        const double tot_sum         = volta_warp_reduce_sum_f64(sum);
+        const double tot_abs         = volta_warp_reduce_sum_f64(abs_sum);
+        const double scaled_s        = tot_sum * wf;
+        const double scaled_a        = tot_abs * fabs(wf);
+        const double final_s         = scaled_s + extra_add;
+        const double final_a         = scaled_a + fabs(extra_add);
+        constexpr double kBf16OvfMid = 0x1.ffp+127; // exact 2^128 - 2^119 (0x7f7f8000)
+        const double f_err           = final_a * (static_cast<double>(p.k + 2) * 1.15e-16);
+        const bool crosses_ovf =
+            (fabs(final_s) + 2.0 * f_err >= kBf16OvfMid) &&
+            (fabs(final_s) - 2.0 * f_err <= kBf16OvfMid);
+        if (__builtin_expect(
+                isfinite(scaled_s) && isfinite(scaled_a) && isfinite(final_s) &&
+                    isfinite(final_a) && !crosses_ovf &&
+                    (final_a == 0.0 ||
+                     final_a * (static_cast<double>(p.k + 2) * 1.12e-11) <= fabs(final_s)),
+                true)) {
+            out_hi = final_s;
+            out_lo = 0.0;
+            if (out_err) *out_err = f_err;
+            return;
+        }
     }
     unsigned lane_bins = 0u;
     unsigned nf_flags  = 0u;
@@ -1279,10 +1360,39 @@ __device__ __forceinline__ void volta_fallback_dot_predecoded_dd_f64(
         if (!extra_folded) volta_dd_add(hi, lo, extra_add);
         out_hi = hi;
         out_lo = lo;
+        if (out_err) *out_err = 0.0;
         return;
     }
     out_hi = (hi + lo) * wf + extra_add;
     out_lo = 0.0;
+    if (out_err) *out_err = 0.0;
+}
+
+template <class Operands>
+__device__ __forceinline__ float volta_fallback_swiglu_predecoded_f64(
+    Operands p, const half* __restrict__ weights, int g_row, int u_row, int token) {
+    double g_hi = 0.0, g_lo = 0.0, g_err = 0.0;
+    double u_hi = 0.0, u_lo = 0.0, u_err = 0.0;
+    volta_fallback_dot_predecoded_dd_f64(p, weights, g_row, token, 0.0, g_hi, g_lo, &g_err, false);
+    volta_fallback_dot_predecoded_dd_f64(p, weights, u_row, token, 0.0, u_hi, u_lo, &u_err, false);
+    constexpr double kBf16OvfMid = 0x1.ffp+127; // exact 2^128 - 2^119 (0x7f7f8000)
+    const double sg              = volta_silu_f64(g_hi);
+    const double y_est           = sg * u_hi;
+    const double p_err =
+        2.0 * g_err * fabs(u_hi) + fabs(sg) * u_err + 2.0 * g_err * u_err + 1.0e-12 * fabs(y_est);
+    const bool crosses_ovf =
+        (g_err > 0.0 || u_err > 0.0) &&
+        (!isfinite(y_est) || !isfinite(p_err) ||
+         (fabs(y_est) + 2.0 * p_err >= kBf16OvfMid && fabs(y_est) - 2.0 * p_err <= kBf16OvfMid));
+    if (__builtin_expect(crosses_ovf, false)) {
+        if (g_err > 0.0)
+            volta_fallback_dot_predecoded_dd_f64(p, weights, g_row, token, 0.0, g_hi, g_lo,
+                                                 nullptr, true);
+        if (u_err > 0.0)
+            volta_fallback_dot_predecoded_dd_f64(p, weights, u_row, token, 0.0, u_hi, u_lo,
+                                                 nullptr, true);
+    }
+    return volta_swiglu_dd_to_f32(g_hi, g_lo, u_hi, u_lo);
 }
 
 template <class Operands>

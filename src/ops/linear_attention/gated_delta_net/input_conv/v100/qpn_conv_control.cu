@@ -280,10 +280,11 @@ __device__ __forceinline__ float gdn_eval_ctrl_warp_f64(const __nv_bfloat16* __r
 // (a[src_t,k]*fp8[row,k])*(w_tap*256*row_scale) (exact <=28-bit FP64 terms, never overflowing or
 // underflowing FP64) in unified exponent bins so arbitrary >106-bit cross-tap cancellation stays exact.
 template <class Publish>
-__device__ __forceinline__ double gdn_exact_conv_binned_f64(VoltaPackedFp8 p_loc,
-                                                            const GdnConvEpilogue<Publish>& conv,
-                                                            int b_row, int fb_row, int lb_tok0,
-                                                            int t) {
+__device__ __forceinline__ void gdn_exact_conv_binned_dd_f64(VoltaPackedFp8 p_loc,
+                                                             const GdnConvEpilogue<Publish>& conv,
+                                                             int b_row, int fb_row, int lb_tok0,
+                                                             int t, double& out_hi,
+                                                             double& out_lo) {
     const int lane           = threadIdx.x & 31;
     const int groups         = p_loc.k >> 4;
     const double wf256       = static_cast<double>(volta_weight_factor(p_loc, fb_row)) * 256.0;
@@ -343,13 +344,21 @@ __device__ __forceinline__ double gdn_exact_conv_binned_f64(VoltaPackedFp8 p_loc
     }
     nf_flags = volta_warp_or_u32(nf_flags);
     if (nf_flags != 0u) {
-        if ((nf_flags & 1u) != 0u || nf_flags == 6u)
-            return __longlong_as_double(0x7ff8000000000000ULL);
-        return (nf_flags & 2u) != 0u ? __longlong_as_double(0x7ff0000000000000ULL)
-                                     : __longlong_as_double(0xfff0000000000000ULL);
+        out_lo = 0.0;
+        if ((nf_flags & 1u) != 0u || nf_flags == 6u) {
+            out_hi = __longlong_as_double(0x7ff8000000000000ULL);
+            return;
+        }
+        out_hi = (nf_flags & 2u) != 0u ? __longlong_as_double(0x7ff0000000000000ULL)
+                                       : __longlong_as_double(0xfff0000000000000ULL);
+        return;
     }
     unsigned used_bins = volta_warp_or_u32(lane_bins);
-    if (used_bins == 0u) return 0.0;
+    if (used_bins == 0u) {
+        out_hi = 0.0;
+        out_lo = 0.0;
+        return;
+    }
     double hi = 0.0, lo = 0.0;
 #pragma unroll 1
     while (used_bins != 0u) {
@@ -406,7 +415,8 @@ __device__ __forceinline__ double gdn_exact_conv_binned_f64(VoltaPackedFp8 p_loc
         if (bhi != 0.0) volta_dd_add(hi, lo, bhi);
         if (blo != 0.0) volta_dd_add(hi, lo, blo);
     }
-    return hi + lo;
+    out_hi = hi;
+    out_lo = lo;
 }
 
 template <int Tokens, class Publish>
@@ -516,11 +526,21 @@ __device__ __forceinline__ void gdn_store_conv_f64(VoltaPackedFp8 p_loc,
                     }
                 }
                 const double cv = chi + clo;
-                s_scratch[20]   = cv;
+                s_scratch[20]   = chi;
+                s_scratch[21]   = clo;
 
+                constexpr double kBf16OvfMid = 0x1.ffp+127; // exact 2^128 - 2^119 (0x7f7f8000)
+                const bool conv_crosses_ovf =
+                    (conv_err > 0.0) &&
+                    (fabs(cv) + 2.0 * conv_err >= kBf16OvfMid &&
+                     fabs(cv) - 2.0 * conv_err <= kBf16OvfMid);
+                const bool proj_crosses_ovf =
+                    (p_err > 0.0) &&
+                    (fabs(p_hi) + 2.0 * p_err >= kBf16OvfMid &&
+                     fabs(p_hi) - 2.0 * p_err <= kBf16OvfMid);
                 bool exact_ok = (conv_err == 0.0 && p_err == 0.0);
-                if (!exact_ok && isfinite(cv) && isfinite(conv_err) && isfinite(p_hi) &&
-                    isfinite(p_err)) {
+                if (!exact_ok && !conv_crosses_ovf && !proj_crosses_ovf && isfinite(cv) &&
+                    isfinite(conv_err) && isfinite(p_hi) && isfinite(p_err)) {
                     const double c_lo = cv - 1.01 * conv_err;
                     const double c_hi = cv + 1.01 * conv_err;
                     const double s_lo = volta_silu_f64(c_lo);
@@ -544,26 +564,27 @@ __device__ __forceinline__ void gdn_store_conv_f64(VoltaPackedFp8 p_loc,
             if (__builtin_expect(__shfl_sync(0xffffffffu, done, 0) == 0, false)) {
                 double bh = 0.0, bl = 0.0, be = 0.0;
                 volta_fallback_dot_dd_f64(p_loc, fb_row, lb_tok0 + t, 0.0, bh, bl, &be, true);
-                const double cv_exact =
-                    gdn_exact_conv_binned_f64(p_loc, conv, b_row, fb_row, lb_tok0, t);
+                double cv_hi = 0.0, cv_lo = 0.0;
+                gdn_exact_conv_binned_dd_f64(p_loc, conv, b_row, fb_row, lb_tok0, t, cv_hi, cv_lo);
                 if (lane == 0) {
                     s_scratch[17] = bh;
                     s_scratch[18] = bl;
                     s_scratch[19] = 0.0;
-                    s_scratch[20] = cv_exact;
+                    s_scratch[20] = cv_hi;
+                    s_scratch[21] = cv_lo;
                 }
             }
         }
         if (lane == 0) {
-            const double p_hi          = s_scratch[17];
-            const double p_lo          = s_scratch[18];
-            const double p_err         = s_scratch[19];
-            const double silu_d        = volta_silu_f64(s_scratch[20]);
-            *destination.at(first + t) = common::bf16_rn(volta_f64_to_f32_ro(silu_d));
-            conv.publish.publish(t, b_row, fb_row,
-                                 volta_f64_to_f32_ro(s_scratch[2] + s_scratch[3]),
-                                 volta_f64_to_f32_ro(s_scratch[4] + s_scratch[5]),
-                                 volta_f64_to_f32_ro(p_hi + p_lo));
+            const double p_hi  = s_scratch[17];
+            const double p_lo  = s_scratch[18];
+            const double p_err = s_scratch[19];
+            double s_hi = 0.0, s_lo = 0.0;
+            volta_silu_dd(s_scratch[20], s_scratch[21], s_hi, s_lo);
+            *destination.at(first + t) = common::bf16_rn(volta_dd_to_f32_ro(s_hi, s_lo));
+            conv.publish.publish(t, b_row, fb_row, volta_dd_to_f32_ro(s_scratch[2], s_scratch[3]),
+                                 volta_dd_to_f32_ro(s_scratch[4], s_scratch[5]),
+                                 volta_dd_to_f32_ro(p_hi, p_lo));
             if constexpr (Tokens > 1) {
                 s_scratch[0]  = s_scratch[2];
                 s_scratch[1]  = s_scratch[3];

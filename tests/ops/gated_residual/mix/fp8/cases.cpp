@@ -1066,8 +1066,9 @@ void add_fp8_mix_cases(OpSuite& suite) {
                         w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
                     };
                     auto check_feature0 = [&](const char* label, f::Weights& w,
-                                              const std::vector<float>& vals, double expected,
-                                              double rel_tol) {
+                                              const std::vector<float>& vals, double expected) {
+                        std::vector<double> ref_col(std::size_t(width), 0.0);
+                        ref_col[0] = expected;
                         for (int m : {1, 2, 4, 16, 33, 1025}) {
                             f::Fixture fixture(w, m, true, A16Only);
                             fixture.upload(vals, e.stream());
@@ -1076,12 +1077,14 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             const auto actual =
                                 from_device_bf16(fixture.x.data, std::size_t(width) * m);
                             for (int c = 0; c < m; ++c) {
-                                const float got = actual[std::size_t(c) * width + 0];
-                                if (!std::isfinite(got) ||
-                                    std::fabs(got - float(expected)) >
-                                        std::fabs(float(expected)) * float(rel_tol)) {
+                                const auto col = std::span(actual).subspan(std::size_t(c) * width,
+                                                                           width);
+                                if (verify_reduction(std::string("HC ") + label + " M=" +
+                                                         std::to_string(m) + " col=" +
+                                                         std::to_string(c),
+                                                     col, ref_col, kMixOutput) != 0) {
                                     std::cerr << "HC " << label << " M=" << m << " col=" << c
-                                              << " got=" << got << " expected=" << expected
+                                              << " got=" << col[0] << " expected=" << expected
                                               << "\n";
                                     ++failed;
                                     break;
@@ -1111,7 +1114,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             vals[std::size_t(tok) * w.total + 1] = std::ldexp(1.F, -60);
                         }
                         const double exp_v = 0.25 / (1.0 + std::exp(-1.0)); // 0.182764645
-                        check_feature0("turn7-P1#2 down-dd-rank-diff", w, vals, exp_v, 0.02);
+                        check_feature0("turn7-P1#2 down-dd-rank-diff", w, vals, exp_v);
                     }
 
                     // Turn 7 P1 #3: up-dot DD logit difference (1 + 2^-60 vs 1 -> 0.786447733).
@@ -1144,7 +1147,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                         const double p1 = 1.0 / (1.0 + std::exp(-1.0));
                         const double exp_v =
                             std::ldexp(1.0, 62) * p1 * (1.0 - p1) * std::ldexp(1.0, -60);
-                        check_feature0("turn7-P1#3 up-dd-logit-diff", w, vals, exp_v, 0.02);
+                        check_feature0("turn7-P1#3 up-dd-logit-diff", w, vals, exp_v);
                     }
 
                     // Turn 7 P1 #4a: 3-stream cubic cancellation (g=[2^-30, 2^-29, 0] -> 0.03125).
@@ -1170,7 +1173,7 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             vals[std::size_t(tok) * w.total + width]     = -std::ldexp(1.F, 90);
                             vals[std::size_t(tok) * w.total + 2 * width] = -std::ldexp(1.F, 90);
                         }
-                        check_feature0("turn7-P1#4a cubic-3stream", w, vals, 0.03125, 0.02);
+                        check_feature0("turn7-P1#4a cubic-3stream", w, vals, 0.03125);
                     }
 
                     // Turn 7 P1 #4b: 4-stream 5th-order cancellation (1, g, g^3 all cancel -> 0.0625).
@@ -1198,7 +1201,88 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             vals[std::size_t(tok) * w.total + 2 * width] = -4.F * std::ldexp(1.F, 100);
                             vals[std::size_t(tok) * w.total + 3 * width] = 1.F * std::ldexp(1.F, 100);
                         }
-                        check_feature0("turn7-P1#4b quintic-4stream", w, vals, 0.0625, 0.02);
+                        check_feature0("turn7-P1#4b quintic-4stream", w, vals, 0.0625);
+                    }
+
+                    // Turn 8 P1 #1: huge saturated DD logit (g_hi=2^140, g_lo=2^70 -> 0.25, NOT NaN).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[0]                        = 0x48u; // rank 0: +4
+                        w.down.payload[std::size_t(w.total) + 0] = 0x48u; // rank 1: +4
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, 80)));
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2,
+                            f32_to_bf16(std::ldexp(1.F, 10)));
+                        w.up.payload[0] = 0x38u; // +1
+                        w.up.payload[1] = 0x38u; // +1
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, 60)));
+                        upload_w(w);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok)
+                            vals[std::size_t(tok) * w.total + 0] = 1.F;
+                        check_feature0("turn8-P1#1 saturated-dd-no-nan", w, vals, 0.25);
+                    }
+
+                    // Turn 8 P1 #2: near-zero SiLU quadratic term (SiLU(2^-60) + SiLU(-2^-60) = 2^-121).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[0]                        = 0x48u; // rank 0: +4
+                        w.down.payload[std::size_t(w.total) + 0] = 0xc8u; // rank 1: -4
+                        for (int r : {0, 1}) {
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * r,
+                                f32_to_bf16(std::ldexp(1.F, -60)));
+                        }
+                        w.up.payload[0] = 0x38u; // +1
+                        w.up.payload[1] = 0x38u; // +1
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, 121)));
+                        upload_w(w);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok)
+                            vals[std::size_t(tok) * w.total + 0] = 1.F;
+                        const double exp_v = 0.25 / (1.0 + std::exp(-1.0)); // 0.182764645
+                        check_feature0("turn8-P1#2 silu-quadratic-near0", w, vals, exp_v);
+                    }
+
+                    // Turn 8 P1 #3: adjacent FP64 g_hi logits (g0=1+2^-52, g1=1, z=+-2^54 -> 0.196612).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        set_unit_scales(w);
+                        w.down.payload[0]                        = 0x48u; // rank 0: +4
+                        w.down.payload[std::size_t(w.total) + 0] = 0x48u; // rank 1: +4
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, 8)));
+                        quantized_weight::detail::store_u16_le(
+                            w.down.payload, w.down.scale_plane_offset + 2,
+                            f32_to_bf16(std::ldexp(1.F, -44)));
+                        w.up.payload[0]                         = 0x38u;
+                        w.up.payload[1]                         = 0x38u;
+                        w.up.payload[std::size_t(width) * rank] = 0x38u;
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 0,
+                            f32_to_bf16(std::ldexp(1.F, -62)));
+                        quantized_weight::detail::store_u16_le(
+                            w.up.payload, w.up.scale_plane_offset + 2 * width,
+                            f32_to_bf16(std::ldexp(1.F, -62)));
+                        upload_w(w);
+                        std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            vals[std::size_t(tok) * w.total + 0]     = std::ldexp(1.F, 54);
+                            vals[std::size_t(tok) * w.total + width] = -std::ldexp(1.F, 54);
+                        }
+                        const double p1 = 1.0 / (1.0 + std::exp(-1.0));
+                        const double exp_v =
+                            std::ldexp(1.0, 52) * p1 * (1.0 - p1) * std::ldexp(1.0, -52);
+                        check_feature0("turn8-P1#3 adjacent-f64-logits", w, vals, exp_v);
                     }
                     return failed;
                 },

@@ -512,6 +512,24 @@ __device__ __forceinline__ void hc_silu_dd(double x_hi, double x_lo, double& u_h
         u_lo = (u_hi != 0.0 && x_lo != 0.0) ? (u_hi * (1.0 + 1.0 / x_hi) * x_lo) : 0.0;
         return;
     }
+    if (fabs(x_hi) <= 0.5) {
+        // Exact decomposition SiLU(x) = x/2 + (x/2)*tanh(x/2) preserves the quadratic term
+        // near zero (e.g. SiLU(2^-60) + SiLU(-2^-60) = 2^-121) without scalar sigmoid loss.
+        const double hx = 0.5 * x_hi;
+        const double th =
+            (fabs(hx) < 1.0e-7) ? (hx * (1.0 - (1.0 / 3.0) * hx * hx)) : tanh(hx);
+        u_hi            = hx;
+        u_lo            = 0.5 * x_lo;
+        const double q0 = hx * th;
+        const double q1 = fma(hx, th, -q0);
+        if (q0 != 0.0) hc_dd_add(u_hi, u_lo, q0);
+        if (q1 != 0.0) hc_dd_add(u_hi, u_lo, q1);
+        if (x_lo != 0.0) {
+            const double d_corr = (0.5 * th + 0.5 * hx * (1.0 - th * th)) * x_lo;
+            if (d_corr != 0.0) hc_dd_add(u_hi, u_lo, d_corr);
+        }
+        return;
+    }
     const double sg = hc_sigmoid_f64(x_hi);
     const double qg = hc_sigmoid_f64(-x_hi);
     const double p0 = x_hi * sg;
@@ -643,6 +661,24 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
         if (q2 != 0.0) hc_dd_add(c3s_hi, c3s_lo, q2);
     }
 
+    // Anchor positive (0.5, 745] and negative [-745, -0.5) bands by stream index (packed into a
+    // single 32-bit int to keep register pressure <= 128, STACK:0) so nearby FP64 g_hi logits
+    // cancel their shared base sigmoid identically and propagate exact Sterbenz delta via p4.
+    int anchors = 0x0000ffff; // low byte: pos_idx (0..3 or 0xff), byte 1: neg_idx (0..3 or 0xff)
+#pragma unroll 1
+    for (int s = 0; s < 4; ++s) {
+        double a       = sel(s, gh0, gh1, gh2, gh3);
+        const double d = sel(s, gl0, gl1, gl2, gl3);
+        if (isfinite(a) && isfinite(d)) {
+            const double sm = a + d;
+            if (isfinite(sm)) a = sm;
+            if ((anchors & 0xff) == 0xff && a > 0.5 && a <= 745.0)
+                anchors = (anchors & ~0xff) | s;
+            if (((anchors >> 8) & 0xff) == 0xff && a < -0.5 && a >= -745.0)
+                anchors = (anchors & ~0xff00) | (s << 8);
+        }
+    }
+
     auto visit_terms = [&](auto&& fn) {
         if (c3s_hi != 0.0) fn(c3s_hi);
         if (c3s_lo != 0.0) fn(c3s_lo);
@@ -650,27 +686,47 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
         for (int s = 0; s < 4; ++s) {
             const double zs = sel(s, z0, z1, z2, z3);
             if (zs == 0.0) continue;
-            const double a = sel(s, gh0, gh1, gh2, gh3);
-            const double d = sel(s, gl0, gl1, gl2, gl3);
+            double a = sel(s, gh0, gh1, gh2, gh3);
+            double d = sel(s, gl0, gl1, gl2, gl3);
             if (!isfinite(a) || !isfinite(d)) {
                 const double v = hc_sigmoid_f64(a) * zs;
                 if (v != 0.0) fn(v);
                 continue;
             }
+            const double sm = a + d;
+            if (isfinite(sm)) {
+                d = d - (sm - a);
+                a = sm;
+            }
             double p0 = 0.0, p1 = 0.0, p3 = 0.0;
+            double a_eval = a;
+            double d_eval = d;
             if (fabs(a) <= 0.5) {
                 const double hg = 0.5 * a;
                 p0              = 0.5;
                 p1              = 0.5 * hg;
                 p3              = (hg != 0.0) ? hc_half_tanh_rem5_f64(hg) : 0.0;
-            } else if (a > 2.0) {
-                p0 = 1.0;
-                p1 = -hc_sigmoid_f64(-a);
-            } else if (a < -2.0) {
-                p1 = hc_sigmoid_f64(a);
             } else {
-                p0 = 0.5;
-                p1 = 0.5 * tanh(0.5 * a);
+                const int idx = (a > 0.0) ? (anchors & 0xff) : ((anchors >> 8) & 0xff);
+                if (idx < 4) {
+                    const double ah     = sel(idx, gh0, gh1, gh2, gh3);
+                    const double al     = sel(idx, gl0, gl1, gl2, gl3);
+                    const double sm_a   = ah + al;
+                    const double anchor = isfinite(sm_a) ? sm_a : ah;
+                    if (fabs(a - anchor) <= 0.25) {
+                        a_eval = anchor;
+                        d_eval = (a - anchor) + d;
+                    }
+                }
+                if (a_eval > 2.0) {
+                    p0 = 1.0;
+                    p1 = -hc_sigmoid_f64(-a_eval);
+                } else if (a_eval < -2.0) {
+                    p1 = hc_sigmoid_f64(a_eval);
+                } else {
+                    p0 = 0.5;
+                    p1 = 0.5 * tanh(0.5 * a_eval);
+                }
             }
             if (p0 != 0.0) fn(p0 * zs);
             if (p1 != 0.0) {
@@ -685,12 +741,16 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
                 if (m0 != 0.0) fn(m0);
                 if (m1 != 0.0) fn(m1);
             }
-            if (d != 0.0) {
-                const double pa  = hc_sigmoid_f64(a);
-                const double qa  = hc_sigmoid_f64(-a);
-                const double em1 = (fabs(d) < 1.0e-8) ? (d * (1.0 + 0.5 * d)) : expm1(d);
-                const double p4  = (pa * qa * em1) / (1.0 + pa * em1);
-                if (p4 != 0.0) {
+            // Provably saturated logits (|a_eval| > 745) have |sigma(a+d) - sigma(a)| < 2^-1074
+            // (and guard |d_eval| <= 1.0 so expm1(d_eval) can never overflow or reach -1 -> 0/0).
+            if (d_eval != 0.0 && fabs(a_eval) <= 745.0 && fabs(d_eval) <= 1.0) {
+                const double pa  = hc_sigmoid_f64(a_eval);
+                const double qa  = hc_sigmoid_f64(-a_eval);
+                const double em1 =
+                    (fabs(d_eval) < 1.0e-8) ? (d_eval * (1.0 + 0.5 * d_eval)) : expm1(d_eval);
+                const double denom = 1.0 + pa * em1;
+                const double p4    = (denom > 0.0) ? ((pa * qa * em1) / denom) : 0.0;
+                if (isfinite(p4) && p4 != 0.0) {
                     const double m0 = p4 * zs;
                     const double m1 = fma(p4, zs, -m0);
                     if (m0 != 0.0) fn(m0);
@@ -1187,42 +1247,26 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_v100_kernel(
     const auto y    = common::load_vec<common::Bf16x8Pack>(&y_bits);
     const float j   = Unit ? 1.0f : o.injection[row];
 
-    float sum = 0.0f;
+    double sum_d = 0.0;
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
         h.pair[p]    = hc::update<Kind>(h.pair[p], y.pair[p], j);
         const auto f = __bfloat1622float2(h.pair[p]);
-        sum          = fmaf(f.x, f.x, fmaf(f.y, f.y, sum));
+        sum_d        = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sum_d));
     }
-    __shared__ float warp_sums[8];
     __shared__ double warp_sums_d[8];
-    __shared__ float inv_s;
-    const float total = common::block_reduce_sum<256>(sum, warp_sums);
+    __shared__ double inv_s;
+    sum_d = hc_group_xor_sum_f64<32>(0xffffffffu, sum_d);
+    if (lane == 0) warp_sums_d[warp] = sum_d;
+    __syncthreads();
     if (tid == 0) {
-        const bool bad =
-            !isfinite(total) || total > 1.0e34f || (o.epsilon < 1.0e-30f && total < 1.0e-30f);
-        inv_s = bad ? -1.0f : rsqrtf(total * (1.0f / float(kWidth)) + o.epsilon);
+        double tot_d = 0.0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) tot_d += warp_sums_d[w];
+        inv_s = rsqrt(tot_d * (1.0 / double(kWidth)) + double(o.epsilon));
     }
     __syncthreads();
-    if (__builtin_expect(inv_s < 0.0f, false)) {
-        double sum_d = 0.0;
-#pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const auto f = __bfloat1622float2(h.pair[p]);
-            sum_d        = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sum_d));
-        }
-        sum_d = hc_group_xor_sum_f64<32>(0xffffffffu, sum_d);
-        if (lane == 0) warp_sums_d[warp] = sum_d;
-        __syncthreads();
-        if (tid == 0) {
-            double tot_d = 0.0;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) tot_d += warp_sums_d[w];
-            inv_s = static_cast<float>(rsqrt(tot_d * (1.0 / double(kWidth)) + double(o.epsilon)));
-        }
-        __syncthreads();
-    }
-    const float inv = inv_s;
+    const double inv = inv_s;
 
     common::Bf16x8Pack norm;
 #pragma unroll
@@ -2427,7 +2471,7 @@ __global__ __launch_bounds__(128, MaxTok == 1 ? 4 : 2) void hc_fused_combine_dow
                 static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(g_tok) * kWidth;
             const auto* gain_base = static_cast<const __nv_bfloat16*>(o.weight) + warp * kWidth;
             const float j         = Unit ? 1.0f : o.injection[row];
-            float sq_sum          = 0.0f;
+            double sq_d           = 0.0;
 #pragma unroll 2
             for (int v = 0; v < 8; ++v) {
                 const int e        = (v * 32 + lane) * 8;
@@ -2439,7 +2483,7 @@ __global__ __launch_bounds__(128, MaxTok == 1 ? 4 : 2) void hc_fused_combine_dow
                 for (int p = 0; p < 4; ++p) {
                     h.pair[p]    = hc::update<Kind>(h.pair[p], y.pair[p], j);
                     const auto f = __bfloat1622float2(h.pair[p]);
-                    sq_sum       = fmaf(f.x, f.x, fmaf(f.y, f.y, sq_sum));
+                    sq_d         = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sq_d));
                 }
                 const uint4 h_u4                                      = common::load_vec<uint4>(&h);
                 *reinterpret_cast<uint4*>(&z_s[t][warp * kWidth + e]) = h_u4;
@@ -2447,28 +2491,8 @@ __global__ __launch_bounds__(128, MaxTok == 1 ? 4 : 2) void hc_fused_combine_dow
                     *reinterpret_cast<uint4*>(residual_dst + row * kWidth + e) = h_u4;
                 }
             }
-            sq_sum = __shfl_sync(0xffffffffu, common::warp_reduce_sum(sq_sum), 0);
-            float inv;
-            if (__builtin_expect(!isfinite(sq_sum) || sq_sum > 1.0e34f ||
-                                     (o.epsilon < 1.0e-30f && sq_sum < 1.0e-30f),
-                                 false)) {
-                double sq_d = 0.0;
-#pragma unroll 2
-                for (int v = 0; v < 8; ++v) {
-                    const int e      = (v * 32 + lane) * 8;
-                    const uint4 h_u4 = *reinterpret_cast<const uint4*>(&z_s[t][warp * kWidth + e]);
-                    const auto h     = common::load_vec<common::Bf16x8Pack>(&h_u4);
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        const auto f = __bfloat1622float2(h.pair[p]);
-                        sq_d = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sq_d));
-                    }
-                }
-                sq_d = hc_group_xor_sum_f64<32>(0xffffffffu, sq_d);
-                inv  = static_cast<float>(rsqrt(sq_d * (1.0 / double(kWidth)) + double(o.epsilon)));
-            } else {
-                inv = rsqrtf(sq_sum * (1.0f / float(kWidth)) + o.epsilon);
-            }
+            sq_d             = hc_group_xor_sum_f64<32>(0xffffffffu, sq_d);
+            const double inv = rsqrt(sq_d * (1.0 / double(kWidth)) + double(o.epsilon));
 #pragma unroll 2
             for (int v = 0; v < 8; ++v) {
                 const int e           = (v * 32 + lane) * 8;
@@ -3175,7 +3199,7 @@ __global__ __launch_bounds__(256, HasInject ? 2 : 4) void hc_prefill_prep_v100_k
     const __nv_bfloat16* __restrict__ w_inj, half* __restrict__ z_fp16,
     float* __restrict__ z_inv_out, std::uint8_t* __restrict__ z_fb_out,
     float* __restrict__ z_err_l1_out, float* __restrict__ z_err_max_out,
-    float* __restrict__ z_l2_out, float* __restrict__ stream_inv_out, float* __restrict__ j_out,
+    float* __restrict__ z_l2_out, double* __restrict__ stream_inv_out, float* __restrict__ j_out,
     int tok_offset) {
     constexpr hc::Form Kind = Unit ? hc::Form::AddNorm : hc::Form::CombineNorm;
     const int tok           = int(blockIdx.x);
@@ -3186,10 +3210,9 @@ __global__ __launch_bounds__(256, HasInject ? 2 : 4) void hc_prefill_prep_v100_k
     const int elem          = tid * 8;
 
     __shared__ uint4 s_z[kStreams][256];
-    __shared__ float smem[8][kStreams];
     __shared__ double smem_inj[8][kStreams];
     __shared__ float smem_inj_abs[8][kStreams];
-    __shared__ float s_inv[kStreams];
+    __shared__ double s_inv[kStreams];
     __shared__ unsigned s_wmax[8];
     __shared__ float s_el1[8];
     __shared__ float s_emax[8];
@@ -3207,62 +3230,30 @@ __global__ __launch_bounds__(256, HasInject ? 2 : 4) void hc_prefill_prep_v100_k
                 static_cast<const __nv_bfloat16*>(o.input) + row * kWidth + elem);
             auto h        = common::load_vec<common::Bf16x8Pack>(&h_bits);
             const float j = Unit ? 1.0f : o.injection[row];
-            float sq_s    = 0.0f;
+            double sq_d   = 0.0;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 h.pair[p]    = hc::update<Kind>(h.pair[p], y.pair[p], j);
                 const auto f = __bfloat1622float2(h.pair[p]);
-                sq_s         = fmaf(f.x, f.x, fmaf(f.y, f.y, sq_s));
+                sq_d         = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sq_d));
             }
             const uint4 h_u4 = common::load_vec<uint4>(&h);
             s_z[s][tid]      = h_u4;
             *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(o.residual) + row * kWidth +
                                       elem) = h_u4;
-            const float v                   = common::warp_reduce_sum(sq_s);
-            if (lane == 0) smem[warp][s] = v;
+            sq_d = hc_group_xor_sum_f64<32>(0xffffffffu, sq_d);
+            if (lane == 0) smem_inj[warp][s] = sq_d;
         }
         __syncthreads();
         if (tid < kStreams) {
-            float total = 0.0f;
+            double tot_d = 0.0;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) total += smem[w][tid];
-            const bool bad =
-                !isfinite(total) || total > 1.0e34f || (o.epsilon < 1.0e-30f && total < 1.0e-30f);
-            const float inv = bad ? -1.0f : rsqrtf(total * (1.0f / float(kWidth)) + o.epsilon);
-            s_inv[tid]      = inv;
-            if (!bad) stream_inv_out[std::int64_t(tok) * kStreams + tid] = inv;
+            for (int w = 0; w < 8; ++w) tot_d += smem_inj[w][tid];
+            const double inv = rsqrt(tot_d * (1.0 / double(kWidth)) + double(o.epsilon));
+            s_inv[tid]       = inv;
+            stream_inv_out[std::int64_t(tok) * kStreams + tid] = inv;
         }
         __syncthreads();
-        if (__builtin_expect(s_inv[0] < 0.0f || s_inv[1] < 0.0f || s_inv[2] < 0.0f ||
-                                 s_inv[3] < 0.0f,
-                             false)) {
-#pragma unroll 1
-            for (int s = 0; s < kStreams; ++s) {
-                if (s_inv[s] < 0.0f) {
-                    const uint4 h_u4 = s_z[s][tid];
-                    const auto h     = common::load_vec<common::Bf16x8Pack>(&h_u4);
-                    double sq_d      = 0.0;
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        const auto f = __bfloat1622float2(h.pair[p]);
-                        sq_d = fma(double(f.x), double(f.x), fma(double(f.y), double(f.y), sq_d));
-                    }
-                    sq_d = hc_group_xor_sum_f64<32>(0xffffffffu, sq_d);
-                    if (lane == 0) smem_inj[warp][s] = sq_d;
-                }
-            }
-            __syncthreads();
-            if (tid < kStreams && s_inv[tid] < 0.0f) {
-                double tot_d = 0.0;
-#pragma unroll
-                for (int w = 0; w < 8; ++w) tot_d += smem_inj[w][tid];
-                const float inv =
-                    static_cast<float>(rsqrt(tot_d * (1.0 / double(kWidth)) + double(o.epsilon)));
-                s_inv[tid] = inv;
-                stream_inv_out[std::int64_t(tok) * kStreams + tid] = inv;
-            }
-            __syncthreads();
-        }
     }
 
     unsigned local_max    = 0u;
@@ -3275,10 +3266,10 @@ __global__ __launch_bounds__(256, HasInject ? 2 : 4) void hc_prefill_prep_v100_k
         if constexpr (Combine) {
             const uint4 gain_bits = __ldg(reinterpret_cast<const uint4*>(
                 static_cast<const __nv_bfloat16*>(o.weight) + s * kWidth + elem));
-            const auto gain = common::load_vec<common::Bf16x8Pack>(&gain_bits);
+            const auto gain  = common::load_vec<common::Bf16x8Pack>(&gain_bits);
             const uint4 h_u4 = s_z[s][tid];
-            const auto h    = common::load_vec<common::Bf16x8Pack>(&h_u4);
-            const float inv = s_inv[s];
+            const auto h     = common::load_vec<common::Bf16x8Pack>(&h_u4);
+            const double inv = s_inv[s];
             common::Bf16x8Pack norm;
 #pragma unroll
             for (int p = 0; p < 4; ++p) norm.pair[p] = hc::normalize_pair(h.pair[p], gain.pair[p], inv);
@@ -3463,7 +3454,7 @@ __global__ __launch_bounds__(256, HasInject ? 2 : 4) void hc_prefill_prep_v100_k
 
 __device__ __forceinline__ uint4 reconstruct_z_norm_u4(const __nv_bfloat16* residual,
                                                        const __nv_bfloat16* norm_weight,
-                                                       float inv, int g_tok, int s, int elem) {
+                                                       double inv, int g_tok, int s, int elem) {
     const std::int64_t row = std::int64_t(g_tok) * kStreams + s;
     const uint4 h_bits     = __ldg(reinterpret_cast<const uint4*>(residual + row * kWidth + elem));
     const uint4 g_bits     = __ldg(reinterpret_cast<const uint4*>(norm_weight + s * kWidth + elem));
@@ -3482,7 +3473,7 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
     const float* __restrict__ max_w_up_l2, const float* __restrict__ z_inv,
     const std::uint8_t* __restrict__ z_fb, const float* __restrict__ z_err_l1,
     const __nv_bfloat16* __restrict__ z_bf16, const __nv_bfloat16* __restrict__ residual,
-    const __nv_bfloat16* __restrict__ norm_weight, const float* __restrict__ stream_inv,
+    const __nv_bfloat16* __restrict__ norm_weight, const double* __restrict__ stream_inv,
     const std::uint8_t* __restrict__ dn_codes, const __nv_bfloat16* __restrict__ dn_scales,
     double* __restrict__ out_u_f64, half* __restrict__ out_u_fp16,
     half* __restrict__ out_u_lo_fp16, float* __restrict__ u_inv_out,
@@ -3554,7 +3545,7 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
                     [residual, norm_weight, stream_inv, tok, g_tok](int k, uint4& a0, uint4& a1) {
                         const int s     = k / kWidth;
                         const int d     = k - s * kWidth;
-                        const float inv = stream_inv[std::int64_t(tok) * kStreams + s];
+                        const double inv = stream_inv[std::int64_t(tok) * kStreams + s];
                         a0 = reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d);
                         a1 = reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d + 8);
                     });
@@ -3692,7 +3683,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
     const std::uint8_t* __restrict__ z_fb, const float* __restrict__ z_err_max,
     const double* __restrict__ u_f64, const __nv_bfloat16* __restrict__ z_bf16,
     const __nv_bfloat16* __restrict__ residual, const __nv_bfloat16* __restrict__ norm_weight,
-    const float* __restrict__ stream_inv, const std::uint8_t* __restrict__ dn_codes,
+    const double* __restrict__ stream_inv, const std::uint8_t* __restrict__ dn_codes,
     const __nv_bfloat16* __restrict__ dn_scales, const std::uint8_t* __restrict__ up_codes,
     const __nv_bfloat16* __restrict__ up_scales, __nv_bfloat16* __restrict__ out_x, int n,
     int tok_offset) {
@@ -3731,7 +3722,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
                                                                         uint4& a1) {
                             const int s     = k / kWidth;
                             const int d     = k - s * kWidth;
-                            const float inv = stream_inv[std::int64_t(tok) * kStreams + s];
+                            const double inv = stream_inv[std::int64_t(tok) * kStreams + s];
                             a0 = reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d);
                             a1 = reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d + 8);
                         },
@@ -3765,7 +3756,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
                     float zv_f;
                     if constexpr (FusedFallback) {
                         const std::int64_t row = std::int64_t(g_tok) * kStreams + s;
-                        const float inv        = stream_inv[std::int64_t(tok) * kStreams + s];
+                        const double inv       = stream_inv[std::int64_t(tok) * kStreams + s];
                         zv_f = __bfloat162float(
                             hc::normalize_scalar(residual[row * kWidth + d], norm_weight[w_r], inv));
                     } else {
@@ -3980,7 +3971,7 @@ struct V100PrefillChunk {
     float* z_err_l1;
     float* z_err_max;
     float* z_l2;
-    float* stream_inv;
+    double* stream_inv;
     double* u_f64;
     half* u_fp16;
     half* u_lo_fp16;
@@ -4016,7 +4007,8 @@ V100PrefillChunk allocate_prefill_chunk(Arena& arena, int n, bool fused) {
     c.z_err_max = static_cast<float*>(arena.alloc(DType::FP32, {n}, 256).data);
     c.z_l2      = static_cast<float*>(arena.alloc(DType::FP32, {n}, 256).data);
     if (fused) {
-        c.stream_inv = static_cast<float*>(arena.alloc(DType::FP32, {kStreams, n}, 256).data);
+        c.stream_inv = static_cast<double*>(
+            arena.alloc_bytes(std::size_t(n) * kStreams * sizeof(double), 256).data);
     }
     c.u_f64     = static_cast<double*>(arena.alloc_bytes(std::size_t(n) * kRank * sizeof(double), 256).data);
     c.u_fp16    = static_cast<half*>(arena.alloc(DType::FP16, {kRank, n}, 256).data);

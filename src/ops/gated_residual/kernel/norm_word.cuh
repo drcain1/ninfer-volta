@@ -25,37 +25,50 @@ __device__ __forceinline__ float norm_f64_to_f32_ro(double v) {
     return __uint_as_float(sign | 1u);
 }
 
+__device__ __forceinline__ bool norm_need_f64(float x, float y, float r) {
+    // FP32 (x * float(inv_d)) * (1.f + w) differs from FP64 by <= 2.5 FP32 ULPs on normal outputs,
+    // so +/-4 ULPs around every BF16 midpoint (low16 == 0x8000) is provably sufficient while firing
+    // 28x less often than +/-128 ULPs (<0.9% warp rate vs 22%).
+    const unsigned bits = __float_as_uint(r);
+    const unsigned mag  = bits & 0x7fffffffu;
+    const unsigned ymag = __float_as_uint(y) & 0x7fffffffu;
+    return mag >= 0x7f7e0000u || (x != 0.0f && (mag < 0x00800000u || ymag < 0x00800000u)) ||
+           (((bits - 0x7ffcu) & 0xffffu) <= 0x8u);
+}
+
 __device__ __forceinline__ __nv_bfloat16 normalize_scalar(__nv_bfloat16 value, __nv_bfloat16 gain,
-                                                          float inverse) {
-    const float x = __bfloat162float(value);
-    const float w = __bfloat162float(gain);
-    const float y = x * inverse;
-    const float r = y * (1.F + w);
-    if (__builtin_expect((x != 0.0f && fabsf(y) < 1.18e-38f) || fabsf(r) >= 3.38e38f, false)) {
-        const double rd =
-            (static_cast<double>(x) * static_cast<double>(inverse)) * (1.0 + static_cast<double>(w));
+                                                          double inv_d) {
+    const float x     = __bfloat162float(value);
+    const float w     = __bfloat162float(gain);
+    const float inv_f = static_cast<float>(inv_d);
+    const float y     = x * inv_f;
+    const float r     = y * (1.F + w);
+    if (__builtin_expect(norm_need_f64(x, y, r), false)) {
+        const double rd = (static_cast<double>(x) * inv_d) * (1.0 + static_cast<double>(w));
         return common::bf16_rn(norm_f64_to_f32_ro(rd));
     }
     return common::bf16_rn(r);
 }
 
 __device__ __forceinline__ __nv_bfloat162 normalize_pair(__nv_bfloat162 value, __nv_bfloat162 gain,
-                                                         float inverse) {
-    const auto x   = __bfloat1622float2(value);
-    const auto w   = __bfloat1622float2(gain);
-    const float y0 = x.x * inverse;
-    const float y1 = x.y * inverse;
-    const float r0 = y0 * (1.F + w.x);
-    const float r1 = y1 * (1.F + w.y);
-    if (__builtin_expect((x.x != 0.0f && fabsf(y0) < 1.18e-38f) ||
-                             (x.y != 0.0f && fabsf(y1) < 1.18e-38f) || fabsf(r0) >= 3.38e38f ||
-                             fabsf(r1) >= 3.38e38f,
-                         false)) {
-        const double inv_d = static_cast<double>(inverse);
+                                                         double inv_d) {
+    const auto x      = __bfloat1622float2(value);
+    const auto w      = __bfloat1622float2(gain);
+    const float inv_f = static_cast<float>(inv_d);
+    const float y0    = x.x * inv_f;
+    const float y1    = x.y * inv_f;
+    const float r0    = y0 * (1.F + w.x);
+    const float r1    = y1 * (1.F + w.y);
+    if (__builtin_expect(norm_need_f64(x.x, y0, r0) || norm_need_f64(x.y, y1, r1), false)) {
         const double d0 = (static_cast<double>(x.x) * inv_d) * (1.0 + static_cast<double>(w.x));
         const double d1 = (static_cast<double>(x.y) * inv_d) * (1.0 + static_cast<double>(w.y));
         return common::bf16x2_rn(norm_f64_to_f32_ro(d0), norm_f64_to_f32_ro(d1));
     }
     return common::bf16x2_rn(r0, r1);
+}
+
+__device__ __forceinline__ __nv_bfloat162 normalize_pair(__nv_bfloat162 value, __nv_bfloat162 gain,
+                                                         float inverse) {
+    return normalize_pair(value, gain, static_cast<double>(inverse));
 }
 } // namespace ninfer::ops::detail::hc

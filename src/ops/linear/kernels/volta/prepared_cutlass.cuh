@@ -247,19 +247,24 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                                         ? static_cast<double>(
                                               volta_epilogue_addend(epilogue, r, token))
                                         : 0.0;
-                double val_hi = 0.0, val_lo = 0.0;
-                volta_fallback_dot_predecoded_dd_f64(p, weights, r, token, ex_a, val_hi, val_lo);
-                if constexpr (Paired) {
-                    const double up_d =
-                        volta_fallback_dot_predecoded_f64_raw(p, weights, r + rows, token);
-                    if ((threadIdx.x & 31) == 0)
-                        volta_apply_pair_f64(epilogue, output, r, token, val_hi + val_lo, up_d);
-                } else if ((threadIdx.x & 31) == 0) {
-                    const float value = volta_dd_to_f32_ro(val_hi, val_lo);
-                    if constexpr (volta_epilogue_has_addend_v<Epilogue>)
-                        output.store(r, token, value);
-                    else
-                        output.store(r, token, epilogue.apply(r, token, value));
+                if constexpr (Paired && std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
+                    const float sv =
+                        volta_fallback_swiglu_predecoded_f64(p, weights, r, r + rows, token);
+                    if ((threadIdx.x & 31) == 0) output.store(r, token, sv);
+                } else if constexpr (Paired) {
+                    const float gv = volta_fallback_dot_predecoded_f64(p, weights, r, token, 0.0);
+                    const float uv =
+                        volta_fallback_dot_predecoded_f64(p, weights, r + rows, token, 0.0);
+                    if ((threadIdx.x & 31) == 0) epilogue.apply_pair(output, r, token, gv, uv);
+                } else {
+                    const float value =
+                        volta_fallback_dot_predecoded_f64(p, weights, r, token, ex_a);
+                    if ((threadIdx.x & 31) == 0) {
+                        if constexpr (volta_epilogue_has_addend_v<Epilogue>)
+                            output.store(r, token, value);
+                        else
+                            output.store(r, token, epilogue.apply(r, token, value));
+                    }
                 }
             }
             continue;
@@ -385,21 +390,26 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                                             ? static_cast<double>(
                                                   volta_epilogue_addend(epilogue, fb_row, token))
                                             : 0.0;
-                    double val_hi = 0.0, val_lo = 0.0;
-                    volta_fallback_dot_predecoded_dd_f64(p, weights, fb_row, token, ex_a, val_hi,
-                                                         val_lo);
-                    if constexpr (Paired) {
-                        const double up_d = volta_fallback_dot_predecoded_f64_raw(
-                            p, weights, fb_row + rows, token);
+                    if constexpr (Paired && std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
+                        const float sv = volta_fallback_swiglu_predecoded_f64(
+                            p, weights, fb_row, fb_row + rows, token);
+                        if ((threadIdx.x & 31) == 0) output.store(fb_row, token, sv);
+                    } else if constexpr (Paired) {
+                        const float gv =
+                            volta_fallback_dot_predecoded_f64(p, weights, fb_row, token, 0.0);
+                        const float uv = volta_fallback_dot_predecoded_f64(
+                            p, weights, fb_row + rows, token, 0.0);
                         if ((threadIdx.x & 31) == 0)
-                            volta_apply_pair_f64(epilogue, output, fb_row, token, val_hi + val_lo,
-                                                 up_d);
-                    } else if ((threadIdx.x & 31) == 0) {
-                        const float value = volta_dd_to_f32_ro(val_hi, val_lo);
-                        if constexpr (volta_epilogue_has_addend_v<Epilogue>)
-                            output.store(fb_row, token, value);
-                        else
-                            output.store(fb_row, token, epilogue.apply(fb_row, token, value));
+                            epilogue.apply_pair(output, fb_row, token, gv, uv);
+                    } else {
+                        const float value =
+                            volta_fallback_dot_predecoded_f64(p, weights, fb_row, token, ex_a);
+                        if ((threadIdx.x & 31) == 0) {
+                            if constexpr (volta_epilogue_has_addend_v<Epilogue>)
+                                output.store(fb_row, token, value);
+                            else
+                                output.store(fb_row, token, epilogue.apply(fb_row, token, value));
+                        }
                     }
                 }
             }
@@ -424,19 +434,24 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared,
                                     ? static_cast<double>(
                                           volta_epilogue_addend(epilogue, row, token))
                                     : 0.0;
-            double val_hi = 0.0, val_lo = 0.0;
-            volta_fallback_dot_predecoded_dd_f64(p, weights, row, token, ex_a, val_hi, val_lo);
-            if constexpr (Paired) {
-                const double up_d =
-                    volta_fallback_dot_predecoded_f64_raw(p, weights, row + rows, token);
-                if (threadIdx.x % 32 == 0)
-                    volta_apply_pair_f64(epilogue, output, row, token, val_hi + val_lo, up_d);
-            } else if (threadIdx.x % 32 == 0) {
-                const float value = volta_dd_to_f32_ro(val_hi, val_lo);
-                if constexpr (volta_epilogue_has_addend_v<Epilogue>)
-                    output.store(row, token, value);
-                else
-                    output.store(row, token, epilogue.apply(row, token, value));
+            if constexpr (Paired && std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
+                const float sv =
+                    volta_fallback_swiglu_predecoded_f64(p, weights, row, row + rows, token);
+                if (threadIdx.x % 32 == 0) output.store(row, token, sv);
+            } else if constexpr (Paired) {
+                const float gv = volta_fallback_dot_predecoded_f64(p, weights, row, token, 0.0);
+                const float uv =
+                    volta_fallback_dot_predecoded_f64(p, weights, row + rows, token, 0.0);
+                if (threadIdx.x % 32 == 0) epilogue.apply_pair(output, row, token, gv, uv);
+            } else {
+                const float value =
+                    volta_fallback_dot_predecoded_f64(p, weights, row, token, ex_a);
+                if (threadIdx.x % 32 == 0) {
+                    if constexpr (volta_epilogue_has_addend_v<Epilogue>)
+                        output.store(row, token, value);
+                    else
+                        output.store(row, token, epilogue.apply(row, token, value));
+                }
             }
         }
         return;
@@ -516,21 +531,25 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared,
                                         ? static_cast<double>(
                                               volta_epilogue_addend(epilogue, fb_row, token))
                                         : 0.0;
-                double val_hi = 0.0, val_lo = 0.0;
-                volta_fallback_dot_predecoded_dd_f64(p, weights, fb_row, token, ex_a, val_hi,
-                                                     val_lo);
-                if constexpr (Paired) {
-                    const double up_d =
-                        volta_fallback_dot_predecoded_f64_raw(p, weights, fb_row + rows, token);
-                    if ((threadIdx.x & 31) == 0)
-                        volta_apply_pair_f64(epilogue, output, fb_row, token, val_hi + val_lo,
-                                             up_d);
-                } else if ((threadIdx.x & 31) == 0) {
-                    const float exact = volta_dd_to_f32_ro(val_hi, val_lo);
-                    if constexpr (volta_epilogue_has_addend_v<Epilogue>)
-                        output.store(fb_row, token, exact);
-                    else
-                        output.store(fb_row, token, epilogue.apply(fb_row, token, exact));
+                if constexpr (Paired && std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
+                    const float sv = volta_fallback_swiglu_predecoded_f64(
+                        p, weights, fb_row, fb_row + rows, token);
+                    if ((threadIdx.x & 31) == 0) output.store(fb_row, token, sv);
+                } else if constexpr (Paired) {
+                    const float gv =
+                        volta_fallback_dot_predecoded_f64(p, weights, fb_row, token, 0.0);
+                    const float uv =
+                        volta_fallback_dot_predecoded_f64(p, weights, fb_row + rows, token, 0.0);
+                    if ((threadIdx.x & 31) == 0) epilogue.apply_pair(output, fb_row, token, gv, uv);
+                } else {
+                    const float exact =
+                        volta_fallback_dot_predecoded_f64(p, weights, fb_row, token, ex_a);
+                    if ((threadIdx.x & 31) == 0) {
+                        if constexpr (volta_epilogue_has_addend_v<Epilogue>)
+                            output.store(fb_row, token, exact);
+                        else
+                            output.store(fb_row, token, epilogue.apply(fb_row, token, exact));
+                    }
                 }
             }
         }

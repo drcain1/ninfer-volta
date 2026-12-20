@@ -253,14 +253,16 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                         row_fb_mask &= row_fb_mask - 1u;
                         const int fb_row   = __shfl_sync(0xffffffffu, row, fb_lane);
                         const int fb_tok   = __shfl_sync(0xffffffffu, tok, fb_lane);
-                        const double ex_g  = volta_fallback_dot_f64_raw(p, fb_row, fb_tok);
-                        const double ex_u  = volta_fallback_dot_f64_raw(p, fb_row + p.rows / 2, fb_tok);
-                        if (lane == fb_lane) {
-                            if constexpr (std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
-                                fused_v = volta_swiglu_f64_to_f32(ex_g, ex_u);
-                            } else {
-                                val   = volta_f64_to_f32_ro(ex_g);
-                                u_val = volta_f64_to_f32_ro(ex_u);
+                        if constexpr (std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
+                            const float sv =
+                                volta_fallback_swiglu_f64(p, fb_row, fb_row + p.rows / 2, fb_tok);
+                            if (lane == fb_lane) fused_v = sv;
+                        } else {
+                            const float gv = volta_fallback_dot_f64(p, fb_row, fb_tok);
+                            const float uv = volta_fallback_dot_f64(p, fb_row + p.rows / 2, fb_tok);
+                            if (lane == fb_lane) {
+                                val   = gv;
+                                u_val = uv;
                             }
                         }
                     }
@@ -318,9 +320,14 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                     const int g_row = volta_qpn_row<true>(local, p.rows);
                     const int u_row = volta_qpn_row<true>(local + 16, p.rows);
                     if (g_row >= p.rows / 2) continue;
-                    const double gv = volta_fallback_dot_f64_raw(p, g_row, tok);
-                    const double uv = volta_fallback_dot_f64_raw(p, u_row, tok);
-                    if (lane == 0) volta_apply_pair_f64(epilogue, output, g_row, tok, gv, uv);
+                    if constexpr (std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
+                        const float sv = volta_fallback_swiglu_f64(p, g_row, u_row, tok);
+                        if (lane == 0) output.store(g_row, tok, sv);
+                    } else {
+                        const float gv = volta_fallback_dot_f64(p, g_row, tok);
+                        const float uv = volta_fallback_dot_f64(p, u_row, tok);
+                        if (lane == 0) epilogue.apply_pair(output, g_row, tok, gv, uv);
+                    }
                 }
             } else {
                 for (int local = 0; local < 32; ++local) {
