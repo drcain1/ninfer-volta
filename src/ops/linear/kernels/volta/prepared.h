@@ -19,11 +19,11 @@ struct VoltaLinearScratch {
 
 inline constexpr int kVoltaTokenCapacity = 2048;
 
-// Route wide projections (n >= 8192, e.g. GDN in_proj 12288x2048 & QKV 10240x2048) to
-// predecoded Tensor Core GEMM at T >= 96, while keeping <= 2048-row projections on the
-// zero-weight-decode direct QPN kernel until T >= 128.
+// Route wide projections (n >= 4096, e.g. GDN in_proj 12288x2048 & QKV 10240x2048) to
+// single-launch 2-level predecoded Tensor Core GEMM at T >= 48, while keeping compact
+// <= 2048-row projections zero-weight-scratch (< 512 KiB) via thin_qpn_hmma until T >= 128.
 inline constexpr int volta_cublas_min_tokens(int n, int /*k*/) {
-    return (n >= 8192) ? 96 : 128;
+    return (n >= 4096) ? 48 : 128;
 }
 
 inline constexpr int volta_row_capacity(int rows) { return rows > 34816 ? 8192 : rows; }

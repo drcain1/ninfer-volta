@@ -1,6 +1,7 @@
 #pragma once
 #include "ops/common/numeric/convert.cuh"
 #include "ops/linear/kernels/volta/prepared_activation.cuh"
+#include "ops/linear/kernels/volta/v100/predecoded_hmma.cuh"
 #include "ops/linear/swiglu/paired_output.cuh"
 #include "cutlass/gemm/device/gemm.h"
 #include <algorithm>
@@ -753,11 +754,17 @@ void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue e
         CUDA_CHECK(cudaGetLastError());
     };
 
-    // For K >= 512, accumulate K-chunks of 256 in place via beta = 1.0f directly into `values`
-    // (no M-halving, no tmp_buf, no volta_accum_chunk_add launches). Consistent with the exact
-    // Volta HMMA.884 2u-per-step RZ model used in direct QPN & HC (2 * (k_chunk/4) = 128u per
-    // chunk + outer beta=1.0f RN adds + 2u safety): ~8.3e-6 for K=2048, ~8.8e-6 for K=4096
-    // (avoids the extra FP64 fallbacks triggered at k_chunk=512 under 2u, giving faster prefill).
+    // For K >= 256 (aligned), run a single-launch 2-level Volta HMMA.884 GEMM accumulating
+    // 2 consecutive BK=32 tiles (16 HMMA.884 RZ steps, <= 32u) into FP32 outer registers.
+    // Eliminates multi-launch K-chunked cuBLAS overhead while tightening k_err_coeff
+    // (~3.97e-6 for K=2048, ~5.90e-6 for K=4096, eager and CUDA-graph captured identically).
+    if (p.k >= 256 && (p.k & 7) == 0 && (p.rows & 3) == 0) {
+        launch_volta_2level_gemm_f32(prepared.values, weight, values, p.tokens, p.rows, p.k,
+                                     stream);
+        finish_slice(values, 0, p.tokens, volta_2level_flush2_err_coeff(p.k));
+        return;
+    }
+
     if (p.k >= 512) {
         const int k_chunk       = 256;
         const int s_cnt         = (p.k + k_chunk - 1) / k_chunk;
