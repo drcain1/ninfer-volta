@@ -661,24 +661,6 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
         if (q2 != 0.0) hc_dd_add(c3s_hi, c3s_lo, q2);
     }
 
-    // Anchor positive (0.5, 745] and negative [-745, -0.5) bands by stream index (packed into a
-    // single 32-bit int to keep register pressure <= 128, STACK:0) so nearby FP64 g_hi logits
-    // cancel their shared base sigmoid identically and propagate exact Sterbenz delta via p4.
-    int anchors = 0x0000ffff; // low byte: pos_idx (0..3 or 0xff), byte 1: neg_idx (0..3 or 0xff)
-#pragma unroll 1
-    for (int s = 0; s < 4; ++s) {
-        double a       = sel(s, gh0, gh1, gh2, gh3);
-        const double d = sel(s, gl0, gl1, gl2, gl3);
-        if (isfinite(a) && isfinite(d)) {
-            const double sm = a + d;
-            if (isfinite(sm)) a = sm;
-            if ((anchors & 0xff) == 0xff && a > 0.5 && a <= 745.0)
-                anchors = (anchors & ~0xff) | s;
-            if (((anchors >> 8) & 0xff) == 0xff && a < -0.5 && a >= -745.0)
-                anchors = (anchors & ~0xff00) | (s << 8);
-        }
-    }
-
     auto visit_terms = [&](auto&& fn) {
         if (c3s_hi != 0.0) fn(c3s_hi);
         if (c3s_lo != 0.0) fn(c3s_lo);
@@ -699,33 +681,39 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
                 a = sm;
             }
             double p0 = 0.0, p1 = 0.0, p3 = 0.0;
-            double a_eval = a;
-            double d_eval = d;
-            if (fabs(a) <= 0.5) {
+            const double sgn = (a >= 0.0) ? 1.0 : -1.0;
+            double a_abs     = fabs(a);
+            double d_abs     = sgn * d;
+            if (a_abs <= 0.5) {
                 const double hg = 0.5 * a;
                 p0              = 0.5;
                 p1              = 0.5 * hg;
                 p3              = (hg != 0.0) ? hc_half_tanh_rem5_f64(hg) : 0.0;
             } else {
-                const int idx = (a > 0.0) ? (anchors & 0xff) : ((anchors >> 8) & 0xff);
-                if (idx < 4) {
-                    const double ah     = sel(idx, gh0, gh1, gh2, gh3);
-                    const double al     = sel(idx, gl0, gl1, gl2, gl3);
-                    const double sm_a   = ah + al;
-                    const double anchor = isfinite(sm_a) ? sm_a : ah;
-                    if (fabs(a - anchor) <= 0.25) {
-                        a_eval = anchor;
-                        d_eval = (a - anchor) + d;
+                // Anchor to earliest active (z != 0) stream r < s within 0.25 in |a| (Sterbenz
+                // exact): zero live anchor state across visit_terms, handles all |a| clusters, and
+                // derives -x via sigma(-x) = 1 - sigma(x) for exact complementary cancellation.
+#pragma unroll 1
+                for (int r = 0; r < s; ++r) {
+                    if (sel(r, z0, z1, z2, z3) == 0.0) continue;
+                    const double rh = sel(r, gh0, gh1, gh2, gh3);
+                    const double rl = sel(r, gl0, gl1, gl2, gl3);
+                    if (!isfinite(rh) || !isfinite(rl)) continue;
+                    const double rsm = rh + rl;
+                    const double ra  = fabs(isfinite(rsm) ? rsm : rh);
+                    if (ra > 0.5 && ra <= 745.0 && fabs(a_abs - ra) <= 0.25) {
+                        d_abs = (a_abs - ra) + d_abs;
+                        a_abs = ra;
+                        break;
                     }
                 }
-                if (a_eval > 2.0) {
-                    p0 = 1.0;
-                    p1 = -hc_sigmoid_f64(-a_eval);
-                } else if (a_eval < -2.0) {
-                    p1 = hc_sigmoid_f64(a_eval);
+                if (a_abs > 2.0) {
+                    const double q = hc_sigmoid_f64(-a_abs);
+                    p0             = (sgn > 0.0) ? 1.0 : 0.0;
+                    p1             = (sgn > 0.0) ? -q : q;
                 } else {
                     p0 = 0.5;
-                    p1 = 0.5 * tanh(0.5 * a_eval);
+                    p1 = sgn * (0.5 * tanh(0.5 * a_abs));
                 }
             }
             if (p0 != 0.0) fn(p0 * zs);
@@ -741,15 +729,17 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
                 if (m0 != 0.0) fn(m0);
                 if (m1 != 0.0) fn(m1);
             }
-            // Provably saturated logits (|a_eval| > 745) have |sigma(a+d) - sigma(a)| < 2^-1074
-            // (and guard |d_eval| <= 1.0 so expm1(d_eval) can never overflow or reach -1 -> 0/0).
-            if (d_eval != 0.0 && fabs(a_eval) <= 745.0 && fabs(d_eval) <= 1.0) {
-                const double pa  = hc_sigmoid_f64(a_eval);
-                const double qa  = hc_sigmoid_f64(-a_eval);
+            // Provably saturated logits (a_abs > 745) have |sigma(a+d) - sigma(a)| < 2^-1074
+            // (and guard |d_abs| <= 1.0 so expm1(d_abs) can never overflow or reach -1 -> 0/0).
+            // Antisymmetry sigma(-x - dx) - sigma(-x) = -(sigma(x + dx) - sigma(x)) preserves
+            // exact complementary-logit cancellation.
+            if (d_abs != 0.0 && a_abs <= 745.0 && fabs(d_abs) <= 1.0) {
+                const double pa  = hc_sigmoid_f64(a_abs);
+                const double qa  = hc_sigmoid_f64(-a_abs);
                 const double em1 =
-                    (fabs(d_eval) < 1.0e-8) ? (d_eval * (1.0 + 0.5 * d_eval)) : expm1(d_eval);
+                    (fabs(d_abs) < 1.0e-8) ? (d_abs * (1.0 + 0.5 * d_abs)) : expm1(d_abs);
                 const double denom = 1.0 + pa * em1;
-                const double p4    = (denom > 0.0) ? ((pa * qa * em1) / denom) : 0.0;
+                const double p4    = (denom > 0.0) ? (sgn * ((pa * qa * em1) / denom)) : 0.0;
                 if (isfinite(p4) && p4 != 0.0) {
                     const double m0 = p4 * zs;
                     const double m1 = fma(p4, zs, -m0);

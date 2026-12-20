@@ -162,10 +162,12 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                 }
             }
 
-            // Turn 8 P1 #7: SwiGLU BF16 overflow midpoint preservation (g=64, u=2^122-2^113-2^60).
-            // Product SiLU(64) * u < 2^128 - 2^119 -> must round to finite 0x7f7f across direct,
-            // thin-HMMA (T=17), and predecoded GEMM (T=97) in both eager and captured modes.
-            {
+            // Turn 8 P1 #7 + Turn 9 P2 #3: SwiGLU BF16 overflow midpoint preservation
+            // (g=64, u=2^122-2^113-2^60 -> SiLU(64)*u < 2^128-2^119 -> exact finite 0x7f7f).
+            // Exercises both unpacked generic prepared QPN (prepack=false) and prepacked direct QPN
+            // (single-tile T=5, two-tile T=17; SwiGLU is Paired=true so thin-HMMA is !Paired-only)
+            // plus predecoded GEMM (T=97) in both eager and captured graph modes.
+            for (bool prepack : {false, true}) {
                 auto packed = qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, rows, k, 9199U);
                 std::fill(packed.payload.begin(), packed.payload.end(), 0);
                 const auto g_sc = test::f32_to_bf16(std::ldexp(1.0F, -10));
@@ -183,8 +185,10 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                 DeviceBuffer dw(env.context.device(), packed.payload.size());
                 dw.copy_from_host(packed.payload.data(), packed.payload.size());
                 Weight w = packed.device_weight(dw.span());
-                ops::volta_prepack_fp8_qpn(w, exec);
-                test::cuda_synchronize(exec.stream());
+                if (prepack) {
+                    ops::volta_prepack_fp8_qpn(w, exec);
+                    test::cuda_synchronize(exec.stream());
+                }
                 for (int T : {5, 17, 97}) {
                     std::vector<std::uint16_t> x(std::size_t(k) * T, 0);
                     for (int t = 0; t < T; ++t) {
@@ -228,9 +232,9 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                             cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
                         for (int idx = 0; idx < half * T; ++idx) {
                             if (got[idx] != 0x7f7fu) {
-                                std::cerr << "volta swiglu turn8-P1#7 midpoint T=" << T
-                                          << " captured=" << captured << " idx=" << idx
-                                          << " got=0x" << std::hex << got[idx]
+                                std::cerr << "volta swiglu turn8-P1#7 midpoint prepack=" << prepack
+                                          << " T=" << T << " captured=" << captured
+                                          << " idx=" << idx << " got=0x" << std::hex << got[idx]
                                           << " expected=0x7f7f" << std::dec << '\n';
                                 ++failures;
                                 break;

@@ -25,10 +25,17 @@ __device__ __forceinline__ float norm_f64_to_f32_ro(double v) {
     return __uint_as_float(sign | 1u);
 }
 
+__device__ __forceinline__ bool norm_inv_need_f64(double inv_d) {
+    // Force FP64 affine whenever inv_d rounds to an FP32 subnormal, zero, overflow, or NaN
+    // (subnormal FP32 inv_f loses >0.5 ULP precision even when y and r are normal).
+    const double a = fabs(inv_d);
+    return !(a >= 0x1p-126 && a < 0x1p+127);
+}
+
 __device__ __forceinline__ bool norm_need_f64(float x, float y, float r) {
-    // FP32 (x * float(inv_d)) * (1.f + w) differs from FP64 by <= 2.5 FP32 ULPs on normal outputs,
-    // so +/-4 ULPs around every BF16 midpoint (low16 == 0x8000) is provably sufficient while firing
-    // 28x less often than +/-128 ULPs (<0.9% warp rate vs 22%).
+    // When inv_d is normal FP32, (x * float(inv_d)) * (1.f + w) differs from FP64 by <= 2.5 FP32
+    // ULPs on normal outputs, so +/-4 ULPs around every BF16 midpoint (low16 == 0x8000) is provably
+    // sufficient while firing 28x less often than +/-128 ULPs (<0.9% warp rate vs 22%).
     const unsigned bits = __float_as_uint(r);
     const unsigned mag  = bits & 0x7fffffffu;
     const unsigned ymag = __float_as_uint(y) & 0x7fffffffu;
@@ -43,7 +50,7 @@ __device__ __forceinline__ __nv_bfloat16 normalize_scalar(__nv_bfloat16 value, _
     const float inv_f = static_cast<float>(inv_d);
     const float y     = x * inv_f;
     const float r     = y * (1.F + w);
-    if (__builtin_expect(norm_need_f64(x, y, r), false)) {
+    if (__builtin_expect(norm_inv_need_f64(inv_d) || norm_need_f64(x, y, r), false)) {
         const double rd = (static_cast<double>(x) * inv_d) * (1.0 + static_cast<double>(w));
         return common::bf16_rn(norm_f64_to_f32_ro(rd));
     }
@@ -59,7 +66,9 @@ __device__ __forceinline__ __nv_bfloat162 normalize_pair(__nv_bfloat162 value, _
     const float y1    = x.y * inv_f;
     const float r0    = y0 * (1.F + w.x);
     const float r1    = y1 * (1.F + w.y);
-    if (__builtin_expect(norm_need_f64(x.x, y0, r0) || norm_need_f64(x.y, y1, r1), false)) {
+    if (__builtin_expect(
+            norm_inv_need_f64(inv_d) || norm_need_f64(x.x, y0, r0) || norm_need_f64(x.y, y1, r1),
+            false)) {
         const double d0 = (static_cast<double>(x.x) * inv_d) * (1.0 + static_cast<double>(w.x));
         const double d1 = (static_cast<double>(x.y) * inv_d) * (1.0 + static_cast<double>(w.y));
         return common::bf16x2_rn(norm_f64_to_f32_ro(d0), norm_f64_to_f32_ro(d1));

@@ -888,6 +888,55 @@ void add_combine_mix_cases(OpSuite& suite) {
                         }
                     }
                 }
+
+                // Turn 9 P1 #2: subnormal FP32 inverse (inv_d < 2^-126) where FP32 affine lands
+                // 5 ULPs away from the BF16 midpoint 0.998046875 while FP64 rounds to 1.0.
+                std::fill(ref_col.begin(), ref_col.end(), 0.0);
+                ref_col[0] = 0.125;
+                ref_col[1] = 0.125;
+                for (int m : {1, 2, 4, 16, 20, 32, 33, 1025}) {
+                    hc::Fixture n(Form::CombineNorm, m, false, 2048);
+                    n.epsilon = 1e-5F;
+                    std::fill(n.h.begin(), n.h.end(), 0.F);
+                    std::fill(n.block.begin(), n.block.end(), 0.F);
+                    std::fill(n.injection.begin(), n.injection.end(), 1.F);
+                    std::fill(n.weight.begin(), n.weight.end(), -1.F);
+                    n.weight[0] = std::ldexp(242.F, -32);
+                    n.weight[1] = std::ldexp(1.F, -9);
+                    for (int c = 0; c < m; ++c) {
+                        const std::size_t base = std::size_t(c) * 4 * 2048;
+                        n.h[base + 0]          = std::ldexp(236.F, 120);
+                        n.h[base + 1]          = std::ldexp(236.F, 120);
+                        for (int d = 2; d <= 1760; ++d) n.h[base + d] = std::ldexp(255.F, 120);
+                        n.h[base + 1761] = std::ldexp(148.F, 120);
+                        n.h[base + 1762] = std::ldexp(5.15625F, 120);
+                        n.h[base + 1763] = std::ldexp(0.2421875F, 120);
+                    }
+                    n.upload(e.stream());
+
+                    mix::fp8::Fixture v(w8, m, false, A16Only);
+                    const auto cap =
+                        ops::hc_combine_norm_mix_workspace_capacity_bytes(w8.bound, m, m);
+                    GuardedDeviceBuffer storage(std::max<std::size_t>(256, cap));
+                    MemoryArena arena(storage.span());
+                    ops::hc_combine_norm_mix(n.th, n.tb, n.tj, n.tw, n.epsilon, w8.bound, arena,
+                                             n.tr, v.x, v.j, e);
+                    cuda_synchronize(e.stream());
+
+                    const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                    for (int c = 0; c < m; ++c) {
+                        const auto col = std::span(ax).subspan(std::size_t(c) * 2048, 2048);
+                        if (verify_reduction("combine-norm-mix turn9-P1#2 M=" + std::to_string(m) +
+                                                 " col=" + std::to_string(c),
+                                             col, ref_col, kMixOutput) != 0) {
+                            std::cerr << "combine-norm-mix turn9-P1#2 subnormal-inv M=" << m
+                                      << " col=" << c << " gx0=" << col[0] << " gx1=" << col[1]
+                                      << " (expected 0.125)\n";
+                            ++failed;
+                            break;
+                        }
+                    }
+                }
             }
             return failed;
         },

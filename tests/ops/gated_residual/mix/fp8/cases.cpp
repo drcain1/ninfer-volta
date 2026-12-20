@@ -1284,6 +1284,50 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             std::ldexp(1.0, 52) * p1 * (1.0 - p1) * std::ldexp(1.0, -52);
                         check_feature0("turn8-P1#3 adjacent-f64-logits", w, vals, exp_v);
                     }
+
+                    // Turn 9 P1 #1: complementary-logit cancellation with unused or shared-anchor
+                    // stream 0 (z=[0|1, C, C, -2C], g=[1|1.25, 1+2^-52, -(1+2^-52), 0]).
+                    {
+                        for (int variant = 0; variant < 3; ++variant) {
+                            f::Weights w(f::Pattern::Zero, width, rank);
+                            set_unit_scales(w);
+                            // Down ranks 0 and 1 read stream 1 index 0 (total index = width).
+                            w.down.payload[width]                        = 0x48u; // rank 0: +4
+                            w.down.payload[std::size_t(w.total) + width] = 0x48u; // rank 1: +4
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 0,
+                                f32_to_bf16(std::ldexp(1.F, 8)));
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2,
+                                f32_to_bf16(std::ldexp(1.F, -44)));
+                            // Up rows for feature 0 across streams 0..3:
+                            // s=0: 1.0 (or 1.25 in variant 1), s=1: +(1+2^-52), s=2: -(1+2^-52), s=3: 0.
+                            w.up.payload[0] = (variant == 1) ? 0x3au : 0x38u; // 1.25 or 1.0
+                            w.up.payload[std::size_t(width) * rank + 0]     = 0x38u; // +1
+                            w.up.payload[std::size_t(width) * rank + 1]     = 0x38u; // +1
+                            w.up.payload[std::size_t(2 * width) * rank + 0] = 0xb8u; // -1
+                            w.up.payload[std::size_t(2 * width) * rank + 1] = 0xb8u; // -1
+                            for (int s = 0; s < 3; ++s) {
+                                quantized_weight::detail::store_u16_le(
+                                    w.up.payload, w.up.scale_plane_offset + 2 * (s * width),
+                                    f32_to_bf16(std::ldexp(1.F, -62)));
+                            }
+                            upload_w(w);
+                            std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                            for (int tok = 0; tok < f::Catalog; ++tok) {
+                                const std::size_t base = std::size_t(tok) * w.total;
+                                vals[base + 0]         = (variant == 2) ? 1.F : 0.F;
+                                vals[base + width]     = std::ldexp(1.F, 54);
+                                vals[base + 2 * width] = std::ldexp(1.F, 54);
+                                vals[base + 3 * width] = -std::ldexp(1.F, 55);
+                            }
+                            const double exp_v =
+                                (variant == 2) ? (0.25 / (1.0 + std::exp(-1.0))) : 0.0;
+                            const std::string tag =
+                                "turn9-P1#1 complementary-anchor-v" + std::to_string(variant);
+                            check_feature0(tag.c_str(), w, vals, exp_v);
+                        }
+                    }
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
