@@ -181,15 +181,17 @@ __device__ __forceinline__ void volta_weight_factor8(Operands p, int row, float4
     }
 }
 
-// Vectorized 8-row x {1,2}-token FP32-output finisher for all aligned V100 projections,
+// Vectorized 8-row x {1,2,4}-token FP32-output finisher for all aligned V100 projections,
 // residual additions, and paired SwiGLU outputs (zero FP16 output quantization loss).
+// Single unified warp-cooperative exact FP64 fallback block keeps fast-path SASS compact (< 4 KiB
+// hot footprint inside Volta's 12 KiB L1 I-cache).
 template <bool Paired, class Operands, class Output, class Epilogue>
-__global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) void volta_finish_gemm_vec8(
+__global__ __launch_bounds__(256, 2) void volta_finish_gemm_vec8(
     Operands p, VoltaPreparedActivation prepared, const half* __restrict__ weights,
     const float* __restrict__ values, const float* __restrict__ weight_l2, int tok_offset,
     int tok_count, int tok_step, float k_err_coeff, Output output, Epilogue epilogue) {
     const int rows       = Paired ? p.rows / 2 : p.rows;
-    const int row        = (int(blockIdx.x) * 128 + int(threadIdx.x)) * 8;
+    const int row        = (int(blockIdx.x) * 256 + int(threadIdx.x)) * 8;
     const int local_t0   = int(blockIdx.y) * tok_step;
     const bool in_bounds = row < rows;
 
@@ -241,149 +243,142 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
         if (in_bounds) output.resolve_segment(row, seg_base, seg_ld, seg_row, seg_tok_off);
     }
 
+    auto scale_proj_fast = [](float raw_v, float inv, float wf, float err_scale, float wls,
+                              float& out_v, float& out_e) {
+        const float mid   = raw_v * inv;
+        const unsigned mb = __float_as_uint(mid) & 0x7f800000u;
+        const bool mid_ok = (mb != 0u && mb != 0x7f800000u) || (raw_v == 0.0f);
+        out_v             = mid * wf;
+        const float raw_e = fmaf(err_scale, wls, (2.0f * 5.9604645e-8f) * fabsf(out_v));
+        const bool bad_e =
+            !mid_ok || !isfinite(out_v) || !isfinite(raw_e) ||
+            (wf != 0.0f &&
+             ((raw_v != 0.0f && fabsf(out_v) < 1.18e-38f) ||
+              (err_scale > 0.0f && wls > 0.0f && raw_e < 1.18e-38f)));
+        out_e = bad_e ? __uint_as_float(0x7f800000u) : raw_e;
+    };
+
 #pragma unroll 1
     for (int dt = 0; dt < tok_step; ++dt) {
         const int local_t = local_t0 + dt;
         if (local_t >= tok_count) break;
-        const int token  = tok_offset + local_t;
-        const auto& tile = prepared.tiles[token];
-        if (__builtin_expect(tile.fallback, false)) {
-            const int row_begin = int(blockIdx.x) * 1024;
-            const int row_end   = min(rows, row_begin + 1024);
-            for (int r = row_begin + int(threadIdx.x) / 32; r < row_end; r += 4) {
-                const double ex_a = (!Paired && volta_epilogue_has_addend_v<Epilogue>)
-                                        ? static_cast<double>(
-                                              volta_epilogue_addend(epilogue, r, token))
-                                        : 0.0;
-                if constexpr (Paired && std::is_same_v<Epilogue, SwiGluPairEpilogue>) {
-                    const float sv =
-                        volta_fallback_swiglu_predecoded_f64(p, weights, r, r + rows, token);
-                    if ((threadIdx.x & 31) == 0) output.store(r, token, sv);
-                } else if constexpr (Paired) {
-                    const float gv = volta_fallback_dot_predecoded_f64(p, weights, r, token, 0.0);
-                    const float uv =
-                        volta_fallback_dot_predecoded_f64(p, weights, r + rows, token, 0.0);
-                    if ((threadIdx.x & 31) == 0) epilogue.apply_pair(output, r, token, gv, uv);
-                } else {
-                    const float value =
-                        volta_fallback_dot_predecoded_f64(p, weights, r, token, ex_a);
-                    if ((threadIdx.x & 31) == 0) {
-                        if constexpr (volta_epilogue_has_addend_v<Epilogue>)
-                            output.store(r, token, value);
-                        else
-                            output.store(r, token, epilogue.apply(r, token, value));
-                    }
-                }
-            }
-            continue;
-        }
-        const bool dense_res   = (tile.residuals.count == 0xffffffffu);
-        const bool sparse_res  = (!dense_res && tile.residuals.count != 0u);
-        const float err_scale  = k_err_coeff * volta_tile_x_l2(tile) +
-                                 (dense_res ? tile.residuals.value[0] : 0.0f);
-        float out_y[8]{};
-        float out_eb[8]{};
-        if (in_bounds) {
-            const float inv          = volta_inverse_scale(tile.scale);
-            const std::int64_t gbase = std::int64_t(local_t) * p.rows + row;
-            float g[8]{};
-            float g_eb[8]{};
-            if (__builtin_expect(sparse_res, false)) {
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    g[j] =
-                        volta_finish_value(p, prepared, weights, values, row + j, token, local_t);
-                    const float raw_eb = err_scale * wlg_s[j] + (2.0f * 5.9604645e-8f) * fabsf(g[j]);
-                    g_eb[j] = volta_guard_proj_underflow(
-                        g[j], values[gbase + j], wfg[j], (err_scale > 0.0f && wlg_s[j] > 0.0f),
-                        raw_eb);
-                }
-            } else {
-                const float4 v0 = __ldg(reinterpret_cast<const float4*>(values + gbase));
-                const float4 v1 = __ldg(reinterpret_cast<const float4*>(values + gbase + 4));
-                const float vv[8]{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    g[j]               = volta_apply_scales_safe(vv[j], inv, wfg[j]);
-                    const float raw_eb = err_scale * wlg_s[j] + (2.0f * 5.9604645e-8f) * fabsf(g[j]);
-                    g_eb[j]            = volta_guard_proj_underflow(
-                        g[j], vv[j], wfg[j], (err_scale > 0.0f && wlg_s[j] > 0.0f), raw_eb);
-                }
-            }
-            if constexpr (Paired) {
-                const std::int64_t ubase = std::int64_t(local_t) * p.rows + row + rows;
-                float u[8]{};
-                float u_eb[8]{};
-                if (__builtin_expect(sparse_res, false)) {
+        const int token   = tok_offset + local_t;
+        const auto& tile  = prepared.tiles[token];
+        const bool tok_fb = tile.fallback;
+        unsigned bad_bits = 0u;
+        unsigned bad_mask = 0u;
+
+        if (__builtin_expect(!tok_fb, true)) {
+            const bool dense_res  = (tile.residuals.count == 0xffffffffu);
+            const bool sparse_res = (!dense_res && tile.residuals.count != 0u);
+            const float err_scale = k_err_coeff * volta_tile_x_l2(tile) +
+                                    (dense_res ? tile.residuals.value[0] : 0.0f);
+            float out_y[8]{};
+            float out_eb[8]{};
+            if (in_bounds) {
+                const float inv          = volta_inverse_scale(tile.scale);
+                const std::int64_t gbase = std::int64_t(local_t) * p.rows + row;
+                float g[8]{};
+                float g_eb[8]{};
+                if (__builtin_expect(!sparse_res, true)) {
+                    const float4 v0 = __ldg(reinterpret_cast<const float4*>(values + gbase));
+                    const float4 v1 = __ldg(reinterpret_cast<const float4*>(values + gbase + 4));
+                    const float vv[8]{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        u[j] = volta_finish_value(p, prepared, weights, values, row + j + rows,
-                                                  token, local_t);
-                        const float raw_eb =
-                            err_scale * wlu_s[j] + (2.0f * 5.9604645e-8f) * fabsf(u[j]);
-                        u_eb[j] = volta_guard_proj_underflow(
-                            u[j], values[ubase + j], wfu[j],
-                            (err_scale > 0.0f && wlu_s[j] > 0.0f), raw_eb);
+                        scale_proj_fast(vv[j], inv, wfg[j], err_scale, wlg_s[j], g[j], g_eb[j]);
                     }
                 } else {
-                    const float4 u0 = __ldg(reinterpret_cast<const float4*>(values + ubase));
-                    const float4 u1 = __ldg(reinterpret_cast<const float4*>(values + ubase + 4));
-                    const float uv[8]{u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        u[j] = volta_apply_scales_safe(uv[j], inv, wfu[j]);
+                        g[j] = volta_finish_value(p, prepared, weights, values, row + j, token,
+                                                  local_t);
                         const float raw_eb =
-                            err_scale * wlu_s[j] + (2.0f * 5.9604645e-8f) * fabsf(u[j]);
-                        u_eb[j] = volta_guard_proj_underflow(
-                            u[j], uv[j], wfu[j], (err_scale > 0.0f && wlu_s[j] > 0.0f), raw_eb);
+                            fmaf(err_scale, wlg_s[j], (2.0f * 5.9604645e-8f) * fabsf(g[j]));
+                        g_eb[j] = volta_guard_proj_underflow(
+                            g[j], values[gbase + j], wfg[j],
+                            (err_scale > 0.0f && wlg_s[j] > 0.0f), raw_eb);
                     }
                 }
+                if constexpr (Paired) {
+                    const std::int64_t ubase = std::int64_t(local_t) * p.rows + row + rows;
+                    float u[8]{};
+                    float u_eb[8]{};
+                    if (__builtin_expect(!sparse_res, true)) {
+                        const float4 u0 = __ldg(reinterpret_cast<const float4*>(values + ubase));
+                        const float4 u1 =
+                            __ldg(reinterpret_cast<const float4*>(values + ubase + 4));
+                        const float uv[8]{u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    volta_swiglu_eval_err(g[j], g_eb[j], u[j], u_eb[j], out_y[j], out_eb[j]);
-                }
-            } else if constexpr (std::is_same_v<Epilogue, LinearResidualAddEpilogue>) {
-                const auto* res_ptr = epilogue.residual.data +
-                                      std::int64_t(token) * epilogue.residual.leading_dim +
-                                      epilogue.residual.row_begin + row;
-                const uint4 cur = __ldg(reinterpret_cast<const uint4*>(res_ptr));
-                const float2 c0 = common::bf16x2_bits_to_float2(cur.x);
-                const float2 c1 = common::bf16x2_bits_to_float2(cur.y);
-                const float2 c2 = common::bf16x2_bits_to_float2(cur.z);
-                const float2 c3 = common::bf16x2_bits_to_float2(cur.w);
-                const float r[8]{c0.x, c0.y, c1.x, c1.y, c2.x, c2.y, c3.x, c3.y};
+                        for (int j = 0; j < 8; ++j) {
+                            scale_proj_fast(uv[j], inv, wfu[j], err_scale, wlu_s[j], u[j], u_eb[j]);
+                        }
+                    } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    out_y[j] = g[j] + r[j];
-                    out_eb[j] =
-                        g_eb[j] + (2.0f * 5.9604645e-8f) * (fabsf(g[j]) + fabsf(r[j]));
-                }
-            } else {
+                        for (int j = 0; j < 8; ++j) {
+                            u[j] = volta_finish_value(p, prepared, weights, values, row + j + rows,
+                                                      token, local_t);
+                            const float raw_eb =
+                                fmaf(err_scale, wlu_s[j], (2.0f * 5.9604645e-8f) * fabsf(u[j]));
+                            u_eb[j] = volta_guard_proj_underflow(
+                                u[j], values[ubase + j], wfu[j],
+                                (err_scale > 0.0f && wlu_s[j] > 0.0f), raw_eb);
+                        }
+                    }
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    out_y[j]  = g[j];
-                    out_eb[j] = g_eb[j];
+                    for (int j = 0; j < 8; ++j) {
+                        volta_swiglu_eval_err_fast(g[j], g_eb[j], u[j], u_eb[j], out_y[j],
+                                                   out_eb[j]);
+                    }
+                } else if constexpr (std::is_same_v<Epilogue, LinearResidualAddEpilogue>) {
+                    const auto* res_ptr = epilogue.residual.data +
+                                          std::int64_t(token) * epilogue.residual.leading_dim +
+                                          epilogue.residual.row_begin + row;
+                    const uint4 cur = __ldg(reinterpret_cast<const uint4*>(res_ptr));
+                    const float2 c0 = common::bf16x2_bits_to_float2(cur.x);
+                    const float2 c1 = common::bf16x2_bits_to_float2(cur.y);
+                    const float2 c2 = common::bf16x2_bits_to_float2(cur.z);
+                    const float2 c3 = common::bf16x2_bits_to_float2(cur.w);
+                    const float r[8]{c0.x, c0.y, c1.x, c1.y, c2.x, c2.y, c3.x, c3.y};
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        out_y[j] = g[j] + r[j];
+                        out_eb[j] =
+                            g_eb[j] + (2.0f * 5.9604645e-8f) * (fabsf(g[j]) + fabsf(r[j]));
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        out_y[j]  = g[j];
+                        out_eb[j] = g_eb[j];
+                    }
                 }
             }
+            uint4 packed;
+            bad_bits = volta_warp_vec8_bad_bits(in_bounds, out_y, out_eb, packed);
+            if (in_bounds && __builtin_expect(bad_bits == 0u, true)) {
+                if constexpr (!Paired &&
+                              requires {
+                                  output.resolve_segment(row, seg_base, seg_ld, seg_row,
+                                                         seg_tok_off);
+                              }) {
+                    common::store_vec(
+                        seg_base + std::int64_t(token + seg_tok_off) * seg_ld + seg_row, packed);
+                } else {
+                    common::store_vec(output.at(row, token), packed);
+                }
+            } else if (in_bounds) {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    if ((bad_bits & (1u << j)) == 0u) output.store(row + j, token, out_y[j]);
+                }
+            }
+            bad_mask = __ballot_sync(0xffffffffu, in_bounds && bad_bits != 0u);
+        } else {
+            bad_bits = 0xffu;
+            bad_mask = __ballot_sync(0xffffffffu, in_bounds);
         }
-        uint4 packed;
-        const unsigned bad_bits = volta_warp_vec8_bad_bits(in_bounds, out_y, out_eb, packed);
-        if (in_bounds && __builtin_expect(bad_bits == 0u, true)) {
-            if constexpr (!Paired && requires {
-                              output.resolve_segment(row, seg_base, seg_ld, seg_row, seg_tok_off);
-                          }) {
-                common::store_vec(
-                    seg_base + std::int64_t(token + seg_tok_off) * seg_ld + seg_row, packed);
-            } else {
-                common::store_vec(output.at(row, token), packed);
-            }
-        } else if (in_bounds) {
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                if ((bad_bits & (1u << j)) == 0u) output.store(row + j, token, out_y[j]);
-            }
-        }
-        unsigned bad_mask = __ballot_sync(0xffffffffu, in_bounds && bad_bits != 0u);
+
         if (__builtin_expect(bad_mask != 0u, false)) {
             while (bad_mask != 0u) {
                 const int src_lane = __ffs(bad_mask) - 1;
@@ -745,9 +740,9 @@ void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue e
             if (aligned8) {
                 const int tok_step =
                     (rows <= 2048 && cur_m <= 256) ? 1 : ((cur_m >= 64 && rows > 2048) ? 4 : 2);
-                const dim3 grid(static_cast<unsigned>((rows / 8 + 127) / 128),
+                const dim3 grid(static_cast<unsigned>((rows / 8 + 255) / 256),
                                 static_cast<unsigned>((cur_m + tok_step - 1) / tok_step));
-                volta_finish_gemm_vec8<Paired><<<grid, 128, 0, stream>>>(
+                volta_finish_gemm_vec8<Paired><<<grid, 256, 0, stream>>>(
                     p, prepared, weight, vals, weight_l2, tok_offset, cur_m, tok_step, k_err_coeff,
                     output, epilogue);
                 CUDA_CHECK(cudaGetLastError());
@@ -762,13 +757,13 @@ void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue e
     };
 
     // For K >= 256 (aligned), run a single-launch 2-level Volta HMMA.884 GEMM accumulating
-    // 2 consecutive BK=32 tiles (16 HMMA.884 RZ steps, <= 32u) into FP32 outer registers.
-    // Eliminates multi-launch K-chunked cuBLAS overhead while tightening k_err_coeff
-    // (~3.97e-6 for K=2048, ~5.90e-6 for K=4096, eager and CUDA-graph captured identically).
+    // 4 consecutive BK=32 tiles (32 HMMA.884 RZ steps, <= 64u) into FP32 outer registers.
+    // Eliminates multi-launch K-chunked cuBLAS overhead while keeping k_err_coeff tight
+    // (~4.94e-6 for K=2048, ~5.90e-6 for K=4096, eager and CUDA-graph captured identically).
     if (p.k >= 256 && (p.k & 7) == 0 && (p.rows & 3) == 0) {
         launch_volta_2level_gemm_f32(prepared.values, weight, values, p.tokens, p.rows, p.k,
                                      stream);
-        finish_slice(values, 0, p.tokens, volta_2level_flush2_err_coeff(p.k));
+        finish_slice(values, 0, p.tokens, volta_2level_flush4_err_coeff(p.k));
         return;
     }
 

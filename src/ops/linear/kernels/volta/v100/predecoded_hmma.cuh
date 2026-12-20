@@ -11,12 +11,11 @@ namespace ninfer::ops::detail {
 
 // Two-level Volta HMMA.884 pipelined mainloop: accumulates FlushTiles consecutive BK=32 tiles
 // (FlushTiles * 8 HMMA.884 RZ steps, <= 16*FlushTiles*u error) in FP32 `inner`, then folds into
-// FP32 `outer` registers. Compiled sm_70 resources (all STACK:0 LOCAL:0): 64x64 (128 thr, 132
-// regs, 16 KiB SMEM), 128x64 (128 thr, 214 regs, 24 KiB SMEM), 64x128 (128 thr, 220 regs, 24 KiB
-// SMEM), 128x128 (256 thr, 204 regs, 32 KiB SMEM). Yields a deterministic Higham Cauchy-Schwarz
-// bound ((16*FlushTiles + ceil(K/(32*FlushTiles)) + 2) * 6.02e-8 * ||x||_2 * ||w||_2) in a single
-// GEMM launch for any K (eager and CUDA-graph captured).
-template <typename BaseMma, int FlushTiles>
+// FP32 `outer` registers. When Fp64OuterSteps > 0 (must divide 8), every Fp64OuterSteps
+// consecutive k=4 HMMA.884 steps starts from 0.0f (<= 2*Fp64OuterSteps*u RZ error) and folds
+// directly into FP64 `accum_d` registers (e.g. Fp64OuterSteps=4 => k=16, <= 8.2*6.02e-8 = 4.9364e-7
+// for any K <= 16384 at ~168 regs, STACK:0 LOCAL:0).
+template <typename BaseMma, int FlushTiles, int Fp64OuterSteps = 0>
 class Volta2LevelMma : public BaseMma {
 public:
     using Base          = BaseMma;
@@ -32,6 +31,10 @@ public:
     using SharedStorage = typename BaseMma::SharedStorage;
 
     static_assert(FlushTiles >= 1 && (FlushTiles & (FlushTiles - 1)) == 0);
+    static_assert(Fp64OuterSteps == 0 ||
+                  (Fp64OuterSteps > 0 &&
+                   (BaseMma::kWarpGemmIterations % (Fp64OuterSteps > 0 ? Fp64OuterSteps : 1)) ==
+                       0));
 
     CUTLASS_DEVICE
     Volta2LevelMma(SharedStorage& shared_storage, int thread_idx, int warp_idx, int lane_idx)
@@ -61,8 +64,18 @@ public:
         iterator_B.clear_mask(gemm_k_iterations <= 1);
 
         constexpr int kElems = FragmentC::kElements;
+        constexpr bool kFp64 = (Fp64OuterSteps > 0);
         FragmentC inner;
         inner.clear();
+        FragmentC zero_c;
+        double accum_d[kFp64 ? kElems : 1];
+        if constexpr (kFp64) {
+            zero_c.clear();
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kElems; ++i) {
+                accum_d[i] = static_cast<double>(accum[i]);
+            }
+        }
         int sub = 0;
 
         CUTLASS_GEMM_LOOP
@@ -100,25 +113,65 @@ public:
                     iterator_B.clear_mask(gemm_k_iterations <= 2);
                 }
 
-                this->warp_mma(inner, warp_frag_A[warp_mma_k % 2], warp_frag_B[warp_mma_k % 2],
-                               inner);
+                if constexpr (kFp64) {
+                    if constexpr (Fp64OuterSteps == 1) {
+                        this->warp_mma(inner, warp_frag_A[warp_mma_k % 2],
+                                       warp_frag_B[warp_mma_k % 2], zero_c);
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int i = 0; i < kElems; ++i) {
+                            accum_d[i] += static_cast<double>(inner[i]);
+                        }
+                    } else {
+                        if ((warp_mma_k % Fp64OuterSteps) == 0) {
+                            this->warp_mma(inner, warp_frag_A[warp_mma_k % 2],
+                                           warp_frag_B[warp_mma_k % 2], zero_c);
+                        } else {
+                            this->warp_mma(inner, warp_frag_A[warp_mma_k % 2],
+                                           warp_frag_B[warp_mma_k % 2], inner);
+                        }
+                        if ((warp_mma_k % Fp64OuterSteps) == (Fp64OuterSteps - 1)) {
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int i = 0; i < kElems; ++i) {
+                                accum_d[i] += static_cast<double>(inner[i]);
+                            }
+                        }
+                    }
+                } else {
+                    this->warp_mma(inner, warp_frag_A[warp_mma_k % 2], warp_frag_B[warp_mma_k % 2],
+                                   inner);
+                }
             }
 
-            if constexpr (FlushTiles == 1) {
-                CUTLASS_PRAGMA_UNROLL
-                for (int i = 0; i < kElems; ++i) {
-                    accum[i] += inner[i];
-                }
-                inner.clear();
-            } else {
-                ++sub;
-                if (sub == FlushTiles || gemm_k_iterations == 1) {
+            if constexpr (!kFp64) {
+                if constexpr (FlushTiles == 1) {
                     CUTLASS_PRAGMA_UNROLL
                     for (int i = 0; i < kElems; ++i) {
                         accum[i] += inner[i];
                     }
                     inner.clear();
-                    sub = 0;
+                } else {
+                    ++sub;
+                    if (sub == FlushTiles) {
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int i = 0; i < kElems; ++i) {
+                            accum[i] += inner[i];
+                        }
+                        inner.clear();
+                        sub = 0;
+                    }
+                }
+            }
+        }
+        if constexpr (kFp64) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int i = 0; i < kElems; ++i) {
+                accum[i] = static_cast<float>(accum_d[i]);
+            }
+        } else if constexpr (FlushTiles > 1) {
+            if (sub != 0) {
+                CUTLASS_PRAGMA_UNROLL
+                for (int i = 0; i < kElems; ++i) {
+                    accum[i] += inner[i];
                 }
             }
         }
@@ -134,7 +187,8 @@ public:
     }
 };
 
-template <int TileM, int TileN, int FlushTiles = 2, int WarpM = 32, int WarpN = 32>
+template <int TileM, int TileN, int FlushTiles = 4, int WarpM = 32, int WarpN = 32,
+          int Fp64OuterSteps = 0>
 struct Volta2LevelGemmConfig {
     using BaseDeviceGemm = cutlass::gemm::device::Gemm<
         cutlass::half_t, cutlass::layout::RowMajor, cutlass::half_t, cutlass::layout::ColumnMajor,
@@ -145,7 +199,7 @@ struct Volta2LevelGemmConfig {
         cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, 2>;
 
     using BaseKernel = typename BaseDeviceGemm::GemmKernel;
-    using Mma2L      = Volta2LevelMma<typename BaseKernel::Mma, FlushTiles>;
+    using Mma2L      = Volta2LevelMma<typename BaseKernel::Mma, FlushTiles, Fp64OuterSteps>;
     using GemmKernel = cutlass::gemm::kernel::Gemm<
         Mma2L, typename BaseKernel::Epilogue, typename BaseKernel::ThreadblockSwizzle, false>;
 
@@ -178,20 +232,32 @@ struct Volta2LevelGemmConfig {
 inline void launch_volta_2level_gemm_f32(const half* x_ptr, const half* w_ptr, float* dst, int m,
                                          int n, int k, cudaStream_t stream) {
     if (m <= 96) {
-        Volta2LevelGemmConfig<64, 64, 2, 32, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
-    } else if (m >= 128 && n >= 4096) {
-        Volta2LevelGemmConfig<128, 128, 2, 64, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+        Volta2LevelGemmConfig<64, 64, 4, 32, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+    } else if ((m >= 128 && n >= 4096) || (m >= 512 && n >= 2048)) {
+        Volta2LevelGemmConfig<128, 128, 4, 64, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
     } else if (n >= 4096) {
-        Volta2LevelGemmConfig<64, 128, 2, 32, 64>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+        Volta2LevelGemmConfig<64, 128, 4, 32, 64>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
     } else {
-        Volta2LevelGemmConfig<128, 64, 2, 64, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+        Volta2LevelGemmConfig<128, 64, 4, 64, 32>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
     }
 }
 
-inline constexpr float volta_2level_flush2_err_coeff(int k) {
-    // Inner BK=64 = 16 HMMA.884 RZ steps (<= 32u) + ceil(K/64) FP32 RN outer adds + 2u safety.
-    const int outer_adds = (k + 63) / 64;
-    return static_cast<float>(32 + outer_adds + 2) * 6.02e-8f;
+inline void launch_volta_2level_fp64_outer_gemm_f32(const half* x_ptr, const half* w_ptr,
+                                                    float* dst, int m, int n, int k,
+                                                    cudaStream_t stream) {
+    Volta2LevelGemmConfig<64, 64, 1, 32, 32, 4>::launch(x_ptr, w_ptr, dst, m, n, k, stream);
+}
+
+inline constexpr float volta_2level_flush4_err_coeff(int k) {
+    // Inner BK=128 = 32 HMMA.884 RZ steps (<= 64u) + ceil(K/128) FP32 RN outer adds + 2u safety.
+    const int outer_adds = (k + 127) / 128;
+    return static_cast<float>(64 + outer_adds + 2) * 6.02e-8f;
+}
+
+inline constexpr float volta_2level_fp64_outer_k16_err_coeff() {
+    // Each k=16 block (4 HMMA.884 RZ steps from 0.0f) has <= 8u RZ error + FP64 outer sum (<= 1.2e-13)
+    // + 0.2u safety => 8.2 * 6.02e-8 = 4.9364e-7 for any K <= 16384.
+    return 8.2f * 6.02e-8f;
 }
 
 } // namespace ninfer::ops::detail

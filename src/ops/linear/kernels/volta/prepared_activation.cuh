@@ -327,6 +327,42 @@ __device__ __forceinline__ void volta_apply_pair_f64(const Epilogue& epilogue, O
     }
 }
 
+__device__ __forceinline__ void volta_swiglu_eval_err_fast(float g, float eb_g, float u, float eb_u,
+                                                           float& out_val, float& out_eb) {
+    const float p  = common::sigmoid(g);
+    const float sg = g * p;
+    out_val        = sg * u;
+    if (__builtin_expect(!isfinite(g) || !isfinite(u) || !isfinite(eb_g) || !isfinite(eb_u) ||
+                             !isfinite(out_val),
+                         false)) {
+        out_eb = __uint_as_float(0x7f800000u);
+        return;
+    }
+    if (__builtin_expect(g <= -87.0f || (g < 0.0f && (g - 1.002f * eb_g) <= -87.0f), false)) {
+        const float pad_g = fmaf(1.001f, eb_g, (2.0f * 1.1920929e-7f) * fabsf(g));
+        const float g_hi  = g + pad_g;
+        if (sg == 0.0f && isfinite(g_hi) && g_hi <= -115.0f && (fabsf(u) + eb_u) < 1.0e4f) {
+            out_eb = 0.0f;
+            return;
+        }
+        out_eb = __uint_as_float(0x7f800000u);
+        return;
+    }
+    // Analytical derivative upper bound on [g - eb_g, g + eb_g] without extra expf calls:
+    // max_x |SiLU''(x)| = 0.5 at x=0 -> |SiLU'(x)| <= |SiLU'(g)| + 0.52*eb_g (tight near -1.28),
+    // and for x < 0, |SiLU'(x)| <= sigmoid(g)*exp(eb_g)*(1+|g|+eb_g) (tight for g << -2).
+    float dsg = 1.102f * eb_g + (4.0f * 1.1920929e-7f) * fabsf(sg);
+    if (g < 0.0f && eb_g > 0.0f && eb_g <= 0.1f) {
+        const float d_local = fabsf(p * fmaf(g, 1.0f - p, 1.0f)) + 0.52f * eb_g;
+        const float d_tail  = p * fmaf(1.12f, eb_g, 1.002f) * (1.0f + fabsf(g) + eb_g);
+        const float deriv   = fminf(1.102f, fminf(d_local, d_tail));
+        const float tightened =
+            fmaf(deriv, eb_g, (6.0f * 1.1920929e-7f) * fabsf(sg) + 2.0e-38f);
+        dsg = fminf(dsg, tightened);
+    }
+    out_eb = dsg * fabsf(u) + (fabsf(sg) + dsg) * eb_u + (2.0f * 1.1920929e-7f) * fabsf(out_val);
+}
+
 __device__ __forceinline__ void volta_swiglu_eval_err(float g, float eb_g, float u, float eb_u,
                                                       float& out_val, float& out_eb) {
     const float sg = common::silu(g);
@@ -435,25 +471,74 @@ __device__ __forceinline__ bool volta_frag_tok_needs_fb(bool active, float y, fl
 }
 
 // Scale-invariant warp-collective post-BF16 L2 check for vec8 finishers (32 lanes x 8 rows = 256 rows).
-// Rounds each y[j] to BF16 once into out_packed (uint4 of 4 bf16x2 words) and evaluates
-// volta_bf16_exact_bin lazily only on elements with gross-check trigger or positive L2 excess.
+// Rounds each y[j] to BF16 once into out_packed (uint4 of 4 bf16x2 words), runs an exact single-pass
+// unnormalized fast-accept on normal FP32 warps (zero div/sqrt/FP64/second-pass), and falls back to
+// the full scale-invariant 2-pass exact-bin check on extreme exponents or borderline warps.
 __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, const float (&y)[8],
                                                              const float (&eb)[8],
                                                              uint4& out_packed) {
-    constexpr float kTau2 = (1.0f / 256.0f) * (1.0f / 256.0f);
-    unsigned elig_mask    = 0u;
-    unsigned well_mask    = 0u;
-    float max_y           = 0.0f;
-    out_packed            = uint4{};
+    constexpr float kTau2  = (1.0f / 256.0f) * (1.0f / 256.0f);
+    constexpr float kGross = 0.0026f;
+    out_packed             = uint4{};
+    float bfv[8]{};
+    bool fast_ok   = true;
+    float well_y2  = 0.0f;
+    float need_eb  = 0.0f;
+    float raw_ex_u = 0.0f;
     if (in_bounds) {
         const __nv_bfloat162 p0 = common::bf16x2_rn(y[0], y[1]);
         const __nv_bfloat162 p1 = common::bf16x2_rn(y[2], y[3]);
         const __nv_bfloat162 p2 = common::bf16x2_rn(y[4], y[5]);
         const __nv_bfloat162 p3 = common::bf16x2_rn(y[6], y[7]);
-        out_packed.x = *reinterpret_cast<const unsigned*>(&p0);
-        out_packed.y = *reinterpret_cast<const unsigned*>(&p1);
-        out_packed.z = *reinterpret_cast<const unsigned*>(&p2);
-        out_packed.w = *reinterpret_cast<const unsigned*>(&p3);
+        out_packed.x            = *reinterpret_cast<const unsigned*>(&p0);
+        out_packed.y            = *reinterpret_cast<const unsigned*>(&p1);
+        out_packed.z            = *reinterpret_cast<const unsigned*>(&p2);
+        out_packed.w            = *reinterpret_cast<const unsigned*>(&p3);
+        const float2 bf0        = common::bf16x2_bits_to_float2(out_packed.x);
+        const float2 bf1        = common::bf16x2_bits_to_float2(out_packed.y);
+        const float2 bf2        = common::bf16x2_bits_to_float2(out_packed.z);
+        const float2 bf3        = common::bf16x2_bits_to_float2(out_packed.w);
+        bfv[0] = bf0.x; bfv[1] = bf0.y; bfv[2] = bf1.x; bfv[3] = bf1.y;
+        bfv[4] = bf2.x; bfv[5] = bf2.y; bfv[6] = bf3.x; bfv[7] = bf3.y;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float ay = fabsf(y[j]);
+            const float ej = eb[j];
+            if (!(ay <= 1.0e12f && ej >= 0.0f && ej <= 1.0e12f) || (ay == 0.0f && ej > 0.0f)) {
+                fast_ok = false;
+            }
+            if (ej <= 0.125f * ay) well_y2 = fmaf(ay, ay, well_y2);
+            if (ej > kGross * ay) need_eb = fmaxf(need_eb, ej);
+            const float e_j  = 1.0002f * (fabsf(bfv[j] - y[j]) + ej);
+            const float e_sq = (e_j > 0.0f) ? fmaxf(e_j * e_j, 1.0e-36f) : 0.0f;
+            const float y_lo = fmaxf(0.0f, ay - ej);
+            raw_ex_u += fmaf(-kTau2, y_lo * y_lo, e_sq);
+        }
+    }
+    const bool all_fast_ok = __all_sync(0xffffffffu, fast_ok);
+    if (__builtin_expect(all_fast_ok, true)) {
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            well_y2 += __shfl_xor_sync(0xffffffffu, well_y2, d);
+            need_eb = fmaxf(need_eb, __shfl_xor_sync(0xffffffffu, need_eb, d));
+            raw_ex_u += __shfl_xor_sync(0xffffffffu, raw_ex_u, d);
+        }
+        // Soundness: need_eb^2 <= 0.998*(kGross^2/256)*well_y2 proves need_eb < kGross*rms_well
+        // (and for every !well element, |y| < 8*eb < 0.021*rms_well < max_well_y); raw_ex_u <=
+        // -5e-4*kTau2*well_y2 exceeds worst-case 256-term FP32 sum rounding (<= 3.4e-10*well_y2) by >20x.
+        if (__builtin_expect(
+                well_y2 >= 1.0e-12f && isfinite(well_y2) &&
+                    (need_eb * need_eb <= (0.998f * kGross * kGross * (1.0f / 256.0f)) * well_y2) &&
+                    (raw_ex_u <= -(5.0e-4f * kTau2) * well_y2),
+                true)) {
+            return 0u;
+        }
+    }
+
+    unsigned elig_mask = 0u;
+    unsigned well_mask = 0u;
+    float max_y        = 0.0f;
+    if (in_bounds) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             if (isfinite(y[j]) && isfinite(eb[j]) && !volta_bf16_near_ovf_mid(y[j], eb[j])) {
@@ -496,15 +581,8 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
     unsigned bad_bits   = 0u;
     unsigned gross_bits = 0u;
     float raw_tot_ex    = 0.0f;
-    float bfv[8]{};
     float raw_ex_v[8]{};
     if (in_bounds) {
-        const float2 bf0 = common::bf16x2_bits_to_float2(out_packed.x);
-        const float2 bf1 = common::bf16x2_bits_to_float2(out_packed.y);
-        const float2 bf2 = common::bf16x2_bits_to_float2(out_packed.z);
-        const float2 bf3 = common::bf16x2_bits_to_float2(out_packed.w);
-        bfv[0] = bf0.x; bfv[1] = bf0.y; bfv[2] = bf1.x; bfv[3] = bf1.y;
-        bfv[4] = bf2.x; bfv[5] = bf2.y; bfv[6] = bf3.x; bfv[7] = bf3.y;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             if ((elig_mask & (1u << j)) == 0u) {
@@ -526,7 +604,7 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
                 continue;
             }
             raw_ex_v[j] = ex_tmp;
-            if ((y[j] == 0.0f && eb[j] > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s))) {
+            if ((y[j] == 0.0f && eb[j] > 0.0f) || (eb_s > kGross * fmaxf(y_s, rms_s))) {
                 gross_bits |= (1u << j);
             } else {
                 raw_tot_ex += ex_tmp;
