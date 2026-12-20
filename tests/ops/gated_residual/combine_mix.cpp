@@ -472,7 +472,8 @@ void add_combine_mix_cases(OpSuite& suite) {
                                   bytes;
             }
 #if NINFER_TARGET_V100
-            // Turn 3 P1 #6: fused HC decode workspace must stay <= baseline 9ef68b872.
+            // Turn 3/5 P1 #6: fused HC decode workspace must stay <= baseline 9ef68b872 across ALL
+            // decode sizes including M=1,2.
             {
                 const ops::HcFp8FinalMixProfile fp{p.down, p.up};
                 struct Cap {
@@ -480,7 +481,8 @@ void add_combine_mix_cases(OpSuite& suite) {
                     std::size_t block_base;
                     std::size_t final_base;
                 };
-                for (auto c : {Cap{4, 135680u, 135232u}, Cap{8, 271104u, 270464u},
+                for (auto c : {Cap{1, 36928u, 36928u}, Cap{2, 73856u, 73856u},
+                               Cap{4, 135680u, 135232u}, Cap{8, 271104u, 270464u},
                                Cap{16, 541952u, 540928u}, Cap{32, 820992u, 820992u}}) {
                     const auto cb = ops::hc_combine_norm_mix_workspace_capacity_bytes(p, c.m, c.m);
                     const auto cf = ops::hc_combine_norm_mix_workspace_capacity_bytes(fp, c.m, c.m);
@@ -597,6 +599,86 @@ void add_combine_mix_cases(OpSuite& suite) {
             for (int m : {1, 2, 4, 8, 16, 33, 1025})
                 failed += fp8_case(weights, catalog, norm, ref, {m, false, false, true, A16Only},
                                    /*exact_output=*/true);
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+    suite.add(
+        "combine-norm-mix/fp8/turn5-collapse-and-inject",
+        [] {
+            // Turn 5 P1 #5 (fused final 4-stream collapse cancellation: z_norm=[2^60, 1, -2^60, 0] -> 0.125)
+            // + Turn 5 P1 #7 (fused HC injection cancellation: w_inj=[2^26, 1, -2^26] -> 1.124353).
+            mix::fp8::Weights weights(mix::fp8::Pattern::Zero, 2048, 256);
+            for (int r = 0; r < 256; ++r) {
+                quantized_weight::detail::store_u16_le(
+                    weights.down.payload, weights.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+            }
+            for (int r = 0; r < 8192; ++r) {
+                quantized_weight::detail::store_u16_le(
+                    weights.up.payload, weights.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+            }
+            std::fill(weights.inject.bits.begin(), weights.inject.bits.end(), f32_to_bf16(0.F));
+            weights.inject.bits[1] = f32_to_bf16(std::ldexp(1.F, 26));
+            weights.inject.bits[2] = f32_to_bf16(1.F);
+            weights.inject.bits[3] = f32_to_bf16(-std::ldexp(1.F, 26));
+            weights.dd.copy_from_host(weights.down.payload.data(), weights.dd.bytes());
+            weights.du.copy_from_host(weights.up.payload.data(), weights.du.bytes());
+            weights.dj.copy_from_host(weights.inject.bits.data(), weights.dj.bytes());
+
+            hc::Fixture catalog(Form::CombineNorm, Catalog, false, 2048);
+            catalog.set(hc::Pattern::Zero);
+            catalog.epsilon = 1e-12F;
+            for (int c = 0; c < Catalog; ++c) {
+                for (int s = 0; s < 3; ++s) {
+                    const std::size_t sbase = (std::size_t(c) * 4 + s) * 2048;
+                    for (int d = 0; d < 2048; ++d) catalog.h[sbase + d] = 1.F;
+                }
+            }
+            std::fill(catalog.weight.begin(), catalog.weight.end(), 0.F);
+            const float huge60           = std::ldexp(1.F, 60);
+            catalog.weight[0 * 2048 + 0] = huge60;
+            catalog.weight[2 * 2048 + 0] = -huge60;
+            const auto e                 = cuda_environment().context.execution_view();
+            catalog.upload(e.stream());
+
+            int failed         = 0;
+            const float exp_j0 = 2.F / (1.F + std::exp(-0.25F)); // 1.124353
+            for (int m : {1, 2, 4, 8, 16, 33, 1025}) {
+                hc::Fixture n(Form::CombineNorm, m, false, 2048);
+                n.epsilon = catalog.epsilon;
+                n.weight  = catalog.weight;
+                for (int c = 0; c < m; ++c) {
+                    const int src = c % Catalog;
+                    std::copy_n(catalog.h.data() + std::size_t(src) * 8192, 8192,
+                                n.h.data() + std::size_t(c) * 8192);
+                    std::copy_n(catalog.block.data() + std::size_t(src) * 2048, 2048,
+                                n.block.data() + std::size_t(c) * 2048);
+                    std::copy_n(catalog.injection.data() + std::size_t(src) * 4, 4,
+                                n.injection.data() + std::size_t(c) * 4);
+                }
+                n.upload(e.stream());
+                mix::fp8::Fixture v(weights, m, false, A16Only);
+                const auto cap =
+                    ops::hc_combine_norm_mix_workspace_capacity_bytes(weights.bound, m, m);
+                GuardedDeviceBuffer storage(std::max<std::size_t>(256, cap));
+                MemoryArena arena(storage.span());
+                ops::hc_combine_norm_mix(n.th, n.tb, n.tj, n.tw, n.epsilon, weights.bound, arena,
+                                         n.tr, v.x, v.j, e);
+                cuda_synchronize(e.stream());
+                const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                const auto aj = from_device<float>(v.j.data, std::size_t(4) * m);
+                for (int c = 0; c < m; ++c) {
+                    const float gx = ax[std::size_t(c) * 2048 + 0];
+                    const float gj = aj[std::size_t(c) * 4 + 0];
+                    if (!std::isfinite(gx) || std::fabs(gx - 0.125F) > 0.002F ||
+                        !std::isfinite(gj) || std::fabs(gj - exp_j0) > 1e-4F) {
+                        std::cerr << "combine-norm-mix turn5 collapse+inj M=" << m << " col=" << c
+                                  << " gx=" << gx << " (exp 0.125) gj=" << gj << " (exp " << exp_j0
+                                  << ")\n";
+                        ++failed;
+                        break;
+                    }
+                }
+            }
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});

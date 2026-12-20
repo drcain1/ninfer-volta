@@ -706,7 +706,7 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                 ops::volta_prepack_fp8_qpn(bw, exec);
                 ninfer::test::cuda_synchronize(exec.stream());
 
-                for (int BT : {5, 17, 33}) {
+                for (int BT : {5, 17, 33, 96, 97}) {
                     std::vector<std::uint16_t> bhx(std::size_t(BT) * BK,
                                                    ninfer::test::f32_to_bf16(0.0F));
                     for (int t = 0; t < BT; ++t) {
@@ -727,23 +727,43 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                     bdx.copy_from_host(bhx.data(), bdx.size());
                     Tensor btx(bdx.span(), DType::BF16, {BK, BT});
                     Tensor btout(bdout.span(), DType::BF16, {BN, BT});
-                    MemoryArena barena(bdws.span());
-                    ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);
-                    ninfer::test::cuda_synchronize(exec.stream());
-
-                    std::vector<std::uint16_t> bgot(std::size_t(BN) * BT);
-                    CUDA_CHECK(cudaMemcpy(bgot.data(), bdout.data(), bdout.size(),
-                                          cudaMemcpyDeviceToHost));
                     const float exp_b = std::ldexp(7.5F, -23);
-                    for (int idx = 0; idx < BN * BT; ++idx) {
-                        const float gv = ninfer::test::bf16_to_f32(bgot[idx]);
-                        if (!std::isfinite(gv) ||
-                            std::fabs(gv - exp_b) > exp_b * (1.0F / 128.0F)) {
-                            std::cerr << "volta thin_qpn surviving-delta T=" << BT
-                                      << " idx=" << idx << " got=" << gv << " expected=" << exp_b
-                                      << '\n';
-                            ++failures;
-                            break;
+                    const int bmodes  = (BT >= 96) ? 2 : 1;
+                    for (int bm = 0; bm < bmodes; ++bm) {
+                        const bool captured = (bm == 1);
+                        CUDA_CHECK(cudaMemsetAsync(bdout.data(), 0, bdout.size(), exec.stream()));
+                        MemoryArena barena(bdws.span());
+                        if (!captured) {
+                            ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);
+                        } else {
+                            cudaGraph_t graph        = nullptr;
+                            cudaGraphExec_t graph_ex = nullptr;
+                            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(),
+                                                              cudaStreamCaptureModeThreadLocal));
+                            ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);
+                            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+                            CUDA_CHECK(
+                                cudaGraphInstantiate(&graph_ex, graph, nullptr, nullptr, 0));
+                            CUDA_CHECK(cudaGraphLaunch(graph_ex, exec.stream()));
+                            ninfer::test::cuda_synchronize(exec.stream());
+                            CUDA_CHECK(cudaGraphExecDestroy(graph_ex));
+                            CUDA_CHECK(cudaGraphDestroy(graph));
+                        }
+                        ninfer::test::cuda_synchronize(exec.stream());
+
+                        std::vector<std::uint16_t> bgot(std::size_t(BN) * BT);
+                        CUDA_CHECK(cudaMemcpy(bgot.data(), bdout.data(), bdout.size(),
+                                              cudaMemcpyDeviceToHost));
+                        for (int idx = 0; idx < BN * BT; ++idx) {
+                            const float gv = ninfer::test::bf16_to_f32(bgot[idx]);
+                            if (!std::isfinite(gv) ||
+                                std::fabs(gv - exp_b) > exp_b * (1.0F / 128.0F)) {
+                                std::cerr << "volta thin_qpn surviving-delta T=" << BT
+                                          << " captured=" << captured << " idx=" << idx
+                                          << " got=" << gv << " expected=" << exp_b << '\n';
+                                ++failures;
+                                break;
+                            }
                         }
                     }
                 }
@@ -850,7 +870,7 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
             ops::volta_prepack_fp8_qpn(w, exec);
             ninfer::test::cuda_synchronize(exec.stream());
 
-            for (int T : {17, 33}) {
+            for (int T : {17, 33, 96, 97}) {
                 std::vector<std::uint16_t> hx(std::size_t(T) * K,
                                               ninfer::test::f32_to_bf16(0.0F));
                 // Token 0: inter-chunk cancellation x[0]=2^30, x[17]=1, x[32]=-2^30 -> row 0 = 1
@@ -885,32 +905,52 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                 dx.copy_from_host(hx.data(), dx.size());
                 Tensor tx(dx.span(), DType::BF16, {K, T});
                 Tensor tout(dout.span(), DType::BF16, {N, T});
-                MemoryArena arena(dws.span());
-                ops::linear(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
-                ninfer::test::cuda_synchronize(exec.stream());
+                const int modes = (T >= 96) ? 2 : 1;
+                for (int mode = 0; mode < modes; ++mode) {
+                    const bool captured = (mode == 1);
+                    CUDA_CHECK(cudaMemsetAsync(dout.data(), 0, dout.size(), exec.stream()));
+                    MemoryArena arena(dws.span());
+                    if (!captured) {
+                        ops::linear(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                    } else {
+                        cudaGraph_t graph        = nullptr;
+                        cudaGraphExec_t graph_ex = nullptr;
+                        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(),
+                                                          cudaStreamCaptureModeThreadLocal));
+                        ops::linear(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+                        CUDA_CHECK(cudaGraphInstantiate(&graph_ex, graph, nullptr, nullptr, 0));
+                        CUDA_CHECK(cudaGraphLaunch(graph_ex, exec.stream()));
+                        ninfer::test::cuda_synchronize(exec.stream());
+                        CUDA_CHECK(cudaGraphExecDestroy(graph_ex));
+                        CUDA_CHECK(cudaGraphDestroy(graph));
+                    }
+                    ninfer::test::cuda_synchronize(exec.stream());
 
-                std::vector<std::uint16_t> got(std::size_t(N) * T);
-                CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
-                const float g0_t0  = ninfer::test::bf16_to_f32(got[0 * N + 0]);
-                const float g1_t0  = ninfer::test::bf16_to_f32(got[0 * N + 1]);
-                const float g2_t0  = ninfer::test::bf16_to_f32(got[0 * N + 2]);
-                const float g3_t1  = ninfer::test::bf16_to_f32(got[1 * N + 3]);
-                const float g4_t2  = ninfer::test::bf16_to_f32(got[2 * N + 4]);
-                const float g0_t3  = ninfer::test::bf16_to_f32(got[3 * N + 0]);
-                const float g0_tl  = ninfer::test::bf16_to_f32(got[std::size_t(T - 1) * N + 0]);
-                const float exp126 = std::ldexp(1.0F, 126);
-                const float exp_r4 = 75.0F / 8192.0F;
-                if (!std::isfinite(g0_t0) || std::fabs(g0_t0 - 1.0F) > 1e-2F || !std::isnan(g1_t0) ||
-                    !std::isnan(g2_t0) || !std::isfinite(g3_t1) ||
-                    std::fabs(g3_t1 - exp126) > exp126 * 0.01F || !std::isfinite(g4_t2) ||
-                    std::fabs(g4_t2 - exp_r4) > exp_r4 * 0.02F || !std::isfinite(g0_t3) ||
-                    std::fabs(g0_t3 - 1.0F) > 1e-2F || !std::isfinite(g0_tl) ||
-                    std::fabs(g0_tl - 1.0F) > 1e-2F) {
-                    std::cerr << "volta fp8 adversarial T=" << T << " g0_t0=" << g0_t0
-                              << " g1_t0=" << g1_t0 << " g2_t0=" << g2_t0 << " g3_t1=" << g3_t1
-                              << " g4_t2=" << g4_t2 << " g0_t3=" << g0_t3 << " g0_tl=" << g0_tl
-                              << '\n';
-                    ++failures;
+                    std::vector<std::uint16_t> got(std::size_t(N) * T);
+                    CUDA_CHECK(
+                        cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
+                    const float g0_t0  = ninfer::test::bf16_to_f32(got[0 * N + 0]);
+                    const float g1_t0  = ninfer::test::bf16_to_f32(got[0 * N + 1]);
+                    const float g2_t0  = ninfer::test::bf16_to_f32(got[0 * N + 2]);
+                    const float g3_t1  = ninfer::test::bf16_to_f32(got[1 * N + 3]);
+                    const float g4_t2  = ninfer::test::bf16_to_f32(got[2 * N + 4]);
+                    const float g0_t3  = ninfer::test::bf16_to_f32(got[3 * N + 0]);
+                    const float g0_tl  = ninfer::test::bf16_to_f32(got[std::size_t(T - 1) * N + 0]);
+                    const float exp126 = std::ldexp(1.0F, 126);
+                    const float exp_r4 = 75.0F / 8192.0F;
+                    if (!std::isfinite(g0_t0) || std::fabs(g0_t0 - 1.0F) > 1e-2F ||
+                        !std::isnan(g1_t0) || !std::isnan(g2_t0) || !std::isfinite(g3_t1) ||
+                        std::fabs(g3_t1 - exp126) > exp126 * 0.01F || !std::isfinite(g4_t2) ||
+                        std::fabs(g4_t2 - exp_r4) > exp_r4 * 0.02F || !std::isfinite(g0_t3) ||
+                        std::fabs(g0_t3 - 1.0F) > 1e-2F || !std::isfinite(g0_tl) ||
+                        std::fabs(g0_tl - 1.0F) > 1e-2F) {
+                        std::cerr << "volta fp8 adversarial T=" << T << " captured=" << captured
+                                  << " g0_t0=" << g0_t0 << " g1_t0=" << g1_t0 << " g2_t0=" << g2_t0
+                                  << " g3_t1=" << g3_t1 << " g4_t2=" << g4_t2 << " g0_t3=" << g0_t3
+                                  << " g0_tl=" << g0_tl << '\n';
+                        ++failures;
+                    }
                 }
             }
             return failures;

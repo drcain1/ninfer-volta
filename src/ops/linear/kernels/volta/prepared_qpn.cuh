@@ -436,11 +436,14 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
                         : fabsf(volta_apply_scales_safe(peak_sum, inv, wf));
                 const float res_eb =
                     dense_r ? ((kWMax * fabsf(wf)) * tile.residuals.value[1]) : 0.0f;
-                eb_proj = (2.0f * 5.9604645e-8f) *
-                              (peak_steps * peak_out +
-                               (3.05f * kWMax * fabsf(wf)) * volta_tile_x_l1(tile) +
-                               fabsf(out_val)) +
-                          res_eb;
+                const float raw_eb = (2.0f * 5.9604645e-8f) *
+                                         (peak_steps * peak_out +
+                                          (3.05f * kWMax * fabsf(wf)) * volta_tile_x_l1(tile) +
+                                          fabsf(out_val)) +
+                                     res_eb;
+                const bool nz_sup = (volta_tile_x_l1(tile) > 0.0f) || (peak_sum > 0.0f) ||
+                                    (dense_r && tile.residuals.value[1] > 0.0f);
+                eb_proj = volta_guard_proj_underflow(out_val, value, wf, nz_sup, raw_eb);
             }
             if constexpr (Paired) {
                 const float u_v     = __shfl_xor_sync(0xffffffffu, out_val, 16);
@@ -991,10 +994,13 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
                 const bool l2_bad  = !isfinite(xw_l2) || !isfinite(w_l2) || !isfinite(pk_out) ||
                                      (x_sq_tot > 0.0f && w_sq_tot > 0.0f && xw_l2 == 0.0f);
                 const float under_eb = volta_scaled64_under_eb(err_l1, w_l2, wf_abs, kWMax);
-                eb_hot = l2_bad ? __uint_as_float(0x7f800000u)
-                                : (peak_coeff * pk_out +
-                                   kBatchL2Coeff * (4.0f * xw_l2 * wf_abs) + under_eb +
-                                   (2.0f * 5.9604645e-8f) * fabsf(val));
+                const float raw_eb   = l2_bad ? __uint_as_float(0x7f800000u)
+                                              : (peak_coeff * pk_out +
+                                                 kBatchL2Coeff * (4.0f * xw_l2 * wf_abs) + under_eb +
+                                                 (2.0f * 5.9604645e-8f) * fabsf(val));
+                const bool nz_sup    = (x_sq_tot > 0.0f && w_sq_tot > 0.0f) || (peak_sum > 0.0f) ||
+                                       (err_l1 > 0.0f && w_sq_tot > 0.0f);
+                eb_hot = volta_guard_proj_underflow(val, value, wf, nz_sup, raw_eb);
             }
             if constexpr (Paired) {
                 const float u_v     = __shfl_xor_sync(0xffffffffu, val, 16);
@@ -1338,18 +1344,22 @@ __global__ __launch_bounds__(128, 4) void volta_direct_qpn_splitk_reduce(
 #pragma unroll
         for (int s = 0; s < SplitK; ++s)
             value += partials[(std::int64_t(s) * tokens + token) * p.rows + row];
-        const float wf     = volta_weight_factor(p, row);
-        value              = volta_apply_scales_safe(value, 4.0f, wf);
-        const float pk_out = fabsf(volta_apply_scales_safe(peak_sum, 4.0f, wf));
-        const float wf_abs = fabsf(wf);
-        const float w_l2   = sqrtf(w_sq_tot);
-        const float xw_l2  = sqrtf(x_sq_tot) * w_l2;
-        const bool l2_bad  = !isfinite(xw_l2) || !isfinite(w_l2) || !isfinite(pk_out) ||
-                             (x_sq_tot > 0.0f && w_sq_tot > 0.0f && xw_l2 == 0.0f);
+        const float raw_acc  = value;
+        const float wf       = volta_weight_factor(p, row);
+        value                = volta_apply_scales_safe(value, 4.0f, wf);
+        const float pk_out   = fabsf(volta_apply_scales_safe(peak_sum, 4.0f, wf));
+        const float wf_abs   = fabsf(wf);
+        const float w_l2     = sqrtf(w_sq_tot);
+        const float xw_l2    = sqrtf(x_sq_tot) * w_l2;
+        const bool l2_bad    = !isfinite(xw_l2) || !isfinite(w_l2) || !isfinite(pk_out) ||
+                               (x_sq_tot > 0.0f && w_sq_tot > 0.0f && xw_l2 == 0.0f);
         const float under_eb = volta_scaled64_under_eb(err_l1_tot, w_l2, wf_abs, 448.0f);
-        eb_full = l2_bad ? __uint_as_float(0x7f800000u)
-                         : (peak_coeff * pk_out + kBatchL2Coeff * (4.0f * xw_l2 * wf_abs) +
-                            under_eb + (2.0f * 5.9604645e-8f) * fabsf(value));
+        const float raw_eb   = l2_bad ? __uint_as_float(0x7f800000u)
+                                      : (peak_coeff * pk_out + kBatchL2Coeff * (4.0f * xw_l2 * wf_abs) +
+                                         under_eb + (2.0f * 5.9604645e-8f) * fabsf(value));
+        const bool nz_sup    = (x_sq_tot > 0.0f && w_sq_tot > 0.0f) || (peak_sum > 0.0f) ||
+                               (err_l1_tot > 0.0f && w_sq_tot > 0.0f);
+        eb_full              = volta_guard_proj_underflow(value, raw_acc, wf, nz_sup, raw_eb);
         final_v = value;
         if constexpr (volta_epilogue_has_addend_v<Epilogue>) {
             const float addend = volta_epilogue_addend(epilogue, row, token);

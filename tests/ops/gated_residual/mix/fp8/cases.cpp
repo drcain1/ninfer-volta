@@ -251,10 +251,13 @@ void add_fp8_mix_cases(OpSuite& suite) {
                         intervals(final);
                     }
 #if NINFER_TARGET_V100
-                // Turn 3 P1 #6: standalone HC decode workspace must stay <= baseline 9ef68b872.
+                // Turn 3/5 P1 #6: standalone HC decode workspace must stay <= baseline 9ef68b872
+                // across ALL decode sizes including M=1,2.
                 if (width == 2048) {
                     const ops::HcFp8FinalMixProfile final_p{p.down, p.up};
-                    for (auto [m, max_bytes] : {std::pair<int, std::size_t>{4, 70656u},
+                    for (auto [m, max_bytes] : {std::pair<int, std::size_t>{1, 4160u},
+                                                {2, 8320u},
+                                                {4, 70656u},
                                                 {8, 140544u},
                                                 {16, 280320u},
                                                 {32, 296704u}}) {
@@ -642,6 +645,154 @@ void add_fp8_mix_cases(OpSuite& suite) {
                                     std::cerr << "HC up-hmma-cancellation M=" << m << " col=" << c
                                               << " got=" << got_f0 << " expected=" << exp_f0
                                               << '\n';
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    return failed;
+                },
+                {{"format", "fp8"}, {"width", "2048"}});
+            suite.add(
+                "block-mix/fp8/h2048/turn5-adversarial",
+                [=] {
+                    auto e     = cuda_environment().context.execution_view();
+                    int failed = 0;
+                    // Turn 5 P1 #1: M<=2 norm underflow before up-scale amplification
+                    // (z=[1, 2^-30], down scales=2^-80, up={+1,-1}*2^111 -> feature 0 ~= 0.182765).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        w.down.payload[std::size_t(0) * w.total + 0] = 0x48u; // 4.0
+                        w.down.payload[std::size_t(0) * w.total + 1] = 0x48u; // 4.0
+                        w.down.payload[std::size_t(1) * w.total + 0] = 0x48u; // 4.0
+                        for (int r = 0; r < rank; ++r) {
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * r,
+                                f32_to_bf16(std::ldexp(1.F, -80)));
+                        }
+                        w.up.payload[std::size_t(0) * rank + 0] = 0x38u; // +1.0
+                        w.up.payload[std::size_t(0) * rank + 1] = 0xb8u; // -1.0
+                        quantized_weight::detail::store_u16_le(w.up.payload, w.up.scale_plane_offset,
+                                                               f32_to_bf16(std::ldexp(1.F, 111)));
+                        w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                        w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+                        std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            values[std::size_t(tok) * w.total + 0] = 1.F;
+                            values[std::size_t(tok) * w.total + 1] = std::ldexp(1.F, -30);
+                        }
+                        const float exp_f0 = 0.25F / (1.F + std::exp(-1.F)); // 0.182764645
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, false, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got = actual[std::size_t(c) * width + 0];
+                                if (!std::isfinite(got) || std::fabs(got - exp_f0) > 0.002F) {
+                                    std::cerr << "HC turn5-P1#1 norm-underflow M=" << m << " col=" << c
+                                              << " got=" << got << " expected=" << exp_f0 << '\n';
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Turn 5 P1 #2: single-bin 53-bit up-dot cancellation (A, A, A+1, A where A=2^52)
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        for (int r : {0, 4, 8, 12}) {
+                            w.down.payload[std::size_t(r) * w.total + 0] = 0x48u; // 4.0
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * r,
+                                f32_to_bf16(std::ldexp(1.F, 52)));
+                        }
+                        w.down.payload[std::size_t(8) * w.total + 1] = 0x48u; // 4.0
+                        w.up.payload[std::size_t(0) * rank + 0]      = 0x38u; // +1.0
+                        w.up.payload[std::size_t(0) * rank + 4]      = 0xb8u; // -1.0
+                        w.up.payload[std::size_t(0) * rank + 8]      = 0x38u; // +1.0
+                        w.up.payload[std::size_t(0) * rank + 12]     = 0xb8u; // -1.0
+                        quantized_weight::detail::store_u16_le(w.up.payload, w.up.scale_plane_offset,
+                                                               f32_to_bf16(1.F));
+                        w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                        w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+                        std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            values[std::size_t(tok) * w.total + 0] = 1.F;
+                            values[std::size_t(tok) * w.total + 1] = std::ldexp(1.F, -52);
+                        }
+                        const float exp_f0 = 0.25F / (1.F + std::exp(-1.F)); // 0.182764645
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, false, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float got = actual[std::size_t(c) * width + 0];
+                                if (!std::isfinite(got) || std::fabs(got - exp_f0) > 0.002F) {
+                                    std::cerr << "HC turn5-P1#2 single-bin-up M=" << m << " col=" << c
+                                              << " got=" << got << " expected=" << exp_f0 << '\n';
+                                    ++failed;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    // Turn 5 P1 #5 (final 4-stream collapse cancellation: z=[2^60, 1, -2^60, 0] -> 0.125)
+                    // + Turn 5 P1 #7 (HC injection cancellation: w_inj=[2^26, 1, -2^26] -> 1.124353).
+                    {
+                        f::Weights w(f::Pattern::Zero, width, rank);
+                        for (int r = 0; r < rank; ++r) {
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                        }
+                        for (int r = 0; r < w.total; ++r) {
+                            quantized_weight::detail::store_u16_le(
+                                w.up.payload, w.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                        }
+                        std::fill(w.inject.bits.begin(), w.inject.bits.end(), f32_to_bf16(0.F));
+                        w.inject.bits[1] = f32_to_bf16(std::ldexp(1.F, 26));
+                        w.inject.bits[2] = f32_to_bf16(1.F);
+                        w.inject.bits[3] = f32_to_bf16(-std::ldexp(1.F, 26));
+                        w.dd.copy_from_host(w.down.payload.data(), w.dd.bytes());
+                        w.du.copy_from_host(w.up.payload.data(), w.du.bytes());
+                        w.dj.copy_from_host(w.inject.bits.data(), w.dj.bytes());
+
+                        std::vector<float> values(std::size_t(w.total) * f::Catalog, 0.F);
+                        const float huge60 = std::ldexp(1.F, 60);
+                        for (int tok = 0; tok < f::Catalog; ++tok) {
+                            const std::size_t base = std::size_t(tok) * w.total;
+                            values[base + 0 * width + 0] = huge60;
+                            values[base + 1 * width + 0] = 1.F;
+                            values[base + 2 * width + 0] = -huge60;
+                            values[base + 3 * width + 0] = 0.F;
+                            values[base + 1]             = 1.F;
+                            values[base + 2]             = 1.F;
+                            values[base + 3]             = 1.F;
+                        }
+                        const float exp_j0 = 2.F / (1.F + std::exp(-0.25F)); // 1.124353
+                        for (int m : {1, 2, 4, 16, 33, 1025}) {
+                            f::Fixture fixture(w, m, false, A16Only);
+                            fixture.upload(values, e.stream());
+                            fixture.invoke(e);
+                            cuda_synchronize(e.stream());
+                            const auto actual_x =
+                                from_device_bf16(fixture.x.data, std::size_t(width) * m);
+                            const auto actual_j =
+                                from_device<float>(fixture.j.data, std::size_t(4) * m);
+                            for (int c = 0; c < m; ++c) {
+                                const float gx = actual_x[std::size_t(c) * width + 0];
+                                const float gj = actual_j[std::size_t(c) * 4 + 0];
+                                if (!std::isfinite(gx) || std::fabs(gx - 0.125F) > 0.002F ||
+                                    !std::isfinite(gj) || std::fabs(gj - exp_j0) > 1e-4F) {
+                                    std::cerr << "HC turn5-P1#5/#7 collapse+inj M=" << m
+                                              << " col=" << c << " gx=" << gx << " (exp 0.125)"
+                                              << " gj=" << gj << " (exp " << exp_j0 << ")\n";
                                     ++failed;
                                     break;
                                 }

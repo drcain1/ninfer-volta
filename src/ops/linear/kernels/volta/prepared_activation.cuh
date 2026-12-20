@@ -700,6 +700,22 @@ __device__ __forceinline__ float volta_apply_scales_safe_256(float acc, float in
         static_cast<double>(wf));
 }
 
+// Guard against final FP32 projection underflow (zero or subnormal when raw_acc*wf != 0) or
+// FP32 error-bound underflow to 0 when nonzero operands exist, preventing silent zero acceptance
+// before multiplicative or nonlinear fused epilogues (SwiGLU, GDN causal conv).
+__device__ __forceinline__ float volta_guard_proj_underflow(float val, float raw_acc, float wf,
+                                                            bool nonzero_support, float eb) {
+    if (__builtin_expect(!isfinite(val) || !isfinite(eb), false))
+        return __uint_as_float(0x7f800000u);
+    if (__builtin_expect(
+            wf != 0.0f &&
+                ((raw_acc != 0.0f && fabsf(val) < 1.18e-38f) || (nonzero_support && eb <= 0.0f)),
+            false)) {
+        return __uint_as_float(0x7f800000u);
+    }
+    return eb;
+}
+
 template <class Operands>
 __device__ __forceinline__ double volta_correct_f64(Operands p, int row, int token, double value,
                                                     const VoltaActivationResiduals& residuals) {

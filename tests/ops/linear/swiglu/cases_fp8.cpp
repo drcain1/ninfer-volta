@@ -43,10 +43,11 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
     add_profile(suite,
                 {QType::NVFP4, 34816, 5120, 17408, 9183U, ops::LinearPolicy::A16Only, 0.f, true},
                 std::array{1, 5, 16, 32, 65, 127}, std::array{5, 65});
-    // Turn 4 P1 #3: negative-gate SiLU underflow * large up (g=-104, u=2^127 -> -1.20564e-5;
-    // g=-90, u=2^128 -> -25.0945 not NaN; g=-89, u=1 -> -1.9825e-37) across packed/unpacked paths.
+    // Turn 4 P1 #3 (negative-gate SiLU underflow * large up) + Turn 5 P1 #4 (FP32 gate projection
+    // underflow: x[0]=2^-20, w_g=-2^-6, sc_g=2^-126, w_u=1, sc_u=2^120 -> -2^-53) + Turn 5 P2 #8
+    // (reach T={96, 97} predecoded GEMM thresholds in both eager cuBLAS and captured CUTLASS modes).
     suite.add(
-        linear_suite::Case{"fp8/34816x5120/volta-swiglu-adversarial", "fp8", 34816, 5120, 64,
+        linear_suite::Case{"fp8/34816x5120/volta-swiglu-adversarial", "fp8", 34816, 5120, 97,
                            linear_suite::policy_bit(ops::LinearPolicy::A16Only),
                            linear_suite::Execution::Eager},
         [] {
@@ -55,9 +56,12 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
             constexpr int rows = 34816, k = 5120, half = rows / 2;
             struct SubCase {
                 const char* name;
+                std::uint8_t gate_code;
                 float gate_scale;
                 float up_scale;
+                float x0;
                 float x1;
+                int up_col;
                 double expected;
             };
             const auto silu64 = [](double g) {
@@ -65,11 +69,13 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                 return (g * e) / (1.0 + e);
             };
             const SubCase subcases[] = {
-                {"g=-104,u=2^127", 104.0F, std::ldexp(1.0F, 125), 4.0F,
+                {"g=-104,u=2^127", 0xb8u, 104.0F, std::ldexp(1.0F, 125), 1.0F, 4.0F, 1,
                  silu64(-104.0) * std::ldexp(1.0, 127)},
-                {"g=-90,u=2^128", 90.0F, std::ldexp(1.0F, 126), 4.0F,
+                {"g=-90,u=2^128", 0xb8u, 90.0F, std::ldexp(1.0F, 126), 1.0F, 4.0F, 1,
                  silu64(-90.0) * std::ldexp(1.0, 128)},
-                {"g=-89,u=1", 89.0F, 1.0F, 1.0F, silu64(-89.0) * 1.0},
+                {"g=-89,u=1", 0xb8u, 89.0F, 1.0F, 1.0F, 1.0F, 1, silu64(-89.0) * 1.0},
+                {"g=-2^-152,u=2^100", 0x88u, std::ldexp(1.0F, -126), std::ldexp(1.0F, 120),
+                 std::ldexp(1.0F, -20), 0.0F, 0, silu64(-std::ldexp(1.0, -152)) * std::ldexp(1.0, 100)},
             };
             auto& env       = test::cuda_environment();
             const auto exec = env.context.execution_view();
@@ -78,8 +84,8 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                 auto packed = qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, rows, k, 9611U);
                 std::fill(packed.payload.begin(), packed.payload.end(), std::uint8_t(0));
                 for (int r = 0; r < half; ++r) {
-                    packed.payload[std::size_t(r) * k + 0]        = 0xb8u; // -1.0 E4M3
-                    packed.payload[std::size_t(r + half) * k + 1] = 0x38u; // +1.0 E4M3
+                    packed.payload[std::size_t(r) * k + 0]                = sc.gate_code;
+                    packed.payload[std::size_t(r + half) * k + sc.up_col] = 0x38u; // +1.0 E4M3
                     qw::detail::store_u16_le(packed.payload, packed.scale_plane_offset + 2 * r,
                                              test::f32_to_bf16(sc.gate_scale));
                     qw::detail::store_u16_le(packed.payload,
@@ -94,11 +100,12 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                         ops::volta_prepack_fp8_qpn(w, exec);
                         test::cuda_synchronize(exec.stream());
                     }
-                    for (int T : {5, 17, 64}) {
+                    for (int T : {5, 17, 64, 96, 97}) {
                         std::vector<std::uint16_t> hx(std::size_t(T) * k, test::f32_to_bf16(0.0F));
                         for (int t = 0; t < T; ++t) {
-                            hx[std::size_t(t) * k + 0] = test::f32_to_bf16(1.0F);
-                            hx[std::size_t(t) * k + 1] = test::f32_to_bf16(sc.x1);
+                            hx[std::size_t(t) * k + 0] = test::f32_to_bf16(sc.x0);
+                            if (sc.up_col != 0)
+                                hx[std::size_t(t) * k + sc.up_col] = test::f32_to_bf16(sc.x1);
                         }
                         const std::size_t ws = ops::linear_swiglu_workspace_capacity_bytes(
                             QType::FP8_E4M3FN_ROW_BF16, rows, k, ops::LinearPolicy::A16Only, T, T);
@@ -108,25 +115,47 @@ void ninfer::test::linear_swiglu::add_fp8_cases(Suite& suite) {
                         dx.copy_from_host(hx.data(), dx.size());
                         Tensor tx(dx.span(), DType::BF16, {k, T});
                         Tensor tout(dout.span(), DType::BF16, {half, T});
-                        MemoryArena arena(dws.span());
-                        ops::linear_swiglu(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
-                        test::cuda_synchronize(exec.stream());
-
-                        std::vector<std::uint16_t> got(std::size_t(half) * T);
-                        CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(),
-                                              cudaMemcpyDeviceToHost));
                         const float exp_f =
                             test::bf16_to_f32(test::f32_to_bf16(static_cast<float>(sc.expected)));
                         const float tol = std::fabs(exp_f) * (1.0F / 64.0F);
-                        for (int idx = 0; idx < half * T; ++idx) {
-                            const float gv = test::bf16_to_f32(got[idx]);
-                            if (!std::isfinite(gv) || std::fabs(gv - exp_f) > tol) {
-                                std::cerr << "volta swiglu " << sc.name
-                                          << " prepack=" << prepack << " T=" << T
-                                          << " idx=" << idx << " got=" << gv
-                                          << " expected=" << exp_f << '\n';
-                                ++failures;
-                                break;
+                        const int modes = (T >= 96) ? 2 : 1;
+                        for (int mode = 0; mode < modes; ++mode) {
+                            const bool captured = (mode == 1);
+                            CUDA_CHECK(cudaMemsetAsync(dout.data(), 0, dout.size(), exec.stream()));
+                            MemoryArena arena(dws.span());
+                            if (!captured) {
+                                ops::linear_swiglu(tx, w, tout, ops::LinearPolicy::A16Only, arena,
+                                                   exec);
+                            } else {
+                                cudaGraph_t graph        = nullptr;
+                                cudaGraphExec_t graph_ex = nullptr;
+                                CUDA_CHECK(cudaStreamBeginCapture(
+                                    exec.stream(), cudaStreamCaptureModeThreadLocal));
+                                ops::linear_swiglu(tx, w, tout, ops::LinearPolicy::A16Only, arena,
+                                                   exec);
+                                CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+                                CUDA_CHECK(
+                                    cudaGraphInstantiate(&graph_ex, graph, nullptr, nullptr, 0));
+                                CUDA_CHECK(cudaGraphLaunch(graph_ex, exec.stream()));
+                                test::cuda_synchronize(exec.stream());
+                                CUDA_CHECK(cudaGraphExecDestroy(graph_ex));
+                                CUDA_CHECK(cudaGraphDestroy(graph));
+                            }
+                            test::cuda_synchronize(exec.stream());
+
+                            std::vector<std::uint16_t> got(std::size_t(half) * T);
+                            CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(),
+                                                  cudaMemcpyDeviceToHost));
+                            for (int idx = 0; idx < half * T; ++idx) {
+                                const float gv = test::bf16_to_f32(got[idx]);
+                                if (!std::isfinite(gv) || std::fabs(gv - exp_f) > tol) {
+                                    std::cerr << "volta swiglu " << sc.name
+                                              << " prepack=" << prepack << " T=" << T
+                                              << " captured=" << captured << " idx=" << idx
+                                              << " got=" << gv << " expected=" << exp_f << '\n';
+                                    ++failures;
+                                    break;
+                                }
                             }
                         }
                     }

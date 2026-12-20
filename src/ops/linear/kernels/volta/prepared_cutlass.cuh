@@ -199,7 +199,12 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
         const float wl0[8]{wl0_lo.x, wl0_lo.y, wl0_lo.z, wl0_lo.w,
                            wl0_hi.x, wl0_hi.y, wl0_hi.z, wl0_hi.w};
 #pragma unroll
-        for (int j = 0; j < 8; ++j) wlg_s[j] = sqrtf(wl0[j]) * fabsf(wfg[j]);
+        for (int j = 0; j < 8; ++j) {
+            const float wls = sqrtf(wl0[j]) * fabsf(wfg[j]);
+            wlg_s[j]        = (wl0[j] > 0.0f && wfg[j] != 0.0f && wls <= 0.0f)
+                                  ? __uint_as_float(0x7f800000u)
+                                  : wls;
+        }
         if constexpr (Paired) {
             float4 wf1_lo{}, wf1_hi{};
             volta_weight_factor8(p, row + rows, wf1_lo, wf1_hi);
@@ -211,7 +216,12 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
             const float wl1[8]{wl1_lo.x, wl1_lo.y, wl1_lo.z, wl1_lo.w,
                                wl1_hi.x, wl1_hi.y, wl1_hi.z, wl1_hi.w};
 #pragma unroll
-            for (int j = 0; j < 8; ++j) wlu_s[j] = sqrtf(wl1[j]) * fabsf(wfu[j]);
+            for (int j = 0; j < 8; ++j) {
+                const float wls = sqrtf(wl1[j]) * fabsf(wfu[j]);
+                wlu_s[j]        = (wl1[j] > 0.0f && wfu[j] != 0.0f && wls <= 0.0f)
+                                      ? __uint_as_float(0x7f800000u)
+                                      : wls;
+            }
         }
     }
 
@@ -270,6 +280,10 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                 for (int j = 0; j < 8; ++j) {
                     g[j] =
                         volta_finish_value(p, prepared, weights, values, row + j, token, local_t);
+                    const float raw_eb = err_scale * wlg_s[j] + (2.0f * 5.9604645e-8f) * fabsf(g[j]);
+                    g_eb[j] = volta_guard_proj_underflow(
+                        g[j], values[gbase + j], wfg[j], (err_scale > 0.0f && wlg_s[j] > 0.0f),
+                        raw_eb);
                 }
             } else {
                 const float4 v0 = __ldg(reinterpret_cast<const float4*>(values + gbase));
@@ -277,12 +291,11 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                 const float vv[8]{v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    g[j] = volta_apply_scales_safe(vv[j], inv, wfg[j]);
+                    g[j]               = volta_apply_scales_safe(vv[j], inv, wfg[j]);
+                    const float raw_eb = err_scale * wlg_s[j] + (2.0f * 5.9604645e-8f) * fabsf(g[j]);
+                    g_eb[j]            = volta_guard_proj_underflow(
+                        g[j], vv[j], wfg[j], (err_scale > 0.0f && wlg_s[j] > 0.0f), raw_eb);
                 }
-            }
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                g_eb[j] = err_scale * wlg_s[j] + (2.0f * 5.9604645e-8f) * fabsf(g[j]);
             }
             if constexpr (Paired) {
                 const std::int64_t ubase = std::int64_t(local_t) * p.rows + row + rows;
@@ -293,6 +306,11 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
                     for (int j = 0; j < 8; ++j) {
                         u[j] = volta_finish_value(p, prepared, weights, values, row + j + rows,
                                                   token, local_t);
+                        const float raw_eb =
+                            err_scale * wlu_s[j] + (2.0f * 5.9604645e-8f) * fabsf(u[j]);
+                        u_eb[j] = volta_guard_proj_underflow(
+                            u[j], values[ubase + j], wfu[j],
+                            (err_scale > 0.0f && wlu_s[j] > 0.0f), raw_eb);
                     }
                 } else {
                     const float4 u0 = __ldg(reinterpret_cast<const float4*>(values + ubase));
@@ -301,11 +319,11 @@ __global__ __launch_bounds__(128, Paired ? 2 : (sizeof(Output) > 80 ? 3 : 4)) vo
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         u[j] = volta_apply_scales_safe(uv[j], inv, wfu[j]);
+                        const float raw_eb =
+                            err_scale * wlu_s[j] + (2.0f * 5.9604645e-8f) * fabsf(u[j]);
+                        u_eb[j] = volta_guard_proj_underflow(
+                            u[j], uv[j], wfu[j], (err_scale > 0.0f && wlu_s[j] > 0.0f), raw_eb);
                     }
-                }
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    u_eb[j] = err_scale * wlu_s[j] + (2.0f * 5.9604645e-8f) * fabsf(u[j]);
                 }
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
@@ -435,24 +453,38 @@ __global__ void volta_finish_gemm(Operands p, VoltaPreparedActivation prepared,
         float final_y       = 0.f;
         float final_eb      = 0.f;
         if (in_range) {
-            const float wf = volta_weight_factor(p, row);
+            const float wf   = volta_weight_factor(p, row);
+            const float rawv = values[tbase + row];
             if (has_residuals) {
                 value = volta_finish_value(p, prepared, weights, values, row, token, local_t);
             } else {
-                value = volta_apply_scales_safe(values[tbase + row], inv, wf);
+                value = volta_apply_scales_safe(rawv, inv, wf);
             }
-            const float eb = err_scale * (sqrtf(__ldg(weight_l2 + row)) * fabsf(wf)) +
-                             (2.0f * 5.9604645e-8f) * fabsf(value);
+            const float wl_raw = __ldg(weight_l2 + row);
+            const float wls    = sqrtf(wl_raw) * fabsf(wf);
+            const float wls_g  = (wl_raw > 0.0f && wf != 0.0f && wls <= 0.0f)
+                                     ? __uint_as_float(0x7f800000u)
+                                     : wls;
+            const float eb = volta_guard_proj_underflow(
+                value, rawv, wf, (err_scale > 0.0f && wls_g > 0.0f),
+                err_scale * wls_g + (2.0f * 5.9604645e-8f) * fabsf(value));
             if constexpr (Paired) {
-                const float wfu = volta_weight_factor(p, row + rows);
+                const float wfu   = volta_weight_factor(p, row + rows);
+                const float rawvu = values[tbase + row + rows];
                 if (has_residuals) {
                     up = volta_finish_value(p, prepared, weights, values, row + rows, token,
                                             local_t);
                 } else {
-                    up = volta_apply_scales_safe(values[tbase + row + rows], inv, wfu);
+                    up = volta_apply_scales_safe(rawvu, inv, wfu);
                 }
-                const float ebu = err_scale * (sqrtf(__ldg(weight_l2 + row + rows)) * fabsf(wfu)) +
-                                  (2.0f * 5.9604645e-8f) * fabsf(up);
+                const float wlu_raw = __ldg(weight_l2 + row + rows);
+                const float wlus    = sqrtf(wlu_raw) * fabsf(wfu);
+                const float wlus_g  = (wlu_raw > 0.0f && wfu != 0.0f && wlus <= 0.0f)
+                                          ? __uint_as_float(0x7f800000u)
+                                          : wlus;
+                const float ebu = volta_guard_proj_underflow(
+                    up, rawvu, wfu, (err_scale > 0.0f && wlus_g > 0.0f),
+                    err_scale * wlus_g + (2.0f * 5.9604645e-8f) * fabsf(up));
                 volta_swiglu_eval_err(value, eb, up, ebu, final_y, final_eb);
             } else if constexpr (volta_epilogue_has_addend_v<Epilogue>) {
                 const float addend = volta_epilogue_addend(epilogue, row, token);
@@ -698,14 +730,15 @@ void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue e
         CUDA_CHECK(cudaGetLastError());
     };
 
-    // For K >= 1024, accumulate K-chunks of 512 in place via beta = 1.0f directly into `values`
-    // (no M-halving, no tmp_buf, no volta_accum_chunk_add launches). By Higham Lemma 3.3 +
-    // Cauchy-Schwarz across chunks, the combined bound is gamma_{128 + 2 + S} * ||x||_2 * ||w||_2
-    // (~8.1e-6 for K=2048, ~8.3e-6 for K=4096), keeping FP64 fallbacks near zero on real tokens.
-    if (p.k >= 1024) {
-        const int k_chunk       = 512;
+    // For K >= 512, accumulate K-chunks of 256 in place via beta = 1.0f directly into `values`
+    // (no M-halving, no tmp_buf, no volta_accum_chunk_add launches). Consistent with the exact
+    // Volta HMMA.884 2u-per-step RZ model used in direct QPN & HC (2 * (k_chunk/4) = 128u per
+    // chunk + outer beta=1.0f RN adds + 2u safety): ~8.3e-6 for K=2048, ~8.8e-6 for K=4096
+    // (avoids the extra FP64 fallbacks triggered at k_chunk=512 under 2u, giving faster prefill).
+    if (p.k >= 512) {
+        const int k_chunk       = 256;
         const int s_cnt         = (p.k + k_chunk - 1) / k_chunk;
-        const float k_err_coeff = static_cast<float>((k_chunk >> 2) + 2 + s_cnt) * 6.02e-8f;
+        const float k_err_coeff = static_cast<float>(2 * (k_chunk >> 2) + 2 + s_cnt) * 6.02e-8f;
         for (int s = 0; s < s_cnt; ++s) {
             const int k0 = s * k_chunk;
             const int kc = std::min(k_chunk, p.k - k0);
@@ -717,7 +750,7 @@ void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue e
     }
 
     run_gemm_slice(weight, prepared.values, values, p.tokens, p.k, p.k, 0.0f);
-    const float k_err_coeff = static_cast<float>((p.k >> 2) + 2) * 6.02e-8f;
+    const float k_err_coeff = static_cast<float>(2 * (p.k >> 2) + 2) * 6.02e-8f;
     finish_slice(values, 0, p.tokens, k_err_coeff);
 }
 

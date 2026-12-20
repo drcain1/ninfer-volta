@@ -127,7 +127,7 @@ void ninfer::test::linear_add::add_fp8_cases(Suite& suite) {
             int failures       = 0;
             const float tiny18 = std::ldexp(1.0F, -18);
             const auto res_bf  = ninfer::test::f32_to_bf16(-917504.0F);
-            for (int T : {4, 17, 33}) {
+            for (int T : {4, 17, 33, 128, 129}) {
                 std::vector<std::uint16_t> hx(std::size_t(T) * K, ninfer::test::f32_to_bf16(0.0F));
                 for (int t = 0; t < T; ++t) {
                     hx[std::size_t(t) * K + 0] = ninfer::test::f32_to_bf16(1.0F);
@@ -141,22 +141,42 @@ void ninfer::test::linear_add::add_fp8_cases(Suite& suite) {
                 DeviceBuffer dout(env.context.device(), hres.size() * 2);
                 DeviceBuffer dws(env.context.device(), std::max<std::size_t>(256, ws));
                 dx.copy_from_host(hx.data(), dx.size());
-                dout.copy_from_host(hres.data(), dout.size());
                 Tensor tx(dx.span(), DType::BF16, {K, T});
                 Tensor tout(dout.span(), DType::BF16, {N, T});
-                MemoryArena arena(dws.span());
-                ops::linear_add(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
-                ninfer::test::cuda_synchronize(exec.stream());
+                const int modes = (T >= 128) ? 2 : 1;
+                for (int mode = 0; mode < modes; ++mode) {
+                    const bool captured = (mode == 1);
+                    dout.copy_from_host(hres.data(), dout.size());
+                    MemoryArena arena(dws.span());
+                    if (!captured) {
+                        ops::linear_add(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                    } else {
+                        cudaGraph_t graph        = nullptr;
+                        cudaGraphExec_t graph_ex = nullptr;
+                        CUDA_CHECK(cudaStreamBeginCapture(exec.stream(),
+                                                          cudaStreamCaptureModeThreadLocal));
+                        ops::linear_add(tx, w, tout, ops::LinearPolicy::A16Only, arena, exec);
+                        CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+                        CUDA_CHECK(cudaGraphInstantiate(&graph_ex, graph, nullptr, nullptr, 0));
+                        CUDA_CHECK(cudaGraphLaunch(graph_ex, exec.stream()));
+                        ninfer::test::cuda_synchronize(exec.stream());
+                        CUDA_CHECK(cudaGraphExecDestroy(graph_ex));
+                        CUDA_CHECK(cudaGraphDestroy(graph));
+                    }
+                    ninfer::test::cuda_synchronize(exec.stream());
 
-                std::vector<std::uint16_t> got(std::size_t(T) * N);
-                CUDA_CHECK(cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
-                for (int idx = 0; idx < T * N; ++idx) {
-                    const float gv = ninfer::test::bf16_to_f32(got[idx]);
-                    if (!std::isfinite(gv) || std::fabs(gv - 0.9375F) > 0.01F) {
-                        std::cerr << "volta linear_add residual-cancellation T=" << T
-                                  << " idx=" << idx << " got=" << gv << " expected=0.9375\n";
-                        ++failures;
-                        break;
+                    std::vector<std::uint16_t> got(std::size_t(T) * N);
+                    CUDA_CHECK(
+                        cudaMemcpy(got.data(), dout.data(), dout.size(), cudaMemcpyDeviceToHost));
+                    for (int idx = 0; idx < T * N; ++idx) {
+                        const float gv = ninfer::test::bf16_to_f32(got[idx]);
+                        if (!std::isfinite(gv) || std::fabs(gv - 0.9375F) > 0.01F) {
+                            std::cerr << "volta linear_add residual-cancellation T=" << T
+                                      << " captured=" << captured << " idx=" << idx << " got=" << gv
+                                      << " expected=0.9375\n";
+                            ++failures;
+                            break;
+                        }
                     }
                 }
             }

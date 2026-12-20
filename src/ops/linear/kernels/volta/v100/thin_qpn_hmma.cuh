@@ -225,10 +225,13 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                         fabsf(volta_apply_scales_safe_256(abs_acc_sum[tile][i], inv, wf[ri]));
                     const float res_eb =
                         dense_r ? ((kWeightMax * fabsf(wf[ri])) * pt.residuals.value[1]) : 0.0f;
-                    e_bound = kErrTwoU * (abs_sum_out +
-                                          (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt) +
-                                          fabsf(val)) +
-                              res_eb;
+                    const float raw_eb = kErrTwoU * (abs_sum_out +
+                                                     (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt) +
+                                                     fabsf(val)) +
+                                         res_eb;
+                    const bool nz_sup = (volta_tile_x_l1(pt) > 0.0f) || (abs_acc_sum[tile][i] > 0.0f) ||
+                                        (dense_r && pt.residuals.value[1] > 0.0f);
+                    e_bound = volta_guard_proj_underflow(val, acc[tile][i], wf[ri], nz_sup, raw_eb);
                 } else {
                     val     = volta_apply_scales_safe(acc[tile][i], 256.f, wf[ri]);
                     e_bound = isfinite(val) ? 0.f : __uint_as_float(0x7f800000u);

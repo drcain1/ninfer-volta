@@ -593,6 +593,130 @@ int run_v100_qpn_adversarial() {
             }
         }
     }
+
+    // Turn 5 P1 #3 (2^120 + 2^60 + 1 conv cancellation against h0=2^120, h1=2^60 -> silu(1)) +
+    // Turn 5 P1 #4 (FP32 projection underflow: x[64]=2^-20, w=-2^-6, sc=2^-126, w3=2^120 -> -2^-33) +
+    // Turn 5 P1 #7 (GDN control BF16 cancellation: x[0..2]=[2^26, 1, -2^26] -> beta=sigmoid(1), g=-softplus(1)).
+    {
+        auto p3 = quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16,
+                                                          kTotalRows, kHidden, 9605U);
+        std::fill(p3.payload.begin(), p3.payload.begin() + std::size_t(kTotalRows) * kHidden,
+                  std::uint8_t(0));
+        for (int r = 0; r < kTotalRows; ++r) {
+            quantized_weight::detail::store_u16_le(p3.payload, p3.scale_plane_offset + 2 * r,
+                                                   f32_to_bf16(1.0F));
+        }
+        // Q row 0 (P1 #3): unit FP8 weights at K={0, 16, 32}, unit scale.
+        for (int k : {0, 16, 32}) p3.payload[std::size_t(0) * kHidden + k] = 0x38u;
+        // Q row 1 (P1 #4): FP8 -2^-6 (0x88) at K=64, row_scale=2^-126.
+        p3.payload[std::size_t(1) * kHidden + 64] = 0x88u;
+        quantized_weight::detail::store_u16_le(p3.payload, p3.scale_plane_offset + 2 * 1,
+                                               f32_to_bf16(std::ldexp(1.0F, -126)));
+
+        DevicePackedWeight w3(std::move(p3), /*volta_packed=*/true);
+        const ops::ProjectionWeights proj3 = ops::SingleProjectionWeight{
+            w3.view(), ops::LinearPolicy::A16Only};
+        const float exp_silu1   = 1.0F / (1.0F + std::exp(-1.0F));
+        const float exp_neg33   = -std::ldexp(1.0F, -33);
+        const float exp_beta1   = 1.0F / (1.0F + std::exp(-1.0F));
+        const float exp_g1      = -std::log1p(std::exp(1.0F));
+        for (int batch : {1, 2}) {
+            constexpr int width = 4;
+            const int columns   = batch * width;
+            std::vector<float> x_host(std::size_t(columns) * kHidden, 0.0F);
+            const float huge120 = std::ldexp(1.0F, 120);
+            const float huge60  = std::ldexp(1.0F, 60);
+            const float huge26  = std::ldexp(1.0F, 26);
+            for (int b = 0; b < batch; ++b) {
+                const std::size_t t0 = std::size_t(b * width + 0) * kHidden;
+                x_host[t0 + 0]       = huge120;
+                x_host[t0 + 16]      = huge60;
+                x_host[t0 + 32]      = 1.0F;
+                x_host[t0 + 64]      = std::ldexp(1.0F, -20);
+                // Token 1 (P1 #7): [2^26, 1, -2^26] in lane 0's first vector.
+                const std::size_t t1 = std::size_t(b * width + 1) * kHidden;
+                x_host[t1 + 0]       = huge26;
+                x_host[t1 + 1]       = 1.0F;
+                x_host[t1 + 2]       = -huge26;
+            }
+            std::vector<int> valid_host(batch, width);
+            std::vector<std::uint16_t> conv_bits(4 * kChannels, 0u);
+            conv_bits[0 * kChannels + 0] = f32_to_bf16(-1.0F);
+            conv_bits[1 * kChannels + 0] = f32_to_bf16(-1.0F);
+            conv_bits[3 * kChannels + 0] = f32_to_bf16(1.0F);
+            conv_bits[3 * kChannels + 1] = f32_to_bf16(huge120);
+            std::vector<std::uint16_t> state_bits(std::size_t(kChannels) * 3 * 4, 0u);
+            for (int s = 0; s < 4; ++s) {
+                state_bits[(std::size_t(s) * 3 + 0) * kChannels + 0] = f32_to_bf16(huge120);
+                state_bits[(std::size_t(s) * 3 + 1) * kChannels + 0] = f32_to_bf16(huge60);
+            }
+            auto dx     = to_device_bf16(x_host);
+            auto dconv  = to_device(conv_bits);
+            auto dstate = to_device(state_bits);
+            auto dvalid = to_device(valid_host);
+            const Tensor x_t(dx.span(), DType::BF16, {kHidden, width, batch});
+            const Tensor conv_t(dconv.span(), DType::BF16, {kChannels, 4});
+            const Tensor hist_t(dstate.span(), DType::BF16, {kChannels, 3, 4});
+            RecordStateFixture history(hist_t, 2);
+            std::vector<int> slots(batch, 0);
+            for (int b = 0; b < batch; ++b) slots[b] = b;
+            auto offsets = history.record_offsets(slots);
+            auto doff    = to_device(offsets);
+            const Tensor init_t(doff.span(), DType::I64, {batch});
+            const Tensor valid_t(dvalid.span(), DType::I32, {batch});
+            GuardedBf16Tensor query(kQkRows, columns), key(kQkRows, columns);
+            GuardedBf16Tensor value(kValueRows, columns), z(kValueRows, columns);
+            GuardedBf16Tensor record(kChannels, columns);
+            auto conv_record = record.tensor().view({kChannels, width, batch});
+            const ops::GdnConvOutputs outs{query.tensor().view({kQkRows, width, batch}),
+                                           key.tensor().view({kQkRows, width, batch}),
+                                           value.tensor().view({kValueRows, width, batch}),
+                                           z.tensor().view({kValueRows, width, batch})};
+            gdn_control::Fixture ctrl(gdn_control::Profile{32, kHidden}, gdn_control::Case{columns},
+                                      false);
+            std::fill(ctrl.weights.a.begin(), ctrl.weights.a.end(), 0.0F);
+            std::fill(ctrl.weights.b.begin(), ctrl.weights.b.end(), 0.0F);
+            for (int k : {0, 1, 2}) {
+                ctrl.weights.a[k] = 1.0F;
+                ctrl.weights.b[k] = 1.0F;
+            }
+            ctrl.weights.upload();
+            std::fill(ctrl.a_log.begin(), ctrl.a_log.end(), 0.0F);
+            std::fill(ctrl.dt_bias.begin(), ctrl.dt_bias.end(), 0.0F);
+            ctrl.upload();
+
+            DeviceBuffer empty_buf(context.device(), 256);
+            MemoryArena zero_workspace(empty_buf.span().subspan(0, 0));
+            ops::gdn_input_proj_conv_control(
+                x_t, proj3, conv_t, history.view(init_t), conv_record, valid_t, outs,
+                {ctrl.weights.prepared, ctrl.a_log_tensor, ctrl.dt_bias_tensor, ctrl.outputs},
+                zero_workspace, execution);
+            cuda_synchronize();
+
+            const auto qb    = query.bits();
+            const auto betas = from_device<float>(ctrl.beta.data(), std::size_t(columns) * 32);
+            const auto gs    = from_device<float>(ctrl.g.data(), std::size_t(columns) * 32);
+            for (int b = 0; b < batch; ++b) {
+                const std::size_t col0 = std::size_t(b * width);
+                const float got_q0     = bf16_to_f32(qb[(col0 + 0) * kQkRows + 0]);
+                const float got_q1     = bf16_to_f32(qb[(col0 + 0) * kQkRows + 1]);
+                const float got_beta   = betas[(col0 + 1) * 32 + 0];
+                const float got_g      = gs[(col0 + 1) * 32 + 0];
+                if (!std::isfinite(got_q0) || std::fabs(got_q0 - exp_silu1) > 1e-2F ||
+                    !std::isfinite(got_q1) ||
+                    std::fabs(got_q1 - exp_neg33) > std::fabs(exp_neg33) * (1.0F / 64.0F) ||
+                    !std::isfinite(got_beta) || std::fabs(got_beta - exp_beta1) > 1e-5F ||
+                    !std::isfinite(got_g) || std::fabs(got_g - exp_g1) > 1e-5F) {
+                    std::cerr << "v100 qpn turn5 batch=" << batch << " b=" << b
+                              << " got_q0=" << got_q0 << " (exp " << exp_silu1
+                              << ") got_q1=" << got_q1 << " (exp " << exp_neg33
+                              << ") beta=" << got_beta << " (exp " << exp_beta1
+                              << ") g=" << got_g << " (exp " << exp_g1 << ")\n";
+                    ++failures;
+                }
+            }
+        }
+    }
     return failures;
 }
 #endif
