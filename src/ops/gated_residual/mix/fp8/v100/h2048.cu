@@ -598,15 +598,96 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
         return (nf & 2u) != 0u ? __uint_as_float(0x7f800000u) : __uint_as_float(0xff800000u);
     }
 
-    // Exact 64-bin DD accumulation of sum_{s: |g_hi|<=0.5} (hg_s^3 * z_s), then scaled by 106-bit -1/6
-    // so 4-stream cancellation of the cubic term leaves zero 1/6 rounding noise in the 5th-order term.
+    // Partition ALL active finite streams (z != 0, |a| <= 745) into transitive connected
+    // components under edge ||a_u| - |a_v|| <= 2^-24 (4 vertices => max 3-edge diameter
+    // <= 3 * 2^-24 < 2^-22). A component uses the small-angle polynomial (0.25*a - (0.5*a)^3/6
+    // + rem5(0.5*a)) iff max |a| <= 0.5 AND either it is a singleton or max |a| <= 2^-18
+    // (where ULP(rem5) <= 2^-151 => error <= 2^-24 even at z=2^127). Every other component
+    // (including clusters straddling |a|=0.5 or multi-stream clusters in (2^-18, 0.5]) uses the
+    // shared canonical anchor (max |z|, min r) + antisymmetric tanh/p4 across all its members.
+    auto stream_comp = [&](int s, unsigned& out_comp, double& out_anchor, double& out_max_a) {
+        unsigned comp    = 1u << s;
+        const double sh  = sel(s, gh0, gh1, gh2, gh3);
+        const double sl  = sel(s, gl0, gl1, gl2, gl3);
+        const double ssm = sh + sl;
+        const double sa  = fabs(isfinite(ssm) ? ssm : sh);
+        double best_z    = fabs(sel(s, z0, z1, z2, z3));
+        int best_r       = s;
+        double anchor    = sa;
+        double max_a     = sa;
+        if (sa <= 745.0) {
+#pragma unroll 1
+            for (int pass = 0; pass < 3; ++pass) {
+                unsigned next = comp;
+#pragma unroll 1
+                for (int u = 0; u < 4; ++u) {
+                    if ((comp & (1u << u)) == 0u) continue;
+                    const double uh  = sel(u, gh0, gh1, gh2, gh3);
+                    const double ul  = sel(u, gl0, gl1, gl2, gl3);
+                    const double usm = uh + ul;
+                    const double ua  = fabs(isfinite(usm) ? usm : uh);
+#pragma unroll 1
+                    for (int v = 0; v < 4; ++v) {
+                        if ((next & (1u << v)) != 0u) continue;
+                        if (sel(v, z0, z1, z2, z3) == 0.0) continue;
+                        const double vh = sel(v, gh0, gh1, gh2, gh3);
+                        const double vl = sel(v, gl0, gl1, gl2, gl3);
+                        if (!isfinite(vh) || !isfinite(vl)) continue;
+                        const double vsm = vh + vl;
+                        const double va  = fabs(isfinite(vsm) ? vsm : vh);
+                        if (va <= 745.0 && fabs(ua - va) <= 0x1p-24) next |= (1u << v);
+                    }
+                }
+                if (next == comp) break;
+                comp = next;
+            }
+#pragma unroll 1
+            for (int r = 0; r < 4; ++r) {
+                if ((comp & (1u << r)) == 0u) continue;
+                const double zr  = fabs(sel(r, z0, z1, z2, z3));
+                const double rh  = sel(r, gh0, gh1, gh2, gh3);
+                const double rl  = sel(r, gl0, gl1, gl2, gl3);
+                const double rsm = rh + rl;
+                const double ra  = fabs(isfinite(rsm) ? rsm : rh);
+                if (ra > max_a) max_a = ra;
+                if (zr > best_z || (zr == best_z && r < best_r)) {
+                    best_z = zr;
+                    best_r = r;
+                    anchor = ra;
+                }
+            }
+        }
+        out_comp   = comp;
+        out_anchor = anchor;
+        out_max_a  = max_a;
+    };
+
+    unsigned poly_mask = 0u;
+#pragma unroll 1
+    for (int s = 0; s < 4; ++s) {
+        const double zs = sel(s, z0, z1, z2, z3);
+        const double a  = sel(s, gh0, gh1, gh2, gh3);
+        const double d  = sel(s, gl0, gl1, gl2, gl3);
+        if (zs != 0.0 && isfinite(a) && isfinite(d)) {
+            unsigned comp = 0u;
+            double anchor = 0.0, max_a = 0.0;
+            stream_comp(s, comp, anchor, max_a);
+            if (max_a <= 0.5 && (comp == (1u << s) || max_a <= 0x1p-18)) poly_mask |= (1u << s);
+        }
+    }
+
+    // Exact 64-bin DD accumulation of sum_{s in poly_mask} (hg_s^3 * z_s), then scaled by 106-bit
+    // -1/6 so 4-stream cancellation of the cubic term leaves zero 1/6 rounding noise in rem5.
     unsigned long long c3_bins = 0ULL;
 #pragma unroll 1
     for (int s = 0; s < 4; ++s) {
-        const double a  = sel(s, gh0, gh1, gh2, gh3);
+        if ((poly_mask & (1u << s)) == 0u) continue;
+        double a        = sel(s, gh0, gh1, gh2, gh3);
         const double d  = sel(s, gl0, gl1, gl2, gl3);
+        const double sm = a + d;
+        if (isfinite(sm)) a = sm;
         const double zs = sel(s, z0, z1, z2, z3);
-        if (isfinite(a) && isfinite(d) && isfinite(zs) && fabs(a) <= 0.5 && a != 0.0 && zs != 0.0) {
+        if (a != 0.0) {
             const double hg    = 0.5 * a;
             const double hg2   = hg * hg;
             const double hg2_e = fma(hg, hg, -hg2);
@@ -628,11 +709,13 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
         double bhi = 0.0, blo = 0.0;
 #pragma unroll 1
         for (int s = 0; s < 4; ++s) {
-            const double a  = sel(s, gh0, gh1, gh2, gh3);
+            if ((poly_mask & (1u << s)) == 0u) continue;
+            double a        = sel(s, gh0, gh1, gh2, gh3);
             const double d  = sel(s, gl0, gl1, gl2, gl3);
+            const double sm = a + d;
+            if (isfinite(sm)) a = sm;
             const double zs = sel(s, z0, z1, z2, z3);
-            if (isfinite(a) && isfinite(d) && isfinite(zs) && fabs(a) <= 0.5 && a != 0.0 &&
-                zs != 0.0) {
+            if (a != 0.0) {
                 const double hg    = 0.5 * a;
                 const double hg2   = hg * hg;
                 const double hg2_e = fma(hg, hg, -hg2);
@@ -684,62 +767,16 @@ __device__ __forceinline__ float hc_collapse4_exact_dd(
             const double sgn = (a >= 0.0) ? 1.0 : -1.0;
             double a_abs     = fabs(a);
             double d_abs     = sgn * d;
-            if (a_abs <= 0.5) {
+            if ((poly_mask & (1u << s)) != 0u) {
                 const double hg = 0.5 * a;
                 p0              = 0.5;
                 p1              = 0.5 * hg;
                 p3              = (hg != 0.0) ? hc_half_tanh_rem5_f64(hg) : 0.0;
             } else {
-                // Partition active (z != 0, 0.5 < |a| <= 745) streams into transitive connected
-                // components under edge ||a_u| - |a_v|| <= 2^-24 (4 vertices => max 3-edge
-                // diameter <= 3 * 2^-24 < 2^-22: Sterbenz exact, p4 rounding error <= 2^-77 =>
-                // >=22 bits accuracy on 1-ULP FP64 logit diffs, and guaranteed identical canonical
-                // anchor (max |z|, min r) for every pair within 2^-24 regardless of permutation).
                 if (a_abs <= 745.0) {
-                    unsigned comp = 1u << s;
-#pragma unroll 1
-                    for (int pass = 0; pass < 3; ++pass) {
-                        unsigned next = comp;
-#pragma unroll 1
-                        for (int u = 0; u < 4; ++u) {
-                            if ((comp & (1u << u)) == 0u) continue;
-                            const double uh  = sel(u, gh0, gh1, gh2, gh3);
-                            const double ul  = sel(u, gl0, gl1, gl2, gl3);
-                            const double usm = uh + ul;
-                            const double ua  = fabs(isfinite(usm) ? usm : uh);
-#pragma unroll 1
-                            for (int v = 0; v < 4; ++v) {
-                                if ((next & (1u << v)) != 0u) continue;
-                                if (sel(v, z0, z1, z2, z3) == 0.0) continue;
-                                const double vh = sel(v, gh0, gh1, gh2, gh3);
-                                const double vl = sel(v, gl0, gl1, gl2, gl3);
-                                if (!isfinite(vh) || !isfinite(vl)) continue;
-                                const double vsm = vh + vl;
-                                const double va  = fabs(isfinite(vsm) ? vsm : vh);
-                                if (va > 0.5 && va <= 745.0 && fabs(ua - va) <= 0x1p-24)
-                                    next |= (1u << v);
-                            }
-                        }
-                        if (next == comp) break;
-                        comp = next;
-                    }
-                    double best_z = fabs(zs);
-                    int best_r    = s;
-                    double anchor = a_abs;
-#pragma unroll 1
-                    for (int r = 0; r < 4; ++r) {
-                        if ((comp & (1u << r)) == 0u) continue;
-                        const double zr  = fabs(sel(r, z0, z1, z2, z3));
-                        const double rh  = sel(r, gh0, gh1, gh2, gh3);
-                        const double rl  = sel(r, gl0, gl1, gl2, gl3);
-                        const double rsm = rh + rl;
-                        const double ra  = fabs(isfinite(rsm) ? rsm : rh);
-                        if (zr > best_z || (zr == best_z && r < best_r)) {
-                            best_z = zr;
-                            best_r = r;
-                            anchor = ra;
-                        }
-                    }
+                    unsigned comp = 0u;
+                    double anchor = a_abs, max_a = a_abs;
+                    stream_comp(s, comp, anchor, max_a);
                     if (anchor != a_abs) {
                         d_abs = (a_abs - anchor) + d_abs;
                         a_abs = anchor;

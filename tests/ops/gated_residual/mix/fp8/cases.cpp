@@ -1437,6 +1437,70 @@ void add_fp8_mix_cases(OpSuite& suite) {
                             check_feature0(tag.c_str(), w, vals, exp_v);
                         }
                     }
+
+                    // Turn 12 P1: adjacent logits straddling |g|=0.5 (0.5+2^-51 vs 0.5, C=136*2^47
+                    // -> ~0.49938289), plus sign-reversed (-0.5-2^-51 vs -0.5) and stream-permuted
+                    // variants.
+                    {
+                        const float c_val = std::ldexp(136.F, 47);
+                        const double ph   = 1.0 / (1.0 + std::exp(-0.5));
+                        const double exp_v =
+                            0.25 * double(c_val) * ph * (1.0 - ph) * std::ldexp(1.0, -51);
+                        // Variant 0: s0=(+C, +0.5+2^-51), s1=(-C, +0.5)
+                        // Variant 1: sign-reversed s0=(-C, -0.5-2^-51), s1=(+C, -0.5)
+                        // Variant 2: stream-permuted s2=(-C, +0.5), s3=(+C, +0.5+2^-51)
+                        // Variant 3: complementary across 0.5: s0=(+C, +0.5+2^-51),
+                        //            s1=(+C, -0.5), s2=(-2C, 0) -> same diff +0.49938289
+                        for (int variant = 0; variant < 4; ++variant) {
+                            f::Weights w(f::Pattern::Zero, width, rank);
+                            set_unit_scales(w);
+                            w.down.payload[1]                        = 0x48u; // rank 0: +4
+                            w.down.payload[std::size_t(w.total) + 1] = 0x48u; // rank 1: +4
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 0,
+                                f32_to_bf16(std::ldexp(1.F, 7))); // u0 = 2^61 -> 0.5
+                            quantized_weight::detail::store_u16_le(
+                                w.down.payload, w.down.scale_plane_offset + 2,
+                                f32_to_bf16(std::ldexp(1.F, -43))); // u1 = 2^11 -> 2^-51
+                            std::vector<float> vals(std::size_t(w.total) * f::Catalog, 0.F);
+                            const int s_hi = (variant == 2) ? 3 : 0;
+                            const int s_lo = (variant == 2) ? 2 : 1;
+                            const bool neg_hi = (variant == 1);
+                            const bool neg_lo = (variant == 1 || variant == 3);
+                            w.up.payload[std::size_t(s_hi * width) * rank + 0] =
+                                neg_hi ? 0xb8u : 0x38u;
+                            w.up.payload[std::size_t(s_hi * width) * rank + 1] =
+                                neg_hi ? 0xb8u : 0x38u;
+                            w.up.payload[std::size_t(s_lo * width) * rank + 0] =
+                                neg_lo ? 0xb8u : 0x38u;
+                            quantized_weight::detail::store_u16_le(
+                                w.up.payload, w.up.scale_plane_offset + 2 * (s_hi * width),
+                                f32_to_bf16(std::ldexp(1.F, -62)));
+                            quantized_weight::detail::store_u16_le(
+                                w.up.payload, w.up.scale_plane_offset + 2 * (s_lo * width),
+                                f32_to_bf16(std::ldexp(1.F, -62)));
+                            upload_w(w);
+                            for (int tok = 0; tok < f::Catalog; ++tok) {
+                                const std::size_t base = std::size_t(tok) * w.total;
+                                vals[base + 1]         = std::ldexp(1.F, 54);
+                                vals[base + width + 1] = -std::ldexp(1.F, 54);
+                                if (variant == 1) {
+                                    vals[base + s_hi * width] = -c_val;
+                                    vals[base + s_lo * width] = c_val;
+                                } else if (variant == 3) {
+                                    vals[base + s_hi * width] = c_val;
+                                    vals[base + s_lo * width] = c_val;
+                                    vals[base + 2 * width]    = -2.F * c_val;
+                                } else {
+                                    vals[base + s_hi * width] = c_val;
+                                    vals[base + s_lo * width] = -c_val;
+                                }
+                            }
+                            const std::string tag =
+                                "turn12-P1 half-boundary-v" + std::to_string(variant);
+                            check_feature0(tag.c_str(), w, vals, exp_v);
+                        }
+                    }
                     return failed;
                 },
                 {{"format", "fp8"}, {"width", "2048"}});
