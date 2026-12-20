@@ -126,10 +126,17 @@ __global__ void volta_decode_packed_weight(Operands p, half* weights, float* wei
     }
 }
 
+template <int = 0>
+__global__ void volta_zero_f32_kernel(float* __restrict__ dst, int count) {
+    const int i = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+    if (i < count) dst[i] = 0.0f;
+}
+
 template <class Operands>
 void launch_volta_decode_weight(Operands p, half* weight, float* weight_l2, cudaStream_t stream) {
-    if (weight_l2)
-        CUDA_CHECK(cudaMemsetAsync(weight_l2, 0, std::size_t(p.rows) * sizeof(float), stream));
+    // Kernel-only reset (zero cudaMemsetAsync -> legal inside switchable DecodeGraphSection).
+    if (weight_l2 && p.rows > 0)
+        volta_zero_f32_kernel<<<(p.rows + 255) / 256, 256, 0, stream>>>(weight_l2, p.rows);
     if constexpr (volta_packed_v<Operands>)
         volta_decode_packed_weight<<<(p.rows * (p.k / 16) + 255) / 256, 256, 0, stream>>>(
             p, weight, weight_l2);

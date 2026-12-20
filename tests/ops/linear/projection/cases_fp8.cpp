@@ -5,6 +5,7 @@
 #include "core/buffer.h"
 #include "ops/linear/projection/runner.h"
 #if NINFER_TARGET_V100
+#    include "core/decode_graph.h"
 #    include "ninfer/ops/volta_fused.h"
 #    include "ops/quantized_weight.h"
 #endif
@@ -922,6 +923,236 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                                       << " r=" << r << " got=" << gv << " expected=1.0\n";
                             ++failures;
                             break;
+                        }
+                    }
+                }
+
+                // Turn 16 P1 #1: switchable DecodeGraphSection capture, disable/enable, and replay
+                // on predecoded 248320x2048 FP8 LM head at T=48 (must emit zero cudaMemsetAsync).
+                {
+                    constexpr int LT_G = 48;
+                    std::vector<std::uint16_t> ghx(std::size_t(LT_G) * LK,
+                                                   ninfer::test::f32_to_bf16(0.0F));
+                    for (int t = 0; t < LT_G; ++t) {
+                        ghx[std::size_t(t) * LK + 0] =
+                            ninfer::test::f32_to_bf16(std::ldexp(1.0F, 26));
+                        ghx[std::size_t(t) * LK + 16] = ninfer::test::f32_to_bf16(1.0F);
+                        ghx[std::size_t(t) * LK + 32] =
+                            ninfer::test::f32_to_bf16(-std::ldexp(1.0F, 26));
+                    }
+                    const std::size_t gws = ops::linear_workspace_capacity_bytes(
+                        QType::FP8_E4M3FN_ROW_BF16, LN, LK, ops::LinearPolicy::A16Only, LT_G, LT_G);
+                    DeviceBuffer gdx(env.context.device(), ghx.size() * 2);
+                    DeviceBuffer gdout(env.context.device(), std::size_t(LN) * LT_G * 2);
+                    DeviceBuffer gdws(env.context.device(), std::max<std::size_t>(256, gws));
+                    gdx.copy_from_host(ghx.data(), gdx.size());
+                    Tensor gtx(gdx.span(), DType::BF16, {LK, LT_G});
+                    Tensor gtout(gdout.span(), DType::BF16, {LN, LT_G});
+                    MemoryArena garena(gdws.span());
+
+                    DecodeGraphDefinition def;
+                    DecodeGraphSection section;
+                    def.capture(exec.stream(), [&] {
+                        section.capture(exec.stream(), [&] {
+                            garena.reset();
+                            ops::linear(gtx, lw, gtout, ops::LinearPolicy::A16Only, garena, exec);
+                        });
+                    });
+                    DecodeGraphExecutable graph;
+                    graph.instantiate(def);
+
+                    const std::vector<std::uint16_t> poison(std::size_t(LN) * LT_G, 0xdeadu);
+                    gdout.copy_from_host(poison.data(), gdout.size());
+                    section.set_enabled(graph, false);
+                    graph.launch(exec.stream());
+                    ninfer::test::cuda_synchronize(exec.stream());
+
+                    std::vector<std::uint16_t> ggot(std::size_t(LN) * LT_G);
+                    CUDA_CHECK(cudaMemcpy(ggot.data(), gdout.data(), gdout.size(),
+                                          cudaMemcpyDeviceToHost));
+                    for (int t : {0, 23, 47}) {
+                        for (int r : check_rows) {
+                            if (ggot[std::size_t(t) * LN + r] != 0xdeadu) {
+                                std::cerr << "volta turn16-P1#1 disabled LM-head T=48 wrote row="
+                                          << r << " t=" << t << '\n';
+                                ++failures;
+                                break;
+                            }
+                        }
+                    }
+
+                    section.set_enabled(graph, true);
+                    graph.launch(exec.stream());
+                    ninfer::test::cuda_synchronize(exec.stream());
+                    CUDA_CHECK(cudaMemcpy(ggot.data(), gdout.data(), gdout.size(),
+                                          cudaMemcpyDeviceToHost));
+                    for (int t : {0, 23, 47}) {
+                        for (int r : check_rows) {
+                            const float gv =
+                                ninfer::test::bf16_to_f32(ggot[std::size_t(t) * LN + r]);
+                            if (!std::isfinite(gv) || std::fabs(gv - 1.0F) > 1e-2F) {
+                                std::cerr << "volta turn16-P1#1 re-enabled LM-head T=48 t=" << t
+                                          << " r=" << r << " got=" << gv << " expected=1.0\n";
+                                ++failures;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Turn 16 P1 #2: normalized error overflow (ill-conditioned row 0 >> well row 1 max_y)
+            // on packed FP8 2048x2048 T=5 must not silently accept 20% relative error (2^50 vs
+            // exact 1.25 * 2^50).
+            {
+                constexpr int ON = 2048;
+                constexpr int OK = 2048;
+                constexpr int OT = 5;
+                auto opacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, ON, OK, 9622U);
+                std::fill(opacked.payload.begin(),
+                          opacked.payload.begin() + std::size_t(ON) * OK, std::uint8_t(0));
+                for (int r = 0; r < ON; ++r) {
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        opacked.payload, opacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(1.0F));
+                }
+                opacked.payload[std::size_t(0) * OK + 0] = 0x38u; // 1.0
+                opacked.payload[std::size_t(0) * OK + 1] = 0x38u; // 1.0
+                ninfer::test::quantized_weight::detail::store_u16_le(
+                    opacked.payload, opacked.scale_plane_offset + 0,
+                    ninfer::test::f32_to_bf16(std::ldexp(1.0F, 80)));
+                opacked.payload[std::size_t(1) * OK + 2] = 0x78u; // 256.0
+                ninfer::test::quantized_weight::detail::store_u16_le(
+                    opacked.payload, opacked.scale_plane_offset + 2,
+                    ninfer::test::f32_to_bf16(std::ldexp(1.0F, -65)));
+
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer odw(env.context.device(), opacked.payload.size());
+                odw.copy_from_host(opacked.payload.data(), opacked.payload.size());
+                Weight ow = opacked.device_weight(odw.span());
+                ops::volta_prepack_fp8_qpn(ow, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> ohx(std::size_t(OT) * OK, 0);
+                for (int t = 0; t < OT; ++t) {
+                    ohx[std::size_t(t) * OK + 0] =
+                        ninfer::test::f32_to_bf16(std::ldexp(1.0F, -30));
+                    ohx[std::size_t(t) * OK + 1] =
+                        ninfer::test::f32_to_bf16(std::ldexp(1.0F, -32));
+                    ohx[std::size_t(t) * OK + 2] =
+                        ninfer::test::f32_to_bf16(std::ldexp(1.0F, -22));
+                }
+                const std::size_t ows = ops::linear_workspace_capacity_bytes(
+                    QType::FP8_E4M3FN_ROW_BF16, ON, OK, ops::LinearPolicy::A16Only, OT, OT);
+                DeviceBuffer odx(env.context.device(), ohx.size() * 2);
+                DeviceBuffer odout(env.context.device(), std::size_t(ON) * OT * 2);
+                DeviceBuffer odws(env.context.device(), std::max<std::size_t>(256, ows));
+                odx.copy_from_host(ohx.data(), odx.size());
+                Tensor otx(odx.span(), DType::BF16, {OK, OT});
+                Tensor otout(odout.span(), DType::BF16, {ON, OT});
+                MemoryArena oarena(odws.span());
+                ops::linear(otx, ow, otout, ops::LinearPolicy::A16Only, oarena, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                std::vector<std::uint16_t> ogot(std::size_t(ON) * OT);
+                CUDA_CHECK(cudaMemcpy(ogot.data(), odout.data(), odout.size(),
+                                      cudaMemcpyDeviceToHost));
+                const float exp_r0 = std::ldexp(1.25F, 50);
+                const float exp_r1 = std::ldexp(1.0F, -79);
+                for (int t = 0; t < OT; ++t) {
+                    const float g0 = ninfer::test::bf16_to_f32(ogot[std::size_t(t) * ON + 0]);
+                    const float g1 = ninfer::test::bf16_to_f32(ogot[std::size_t(t) * ON + 1]);
+                    if (!std::isfinite(g0) || std::fabs(g0 - exp_r0) > std::ldexp(1.0F, 43)) {
+                        std::cerr << "volta turn16-P1#2 norm-overflow t=" << t << " r=0 got=" << g0
+                                  << " expected=" << exp_r0 << '\n';
+                        ++failures;
+                        break;
+                    }
+                    if (!std::isfinite(g1) || std::fabs(g1 - exp_r1) > std::ldexp(1.0F, -85)) {
+                        std::cerr << "volta turn16-P1#2 norm-overflow t=" << t << " r=1 got=" << g1
+                                  << " expected=" << exp_r1 << '\n';
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+
+            // Turn 16 P1 #3: two-level predecoded GEMM BF16 overflow midpoint crossing
+            // (B = 2^128 - 2^119) across independent 64-element accumulation intervals at
+            // T={48, 96, 97, 128} for both positive and negative signs (< B, == B, > B).
+            {
+                constexpr int BN = 2048;
+                constexpr int BK = 4096;
+                auto bpacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, BN, BK, 9623U);
+                std::fill(bpacked.payload.begin(),
+                          bpacked.payload.begin() + std::size_t(BN) * BK, std::uint8_t(0));
+                for (int r = 0; r < BN; ++r) {
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        bpacked.payload, bpacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(1.0F));
+                }
+                const int k_pos_all[8] = {0, 64, 128, 192, 256, 320, 384, 448};
+                const int row_taps[6]  = {8, 8, 7, 7, 6, 6}; // >B (+,-), ==B (+,-), <B (+,-)
+                const std::uint16_t exp_bits[6] = {0x7f80u, 0xff80u, 0x7f80u,
+                                                   0xff80u, 0x7f7fu, 0xff7fu};
+                for (int r = 0; r < 6; ++r) {
+                    for (int j = 0; j < row_taps[r]; ++j)
+                        bpacked.payload[std::size_t(r) * BK + k_pos_all[j]] = 0x38u; // 1.0
+                    const float sc = (r % 2 == 0) ? std::ldexp(1.0F, 126) : -std::ldexp(1.0F, 126);
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        bpacked.payload, bpacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(sc));
+                }
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer bdw(env.context.device(), bpacked.payload.size());
+                bdw.copy_from_host(bpacked.payload.data(), bpacked.payload.size());
+                Weight bw = bpacked.device_weight(bdw.span());
+                ops::volta_prepack_fp8_qpn(bw, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                for (int BT : {48, 96, 97, 128}) {
+                    std::vector<std::uint16_t> bhx(std::size_t(BT) * BK, 0);
+                    for (int t = 0; t < BT; ++t) {
+                        const std::size_t base = std::size_t(t) * BK;
+                        bhx[base + 0]          = ninfer::test::f32_to_bf16(4.0F);
+                        bhx[base + 64]         = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, -7));
+                        bhx[base + 128]        = ninfer::test::f32_to_bf16(-std::ldexp(1.0F, -22));
+                        for (int j = 3; j < 8; ++j) {
+                            bhx[base + k_pos_all[j]] =
+                                ninfer::test::f32_to_bf16(std::ldexp(1.0F, -24));
+                        }
+                    }
+                    const std::size_t bws = ops::linear_workspace_capacity_bytes(
+                        QType::FP8_E4M3FN_ROW_BF16, BN, BK, ops::LinearPolicy::A16Only, BT, BT);
+                    DeviceBuffer bdx(env.context.device(), bhx.size() * 2);
+                    DeviceBuffer bdout(env.context.device(), std::size_t(BN) * BT * 2);
+                    DeviceBuffer bdws(env.context.device(), std::max<std::size_t>(256, bws));
+                    bdx.copy_from_host(bhx.data(), bdx.size());
+                    Tensor btx(bdx.span(), DType::BF16, {BK, BT});
+                    Tensor btout(bdout.span(), DType::BF16, {BN, BT});
+                    MemoryArena barena(bdws.span());
+                    ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);
+                    ninfer::test::cuda_synchronize(exec.stream());
+
+                    std::vector<std::uint16_t> bgot(std::size_t(BN) * BT);
+                    CUDA_CHECK(cudaMemcpy(bgot.data(), bdout.data(), bdout.size(),
+                                          cudaMemcpyDeviceToHost));
+                    for (int t = 0; t < BT; ++t) {
+                        for (int r = 0; r < 6; ++r) {
+                            const std::uint16_t got = bgot[std::size_t(t) * BN + r];
+                            if (got != exp_bits[r]) {
+                                std::cerr << "volta turn16-P1#3 ovf-midpoint T=" << BT
+                                          << " t=" << t << " r=" << r << " got=0x" << std::hex
+                                          << got << " expected=0x" << exp_bits[r] << std::dec
+                                          << '\n';
+                                ++failures;
+                                t = BT;
+                                break;
+                            }
                         }
                     }
                 }

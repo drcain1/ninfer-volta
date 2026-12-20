@@ -120,17 +120,22 @@ __device__ __forceinline__ float hc_up_apply_scale_256(float acc, float inv,
                               static_cast<double>(__bfloat162float(row_scale)));
 }
 
-template <class KernelFn>
-inline void hc_prefer_max_smem_once(KernelFn kernel, cudaStream_t stream) {
-    static std::atomic<bool> configured{false};
-    if (configured.load(std::memory_order_relaxed)) return;
+template <auto KernelFn>
+inline void hc_prefer_max_smem_once(cudaStream_t stream) {
+    static std::atomic<std::uint64_t> configured_mask{0};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return;
+    const std::uint64_t bit = (dev < 64) ? (std::uint64_t{1} << dev) : 0ULL;
+    if (bit != 0ULL && (configured_mask.load(std::memory_order_relaxed) & bit) != 0ULL) return;
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
         status == cudaStreamCaptureStatusNone) {
-        (void)cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
-                                   cudaFuncAttributePreferredSharedMemoryCarveout,
-                                   cudaSharedmemCarveoutMaxShared);
-        configured.store(true, std::memory_order_relaxed);
+        if (cudaFuncSetAttribute(reinterpret_cast<const void*>(KernelFn),
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+            bit != 0ULL) {
+            configured_mask.fetch_or(bit, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -143,6 +148,14 @@ __device__ __forceinline__ bool hc_bf16_exact_bin(float y, float eb) {
     return isfinite(y_lo) && isfinite(y_hi) &&
            __bfloat16_as_ushort(common::bf16_rn(y_lo)) ==
                __bfloat16_as_ushort(common::bf16_rn(y_hi));
+}
+
+__device__ __forceinline__ bool hc_bf16_near_ovf_mid(float y, float eb) {
+    if (__builtin_expect(fabsf(y) < 3.0e38f && eb < 3.0e37f, true)) return false;
+    constexpr double kBf16OvfMid = 0x1.ffp+127;
+    const double ay              = fabs(static_cast<double>(y));
+    const double e               = 1.001 * fabs(static_cast<double>(eb));
+    return !isfinite(ay) || !isfinite(e) || (ay + e >= kBf16OvfMid);
 }
 
 // Real-valued worst-case SiLU error bound on [x64 - dx64, x64 + dx64] in FP64 (no intermediate
@@ -283,7 +296,9 @@ __device__ __forceinline__ bool hc_subwarp_needs_fb(bool active, float y, float 
                                                     float* out_rms = nullptr) {
     constexpr float kTau2 = 0.0055f * 0.0055f;
     const bool finite_ok  = !active || (isfinite(y) && isfinite(eb));
-    const bool well       = active && finite_ok && (eb <= 0.125f * fabsf(y));
+    const bool ovf_near   = active && finite_ok && hc_bf16_near_ovf_mid(y, eb);
+    const bool lane_elig  = active && finite_ok && !ovf_near;
+    const bool well       = lane_elig && (eb <= 0.125f * fabsf(y));
     float max_y           = well ? fabsf(y) : 0.0f;
 #pragma unroll
     for (int d = LaneSpan >> 1; d > 0; d >>= 1)
@@ -291,8 +306,8 @@ __device__ __forceinline__ bool hc_subwarp_needs_fb(bool active, float y, float 
     const bool valid_scale = (max_y > 0.0f);
     const float inv_max    = valid_scale ? (1.0f / max_y) : 0.0f;
     const bool scale_ok    = valid_scale && isfinite(inv_max) && (inv_max > 0.0f);
-    const float y_s        = (active && finite_ok && scale_ok) ? (fabsf(y) * inv_max) : 0.0f;
-    const float eb_s       = (active && finite_ok && scale_ok) ? (eb * inv_max) : 0.0f;
+    const float y_s        = (lane_elig && scale_ok) ? (fabsf(y) * inv_max) : 0.0f;
+    const float eb_s       = (lane_elig && scale_ok) ? (eb * inv_max) : 0.0f;
     float sum_y2           = (well && scale_ok) ? (y_s * y_s) : 0.0f;
 #pragma unroll
     for (int d = LaneSpan >> 1; d > 0; d >>= 1)
@@ -300,22 +315,30 @@ __device__ __forceinline__ bool hc_subwarp_needs_fb(bool active, float y, float 
     const float rms_s = sqrtf(sum_y2 * (1.0f / float(LaneSpan)));
     if (out_rms) *out_rms = scale_ok ? (rms_s * max_y) : 0.0f;
 
-    bool lane_fb = active && !finite_ok;
+    bool lane_fb = active && (!finite_ok || ovf_near);
     bool gross   = false;
     float raw_ex = 0.0f;
     float b_f    = 0.0f;
-    if (active && finite_ok) {
+    if (lane_elig) {
         if (__builtin_expect(!scale_ok, false)) {
             lane_fb = !hc_bf16_exact_bin(y, eb);
+        } else if (__builtin_expect((fabsf(y) > max_y) || !isfinite(y_s) || !isfinite(eb_s),
+                                    false)) {
+            lane_fb = true;
         } else {
             b_f                = __bfloat162float(common::bf16_rn(y));
             const float e_s    = (1.0002f * (fabsf(b_f - y) + eb)) * inv_max;
             const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
-            raw_ex             = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
-            gross              = (y == 0.0f && eb > 0.0f) || (eb_s > 0.003f * fmaxf(y_s, rms_s));
+            const float ex_tmp = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
+            if (__builtin_expect(!isfinite(e_s) || !isfinite(ex_tmp), false)) {
+                lane_fb = true;
+            } else {
+                raw_ex = ex_tmp;
+                gross  = (y == 0.0f && eb > 0.0f) || (eb_s > 0.003f * fmaxf(y_s, rms_s));
+            }
         }
     }
-    float raw_tot_ex   = raw_ex;
+    float raw_tot_ex   = gross ? 0.0f : raw_ex;
     unsigned any_gross = gross ? 1u : 0u;
 #pragma unroll
     for (int d = LaneSpan >> 1; d > 0; d >>= 1) {
@@ -325,8 +348,8 @@ __device__ __forceinline__ bool hc_subwarp_needs_fb(bool active, float y, float 
     const bool need_exact = scale_ok && (any_gross != 0u || raw_tot_ex > 0.0f);
     if (__builtin_expect(__any_sync(0xffffffffu, need_exact), false)) {
         bool pos_ex = false;
-        float ex    = raw_ex;
-        if (need_exact && active && finite_ok && (gross || raw_ex > 0.0f)) {
+        float ex    = (lane_elig && !lane_fb) ? raw_ex : 0.0f;
+        if (need_exact && lane_elig && !lane_fb && (gross || raw_ex > 0.0f)) {
             const bool exact_bin = hc_bf16_exact_bin(y, eb);
             if (gross && !exact_bin) {
                 lane_fb = true;
@@ -351,14 +374,14 @@ __device__ __forceinline__ unsigned hc_warp_vec8_bad_bits(const float (&y)[8],
                                                           __nv_bfloat16 (&out_bf)[8],
                                                           float* out_rms = nullptr) {
     constexpr float kTau2 = 0.0055f * 0.0055f;
-    unsigned finite_mask  = 0u;
+    unsigned elig_mask    = 0u;
     unsigned well_mask    = 0u;
     float max_y           = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         out_bf[j] = common::bf16_rn(y[j]);
-        if (isfinite(y[j]) && isfinite(eb[j])) {
-            finite_mask |= (1u << j);
+        if (isfinite(y[j]) && isfinite(eb[j]) && !hc_bf16_near_ovf_mid(y[j], eb[j])) {
+            elig_mask |= (1u << j);
             const float ay = fabsf(y[j]);
             if (eb[j] <= 0.125f * ay) {
                 well_mask |= (1u << j);
@@ -374,7 +397,7 @@ __device__ __forceinline__ unsigned hc_warp_vec8_bad_bits(const float (&y)[8],
         unsigned bad = 0u;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if ((finite_mask & (1u << j)) == 0u || !hc_bf16_exact_bin(y[j], eb[j]))
+            if ((elig_mask & (1u << j)) == 0u || !hc_bf16_exact_bin(y[j], eb[j]))
                 bad |= (1u << j);
         }
         return bad;
@@ -397,16 +420,24 @@ __device__ __forceinline__ unsigned hc_warp_vec8_bad_bits(const float (&y)[8],
     float tot_ex         = 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        if ((finite_mask & (1u << j)) == 0u) {
+        if ((elig_mask & (1u << j)) == 0u) {
             bad_bits |= (1u << j);
             continue;
         }
-        const float y_s    = fabsf(y[j]) * inv_max;
-        const float eb_s   = eb[j] * inv_max;
+        const float y_s  = fabsf(y[j]) * inv_max;
+        const float eb_s = eb[j] * inv_max;
+        if (__builtin_expect((fabsf(y[j]) > max_y) || !isfinite(y_s) || !isfinite(eb_s), false)) {
+            bad_bits |= (1u << j);
+            continue;
+        }
         const float b_f    = __bfloat162float(out_bf[j]);
         const float e_s    = (1.0002f * (fabsf(b_f - y[j]) + eb[j])) * inv_max;
         const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
         const float raw_ex = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
+        if (__builtin_expect(!isfinite(e_s) || !isfinite(raw_ex), false)) {
+            bad_bits |= (1u << j);
+            continue;
+        }
         const bool gross =
             (y[j] == 0.0f && eb[j] > 0.0f) || (eb_s > 0.003f * fmaxf(y_s, rms_s));
         if (__builtin_expect(gross || raw_ex > 0.0f, false)) {
@@ -2055,6 +2086,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
                             : (dn_err > 0.0 ? fmaxf(static_cast<float>(dn_err), 1.18e-38f) : 0.0f);
                     if (!cached_exact && dn_eb > 0.0f && dn_codes && dn_scales &&
                         (!isfinite(out_v) || !isfinite(dn_err) ||
+                         hc_bf16_near_ovf_mid(out_v, dn_err_f) ||
                          (!hc_bf16_exact_bin(out_v, dn_err_f) && dn_err > dn_thresh))) {
                         need_stage2 = 1;
                     }
@@ -2413,6 +2445,7 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
                             : (dn_err > 0.0 ? fmaxf(static_cast<float>(dn_err), 1.18e-38f) : 0.0f);
                     if (dn_eb_t > 0.0f &&
                         (!isfinite(out_v) || !isfinite(dn_err) ||
+                         hc_bf16_near_ovf_mid(out_v, dn_err_f) ||
                          (!hc_bf16_exact_bin(out_v, dn_err_f) && dn_err > dn_thresh))) {
                         lane_dn_bad = true;
                     }
@@ -3162,6 +3195,7 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
                                                 : 0.0f);
                         if (dn_eb_t > 0.0f &&
                             (!isfinite(yv) || !isfinite(dn_err) ||
+                             hc_bf16_near_ovf_mid(yv, dn_err_f) ||
                              (!hc_bf16_exact_bin(yv, dn_err_f) && dn_err > dn_thresh))) {
                             lane_dn_bad = true;
                         }
@@ -4070,6 +4104,7 @@ __global__ __launch_bounds__(256, 2) void hc_collapse_prefill_v100_kernel(
                                                     : 0.0f);
                             if (u_dn_ebt > 0.0f &&
                                 (!isfinite(vf) || !isfinite(dn_err) ||
+                                 hc_bf16_near_ovf_mid(vf, dn_err_f) ||
                                  (!hc_bf16_exact_bin(vf, dn_err_f) && dn_err > dn_thresh))) {
                                 warp_dn_bad = true;
                             }
@@ -4420,19 +4455,19 @@ void launch_v100_h2048_legacy(Weights w, const __nv_bfloat16* z_base, __nv_bfloa
         CUDA_CHECK(cudaGetLastError());
 
         if (m <= 8) {
-            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<1>, stream);
+            hc_prefer_max_smem_once<hc_up_hmma_small_v100_kernel<1>>(stream);
             hc_up_hmma_small_v100_kernel<1><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, z_in,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);
             CUDA_CHECK(cudaGetLastError());
         } else if (m <= kFusedHmmaMaxM) {
-            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<2>, stream);
+            hc_prefer_max_smem_once<hc_up_hmma_small_v100_kernel<2>>(stream);
             hc_up_hmma_small_v100_kernel<2><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, z_in,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);
             CUDA_CHECK(cudaGetLastError());
         } else {
-            hc_prefer_max_smem_once(hc_up_prefill_v100_kernel, stream);
+            hc_prefer_max_smem_once<hc_up_prefill_v100_kernel>(stream);
             hc_up_prefill_v100_kernel<<<dim3(kWidth / 32, common::div_up(m, 64)), 256, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, z_in, up_codes, up_sc,
                 x_out, m, s.u_dn_eb, dn_codes, dn_sc);
@@ -4634,13 +4669,13 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
             j_out);
         CUDA_CHECK(cudaGetLastError());
         if (m <= 8) {
-            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<1>, stream);
+            hc_prefer_max_smem_once<hc_up_hmma_small_v100_kernel<1>>(stream);
             hc_up_hmma_small_v100_kernel<1><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, s.z_norm,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);
             CUDA_CHECK(cudaGetLastError());
         } else {
-            hc_prefer_max_smem_once(hc_up_hmma_small_v100_kernel<2>, stream);
+            hc_prefer_max_smem_once<hc_up_hmma_small_v100_kernel<2>>(stream);
             hc_up_hmma_small_v100_kernel<2><<<kWidth / 8, 128, 0, stream>>>(
                 s.down_sum, s.u_fp16, s.u_lo_fp16, s.scales, s.fb, s.u_eb, s.u_dn_eb, s.z_norm,
                 dn_codes, dn_sc, up_codes, up_sc, x_out, m);

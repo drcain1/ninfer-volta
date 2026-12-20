@@ -86,6 +86,17 @@ __device__ __forceinline__ bool volta_bf16_exact_bin(float y, float eb) {
                __bfloat16_as_ushort(common::bf16_rn(y_hi));
 }
 
+// Exact FP64 guard against the BF16 overflow midpoint (2^128 - 2^119 = 0x7f7f8000 = 0x1.ffp+127).
+// Fast FP32 magnitude screen avoids FP64 instructions on normal activations while unconditionally
+// rejecting any element whose [|y| - eb, |y| + eb] interval reaches/crosses the overflow midpoint.
+__device__ __forceinline__ bool volta_bf16_near_ovf_mid(float y, float eb) {
+    if (__builtin_expect(fabsf(y) < 3.0e38f && eb < 3.0e37f, true)) return false;
+    constexpr double kBf16OvfMid = 0x1.ffp+127;
+    const double ay              = fabs(static_cast<double>(y));
+    const double e               = 1.001 * fabs(static_cast<double>(eb));
+    return !isfinite(ay) || !isfinite(e) || (ay + e >= kBf16OvfMid);
+}
+
 // Scale-invariant warp-collective post-BF16 L2 & gross acceptance check (NO absolute 1.0 floor).
 // Anchors normalization only on well-conditioned lanes (eb <= 0.125*|y|, proving max_ref >=
 // 0.875*max_y and y_s <= 1 for every lane passing Pass 1, so gross error <= (0.00391 + 0.0026) /
@@ -97,7 +108,9 @@ template <int LaneSpan = 32>
 __device__ __forceinline__ bool volta_warp_needs_fb(bool active, float y, float eb) {
     constexpr float kTau2 = (1.0f / 256.0f) * (1.0f / 256.0f);
     const bool finite_ok  = !active || (isfinite(y) && isfinite(eb));
-    const bool well       = active && finite_ok && (eb <= 0.125f * fabsf(y));
+    const bool ovf_near   = active && finite_ok && volta_bf16_near_ovf_mid(y, eb);
+    const bool lane_elig  = active && finite_ok && !ovf_near;
+    const bool well       = lane_elig && (eb <= 0.125f * fabsf(y));
     float max_y           = well ? fabsf(y) : 0.0f;
 #pragma unroll
     for (int d = LaneSpan >> 1; d > 0; d >>= 1)
@@ -105,30 +118,38 @@ __device__ __forceinline__ bool volta_warp_needs_fb(bool active, float y, float 
     const bool valid_scale = (max_y > 0.0f);
     const float inv_max    = valid_scale ? (1.0f / max_y) : 0.0f;
     const bool scale_ok    = valid_scale && isfinite(inv_max) && (inv_max > 0.0f);
-    const float y_s        = (active && finite_ok && scale_ok) ? (fabsf(y) * inv_max) : 0.0f;
-    const float eb_s       = (active && finite_ok && scale_ok) ? (eb * inv_max) : 0.0f;
+    const float y_s        = (lane_elig && scale_ok) ? (fabsf(y) * inv_max) : 0.0f;
+    const float eb_s       = (lane_elig && scale_ok) ? (eb * inv_max) : 0.0f;
     float sum_y2           = (well && scale_ok) ? (y_s * y_s) : 0.0f;
 #pragma unroll
     for (int d = LaneSpan >> 1; d > 0; d >>= 1)
         sum_y2 += __shfl_xor_sync(0xffffffffu, sum_y2, d);
     const float rms_s = sqrtf(sum_y2 * (1.0f / float(LaneSpan)));
 
-    bool lane_fb      = active && !finite_ok;
-    bool gross        = false;
-    float raw_ex      = 0.0f;
-    float b_f         = 0.0f;
-    if (active && finite_ok) {
+    bool lane_fb = active && (!finite_ok || ovf_near);
+    bool gross   = false;
+    float raw_ex = 0.0f;
+    float b_f    = 0.0f;
+    if (lane_elig) {
         if (__builtin_expect(!scale_ok, false)) {
             lane_fb = !volta_bf16_exact_bin(y, eb);
+        } else if (__builtin_expect((fabsf(y) > max_y) || !isfinite(y_s) || !isfinite(eb_s),
+                                    false)) {
+            lane_fb = true;
         } else {
             b_f                = __bfloat162float(common::bf16_rn(y));
             const float e_s    = (1.0002f * (fabsf(b_f - y) + eb)) * inv_max;
             const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
-            raw_ex             = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
-            gross              = (y == 0.0f && eb > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s));
+            const float ex_tmp = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
+            if (__builtin_expect(!isfinite(e_s) || !isfinite(ex_tmp), false)) {
+                lane_fb = true;
+            } else {
+                raw_ex = ex_tmp;
+                gross  = (y == 0.0f && eb > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s));
+            }
         }
     }
-    float raw_tot_ex   = raw_ex;
+    float raw_tot_ex   = gross ? 0.0f : raw_ex;
     unsigned any_gross = gross ? 1u : 0u;
 #pragma unroll
     for (int d = LaneSpan >> 1; d > 0; d >>= 1) {
@@ -138,8 +159,8 @@ __device__ __forceinline__ bool volta_warp_needs_fb(bool active, float y, float 
     const bool need_exact = scale_ok && (any_gross != 0u || raw_tot_ex > 0.0f);
     if (__builtin_expect(__any_sync(0xffffffffu, need_exact), false)) {
         bool pos_ex = false;
-        float ex    = raw_ex;
-        if (need_exact && active && finite_ok && (gross || raw_ex > 0.0f)) {
+        float ex    = (lane_elig && !lane_fb) ? raw_ex : 0.0f;
+        if (need_exact && lane_elig && !lane_fb && (gross || raw_ex > 0.0f)) {
             const bool exact_bin = volta_bf16_exact_bin(y, eb);
             if (gross && !exact_bin) {
                 lane_fb = true;
@@ -361,8 +382,10 @@ template <bool Paired>
 __device__ __forceinline__ bool volta_frag_tok_needs_fb(bool active, float y, float eb) {
     constexpr float kTau2 = (1.0f / 256.0f) * (1.0f / 256.0f);
     const bool finite_ok  = !active || (isfinite(y) && isfinite(eb));
-    const bool exact_bin  = !active || volta_bf16_exact_bin(y, eb);
-    const bool well       = active && finite_ok && (eb <= 0.125f * fabsf(y));
+    const bool ovf_near   = active && finite_ok && volta_bf16_near_ovf_mid(y, eb);
+    const bool lane_elig  = active && finite_ok && !ovf_near;
+    const bool exact_bin  = !active || (lane_elig && volta_bf16_exact_bin(y, eb));
+    const bool well       = lane_elig && (eb <= 0.125f * fabsf(y));
     float max_y           = well ? fabsf(y) : 0.0f;
     max_y                 = fmaxf(max_y, __shfl_xor_sync(0xffffffffu, max_y, 2));
     max_y                 = fmaxf(max_y, __shfl_xor_sync(0xffffffffu, max_y, 4));
@@ -370,35 +393,43 @@ __device__ __forceinline__ bool volta_frag_tok_needs_fb(bool active, float y, fl
     const bool valid_scale = (max_y > 0.0f);
     const float inv_max    = valid_scale ? (1.0f / max_y) : 0.0f;
     const bool scale_ok    = valid_scale && isfinite(inv_max) && (inv_max > 0.0f);
-    const float y_s        = (active && finite_ok && scale_ok) ? (fabsf(y) * inv_max) : 0.0f;
-    const float eb_s       = (active && finite_ok && scale_ok) ? (eb * inv_max) : 0.0f;
+    const float y_s        = (lane_elig && scale_ok) ? (fabsf(y) * inv_max) : 0.0f;
+    const float eb_s       = (lane_elig && scale_ok) ? (eb * inv_max) : 0.0f;
     float sum_y2           = (well && scale_ok) ? (y_s * y_s) : 0.0f;
     sum_y2 += __shfl_xor_sync(0xffffffffu, sum_y2, 2);
     sum_y2 += __shfl_xor_sync(0xffffffffu, sum_y2, 4);
     if constexpr (!Paired) sum_y2 += __shfl_xor_sync(0xffffffffu, sum_y2, 8);
     constexpr float kInvCount = Paired ? (1.0f / 4.0f) : (1.0f / 8.0f);
     const float rms_s         = sqrtf(sum_y2 * kInvCount);
+    const bool scale_ovf =
+        lane_elig && scale_ok && ((fabsf(y) > max_y) || !isfinite(y_s) || !isfinite(eb_s));
     bool lane_fb =
-        active && (!scale_ok ? !exact_bin
-                             : (!finite_ok || (!exact_bin && ((y == 0.0f && eb > 0.0f) ||
-                                                              (eb_s > 0.0026f * fmaxf(y_s, rms_s))))));
+        active &&
+        (!finite_ok || ovf_near || scale_ovf ||
+         (!scale_ok ? !exact_bin
+                    : (!exact_bin &&
+                       ((y == 0.0f && eb > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s))))));
 
-    const bool kept = active && scale_ok && !lane_fb;
+    const bool kept = lane_elig && scale_ok && !lane_fb;
     float ex        = 0.0f;
     if (kept) {
         const float b_f    = __bfloat162float(common::bf16_rn(y));
         const float e_s    = (1.0002f * (fabsf(b_f - y) + eb)) * inv_max;
         const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
         const float raw_ex = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
-        const bool ex_norm = exact_bin && (fabsf(b_f) >= 1.185e-38f);
-        ex                 = ex_norm ? fminf(0.0f, raw_ex) : raw_ex;
+        if (__builtin_expect(!isfinite(e_s) || !isfinite(raw_ex), false)) {
+            lane_fb = true;
+        } else {
+            const bool ex_norm = exact_bin && (fabsf(b_f) >= 1.185e-38f);
+            ex                 = ex_norm ? fminf(0.0f, raw_ex) : raw_ex;
+        }
     }
     float tot_ex = ex;
     tot_ex += __shfl_xor_sync(0xffffffffu, tot_ex, 2);
     tot_ex += __shfl_xor_sync(0xffffffffu, tot_ex, 4);
     if constexpr (!Paired) tot_ex += __shfl_xor_sync(0xffffffffu, tot_ex, 8);
     if (__builtin_expect(scale_ok && tot_ex > 0.0f, false)) {
-        if (active && !exact_bin && ex > 0.0f) lane_fb = true;
+        if (lane_elig && !exact_bin && ex > 0.0f) lane_fb = true;
     }
     return lane_fb;
 }
@@ -410,7 +441,7 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
                                                              const float (&eb)[8],
                                                              uint4& out_packed) {
     constexpr float kTau2 = (1.0f / 256.0f) * (1.0f / 256.0f);
-    unsigned finite_mask  = 0u;
+    unsigned elig_mask    = 0u;
     unsigned well_mask    = 0u;
     float max_y           = 0.0f;
     out_packed            = uint4{};
@@ -425,8 +456,8 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
         out_packed.w = *reinterpret_cast<const unsigned*>(&p3);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if (isfinite(y[j]) && isfinite(eb[j])) {
-                finite_mask |= (1u << j);
+            if (isfinite(y[j]) && isfinite(eb[j]) && !volta_bf16_near_ovf_mid(y[j], eb[j])) {
+                elig_mask |= (1u << j);
                 const float ay = fabsf(y[j]);
                 if (eb[j] <= 0.125f * ay) {
                     well_mask |= (1u << j);
@@ -443,7 +474,7 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
         unsigned bad = 0u;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if ((finite_mask & (1u << j)) == 0u || !volta_bf16_exact_bin(y[j], eb[j]))
+            if ((elig_mask & (1u << j)) == 0u || !volta_bf16_exact_bin(y[j], eb[j]))
                 bad |= (1u << j);
         }
         return bad;
@@ -476,18 +507,29 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
         bfv[4] = bf2.x; bfv[5] = bf2.y; bfv[6] = bf3.x; bfv[7] = bf3.y;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if ((finite_mask & (1u << j)) == 0u) {
+            if ((elig_mask & (1u << j)) == 0u) {
                 bad_bits |= (1u << j);
                 continue;
             }
-            const float y_s    = fabsf(y[j]) * inv_max;
-            const float eb_s   = eb[j] * inv_max;
+            const float y_s  = fabsf(y[j]) * inv_max;
+            const float eb_s = eb[j] * inv_max;
+            if (__builtin_expect((fabsf(y[j]) > max_y) || !isfinite(y_s) || !isfinite(eb_s),
+                                 false)) {
+                bad_bits |= (1u << j);
+                continue;
+            }
             const float e_s    = (1.0002f * (fabsf(bfv[j] - y[j]) + eb[j])) * inv_max;
             const float y_lo_s = fmaxf(0.0f, y_s - eb_s);
-            raw_ex_v[j]        = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
-            raw_tot_ex += raw_ex_v[j];
+            const float ex_tmp = e_s * e_s - kTau2 * (y_lo_s * y_lo_s);
+            if (__builtin_expect(!isfinite(e_s) || !isfinite(ex_tmp), false)) {
+                bad_bits |= (1u << j);
+                continue;
+            }
+            raw_ex_v[j] = ex_tmp;
             if ((y[j] == 0.0f && eb[j] > 0.0f) || (eb_s > 0.0026f * fmaxf(y_s, rms_s))) {
                 gross_bits |= (1u << j);
+            } else {
+                raw_tot_ex += ex_tmp;
             }
         }
     }
@@ -502,7 +544,7 @@ __device__ __forceinline__ unsigned volta_warp_vec8_bad_bits(bool in_bounds, con
     if (in_bounds) {
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            if ((finite_mask & (1u << j)) == 0u) continue;
+            if ((bad_bits & (1u << j)) != 0u) continue;
             const bool is_gross = (gross_bits & (1u << j)) != 0u;
             const float raw_ex  = raw_ex_v[j];
             if (is_gross || raw_ex > 0.0f) {
