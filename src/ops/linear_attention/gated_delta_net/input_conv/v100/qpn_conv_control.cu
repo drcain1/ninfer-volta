@@ -737,11 +737,11 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
 
     constexpr int kChunks        = kInputRows / 16;   // 128
     constexpr int kChunksPerWarp = kChunks / kWarps;  // 32
-    // Alignment-aware 2-level Volta HMMA.884 bound: each 2-chunk pair (8 HMMA.884 steps -> <= 62u
-    // alignment+RZ) folds into FP32 c (16 pairs -> <= 16u) + 4-warp tree sum (<= 2u) + 2u safety
-    // = 82u * 6.02e-8 = 4.9364e-6.
+    // Alignment-aware 3-level Volta HMMA.884 bound: each k=8 half-chunk (2 HMMA.884 steps from 0
+    // -> <= 14u alignment+RZ) folds into 4-chunk block c (8 halves -> <= 7u), then 8 blocks fold
+    // into partial[warp] (<= 7u) + 4-warp tree sum (<= 2u) + 2u safety = 32u * 6.02e-8 = 1.9264e-6.
     constexpr float kL2ErrCoeff =
-        static_cast<float>(volta_hmma_chain_err_coeff(8, 18, 2));
+        static_cast<float>(volta_hmma_chain_err_coeff(2, 16, 2));
 
     bool thread_fb = false;
     {
@@ -765,42 +765,56 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
             half2 w_sq_a = __float2half2_rn(0.0f);
             half2 w_sq_b = __float2half2_rn(0.0f);
 #pragma unroll
-            for (int pair = 0; pair < 2; ++pair) {
-                float in[8]{};
+            for (int u = 0; u < kBatch; ++u) {
+                w_or |= cw[u].x | cw[u].y | cw[u].z | cw[u].w;
+                half2 b[8];
+                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const int u = pair * 2 + sub;
-                    w_or |= cw[u].x | cw[u].y | cw[u].z | cw[u].w;
-                    half2 b[8];
-                    volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
-                        w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
-                    }
-                    const auto* bv = reinterpret_cast<const unsigned*>(b);
-                    uint4 raw[2]{};
-                    if (r < Tokens) {
-                        const auto* source = x + std::int64_t(r) * kInputRows + (cb + u) * 16;
-                        raw[0] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
-                            __ldg(reinterpret_cast<const uint4*>(source)));
-                        raw[1] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
-                            __ldg(reinterpret_cast<const uint4*>(source + 8)));
-                    }
-                    const auto* av = reinterpret_cast<const unsigned*>(raw);
-#pragma unroll
-                    for (int j = 0; j < 8; j += 2) {
-                        volta_qpn_mma(in, av[j], av[j + 1], bv[j], bv[j + 1]);
-                    }
+                for (int i = 0; i < 4; ++i) {
+                    w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
+                    w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
                 }
+                const auto* bv = reinterpret_cast<const unsigned*>(b);
+                uint4 raw[2]{};
+                if (r < Tokens) {
+                    const auto* source = x + std::int64_t(r) * kInputRows + (cb + u) * 16;
+                    raw[0] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                        __ldg(reinterpret_cast<const uint4*>(source)));
+                    raw[1] = volta_bf16_u4_to_fp16_u4_scaled64_notrack(
+                        __ldg(reinterpret_cast<const uint4*>(source + 8)));
+                }
+                const auto* av = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) c[i] += in[i];
+                for (int h = 0; h < 2; ++h) {
+                    float in[8]{};
+                    volta_qpn_mma(in, av[h * 4 + 0], av[h * 4 + 1], bv[h * 4 + 0], bv[h * 4 + 1]);
+                    volta_qpn_mma(in, av[h * 4 + 2], av[h * 4 + 3], bv[h * 4 + 2], bv[h * 4 + 3]);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) c[i] += in[i];
+                }
+            }
+            if (cb == begin) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial[warp][i * 32 + lane] = c[i];
+                    c[i]                         = 0.0f;
+                }
+            } else if (cb + kBatch < end) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial[warp][i * 32 + lane] += c[i];
+                    c[i] = 0.0f;
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) c[i] += partial[warp][i * 32 + lane];
             }
             const float2 wa = __half22float2(w_sq_a);
             const float2 wb = __half22float2(w_sq_b);
             w_sq += (wa.x + wa.y) + (wb.x + wb.y);
             cp += kBatch * 32;
         }
+        __syncwarp();
         const unsigned w_nz = w_or & 0x7f7f7f7fu;
         w_sq = 1.009f * w_sq + (w_nz != 0u ? (float(kChunksPerWarp) * 4.85e-7f) : 0.0f);
         if (__builtin_expect(__any_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u), false)) {
@@ -1054,7 +1068,7 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
     constexpr int kChunks        = kInputRows / 16;   // 128
     constexpr int kChunksPerWarp = kChunks / kWarps;  // 32
     constexpr float kL2ErrCoeff =
-        static_cast<float>(volta_hmma_chain_err_coeff(8, 18, 2));
+        static_cast<float>(volta_hmma_chain_err_coeff(2, 16, 2));
 
     bool thread_fb = false;
     {
@@ -1099,7 +1113,6 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
 #pragma unroll
                 for (int ti = 0; ti < Tiles; ++ti) {
                     const int ltok = ti * 8 + r;
-                    float in[8]{};
                     uint4 raw0[2]{};
                     uint4 raw1[2]{};
                     if (ltok < local_tokens) {
@@ -1116,15 +1129,53 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
                     const auto* av0 = reinterpret_cast<const unsigned*>(raw0);
                     const auto* av1 = reinterpret_cast<const unsigned*>(raw1);
 #pragma unroll
-                    for (int j = 0; j < 8; j += 2) {
-                        volta_qpn_mma(in, av0[j], av0[j + 1], bv0[j], bv0[j + 1]);
+                    for (int h = 0; h < 2; ++h) {
+                        float in[8]{};
+                        volta_qpn_mma(in, av0[h * 4 + 0], av0[h * 4 + 1], bv0[h * 4 + 0],
+                                      bv0[h * 4 + 1]);
+                        volta_qpn_mma(in, av0[h * 4 + 2], av0[h * 4 + 3], bv0[h * 4 + 2],
+                                      bv0[h * 4 + 3]);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) c[ti][i] += in[i];
                     }
 #pragma unroll
-                    for (int j = 0; j < 8; j += 2) {
-                        volta_qpn_mma(in, av1[j], av1[j + 1], bv1[j], bv1[j + 1]);
-                    }
+                    for (int h = 0; h < 2; ++h) {
+                        float in[8]{};
+                        volta_qpn_mma(in, av1[h * 4 + 0], av1[h * 4 + 1], bv1[h * 4 + 0],
+                                      bv1[h * 4 + 1]);
+                        volta_qpn_mma(in, av1[h * 4 + 2], av1[h * 4 + 3], bv1[h * 4 + 2],
+                                      bv1[h * 4 + 3]);
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) c[ti][i] += in[i];
+                        for (int i = 0; i < 8; ++i) c[ti][i] += in[i];
+                    }
+                }
+            }
+            if (((cb + kBatch - begin) & 3) == 0) {
+                if (cb + kBatch == begin + 4) {
+#pragma unroll
+                    for (int ti = 0; ti < Tiles; ++ti) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            partial[warp][(ti * 8 + i) * 32 + lane] = c[ti][i];
+                            c[ti][i]                                = 0.0f;
+                        }
+                    }
+                } else if (cb + kBatch < end) {
+#pragma unroll
+                    for (int ti = 0; ti < Tiles; ++ti) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            partial[warp][(ti * 8 + i) * 32 + lane] += c[ti][i];
+                            c[ti][i] = 0.0f;
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int ti = 0; ti < Tiles; ++ti) {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i)
+                            c[ti][i] += partial[warp][(ti * 8 + i) * 32 + lane];
+                    }
                 }
             }
             const float2 wa = __half22float2(w_sq_a);
@@ -1132,6 +1183,7 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
             w_sq += (wa.x + wa.y) + (wb.x + wb.y);
             cp += kBatch * 32;
         }
+        __syncwarp();
         const unsigned w_nz = w_or & 0x7f7f7f7fu;
         w_sq = 1.009f * w_sq + (w_nz != 0u ? (float(kChunksPerWarp) * 4.85e-7f) : 0.0f);
         if (__builtin_expect(__any_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u), false)) {

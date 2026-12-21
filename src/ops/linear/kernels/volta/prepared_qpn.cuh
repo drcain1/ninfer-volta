@@ -1330,7 +1330,13 @@ volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
         }
         const auto* av = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
-        for (int j = 0; j < 8; j += 2) volta_qpn_mma(dst, av[j], av[j + 1], bv[j], bv[j + 1]);
+        for (int h = 0; h < 2; ++h) {
+            float in[8]{};
+            volta_qpn_mma(in, av[h * 4 + 0], av[h * 4 + 1], bv[h * 4 + 0], bv[h * 4 + 1]);
+            volta_qpn_mma(in, av[h * 4 + 2], av[h * 4 + 3], bv[h * 4 + 2], bv[h * 4 + 3]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) dst[i] += in[i];
+        }
     };
 
     constexpr int kBatch = 4;
@@ -1338,6 +1344,7 @@ volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
         reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
     unsigned weight_nan = 0u;
     unsigned w_or       = 0u;
+    bool has_partial    = false;
     int cb              = begin;
     for (; cb + kBatch <= end; cb += kBatch) {
         uint4 cw[kBatch];
@@ -1346,23 +1353,32 @@ volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
         half2 w_sq_a = __float2half2_rn(0.0f);
         half2 w_sq_b = __float2half2_rn(0.0f);
 #pragma unroll
-        for (int pair = 0; pair < 2; ++pair) {
-            float in[8] = {};
+        for (int u = 0; u < kBatch; ++u) {
+            w_or |= cw[u].x | cw[u].y | cw[u].z | cw[u].w;
+            half2 b[8];
+            volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
 #pragma unroll
-            for (int sub = 0; sub < 2; ++sub) {
-                const int u = pair * 2 + sub;
-                w_or |= cw[u].x | cw[u].y | cw[u].z | cw[u].w;
-                half2 b[8];
-                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
-                    w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
-                }
-                consume_bf16(cb + u, b, in);
+            for (int i = 0; i < 4; ++i) {
+                w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
+                w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
             }
+            consume_bf16(cb + u, b, c);
+        }
+        if (cb + kBatch < end) {
+            if (!has_partial) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) c[i] += in[i];
+                for (int i = 0; i < 8; ++i) {
+                    partial[warp][i * 32 + lane] = c[i];
+                    c[i]                         = 0.0f;
+                }
+                has_partial = true;
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    partial[warp][i * 32 + lane] += c[i];
+                    c[i] = 0.0f;
+                }
+            }
         }
         const float2 wa = __half22float2(w_sq_a);
         const float2 wb = __half22float2(w_sq_b);
@@ -1372,29 +1388,28 @@ volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
     if (cb < end) {
         half2 w_sq_a = __float2half2_rn(0.0f);
         half2 w_sq_b = __float2half2_rn(0.0f);
-        for (; cb < end; cb += 2) {
-            float in[8]   = {};
-            const int lim = min(cb + 2, end);
-            for (int u = cb; u < lim; ++u) {
-                const uint4 cwu = __ldcs(cp);
-                w_or |= cwu.x | cwu.y | cwu.z | cwu.w;
-                half2 b[8];
-                volta_decode_fp8_u4_track_nan(cwu, b, weight_nan);
+        for (; cb < end; ++cb) {
+            const uint4 cwu = __ldcs(cp);
+            w_or |= cwu.x | cwu.y | cwu.z | cwu.w;
+            half2 b[8];
+            volta_decode_fp8_u4_track_nan(cwu, b, weight_nan);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
-                    w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
-                }
-                consume_bf16(u, b, in);
-                cp += 32;
+            for (int i = 0; i < 4; ++i) {
+                w_sq_a = __hfma2(b[2 * i], b[2 * i], w_sq_a);
+                w_sq_b = __hfma2(b[2 * i + 1], b[2 * i + 1], w_sq_b);
             }
-#pragma unroll
-            for (int i = 0; i < 8; ++i) c[i] += in[i];
+            consume_bf16(cb, b, c);
+            cp += 32;
         }
         const float2 wa = __half22float2(w_sq_a);
         const float2 wb = __half22float2(w_sq_b);
         w_sq += (wa.x + wa.y) + (wb.x + wb.y);
     }
+    if (has_partial) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) c[i] += partial[warp][i * 32 + lane];
+    }
+    __syncwarp();
     const unsigned w_nz = w_or & 0x7f7f7f7fu;
     w_sq = 1.009f * w_sq + (w_nz != 0u ? (float(end - begin) * 4.85e-7f) : 0.0f);
     if (__builtin_expect(__any_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u), false)) {
@@ -1481,11 +1496,13 @@ __global__ __launch_bounds__(128, 4) void volta_direct_qpn_splitk_reduce(
 
     constexpr int kTotalWarps     = SplitK * Warps;
     const int max_chunks_per_warp = (p.k / 16 + kTotalWarps - 1) / kTotalWarps;
-    const int pairs_per_warp = (max_chunks_per_warp + 1) / 2;
-    const int warp_tree_u    = (Warps == 4) ? 2 : Warps;
-    const int split_tree_u   = (SplitK == 4) ? 2 : SplitK;
+    const int blocks_per_warp     = (max_chunks_per_warp + 3) / 4;
+    const int warp_tree_u         = (Warps == 4) ? 2 : Warps;
+    const int split_tree_u        = (SplitK == 4) ? 2 : SplitK;
+    // 3-level alignment-aware bound: k=8 inner (2 HMMA steps -> <= 14u) -> 4-chunk block (<= 7u)
+    // -> partial[warp] blocks (<= blocks_per_warp) + warp_tree + split_tree + 2u safety.
     const float l2_err_coeff = static_cast<float>(
-        volta_hmma_chain_err_coeff(8, pairs_per_warp + warp_tree_u + split_tree_u, 2));
+        volta_hmma_chain_err_coeff(2, 7 + blocks_per_warp + warp_tree_u + split_tree_u, 2));
 
     float final_v  = 0.f;
     float eb_full  = 0.f;

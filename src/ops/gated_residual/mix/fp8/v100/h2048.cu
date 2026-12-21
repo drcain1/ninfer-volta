@@ -36,9 +36,9 @@ constexpr int kTotal   = kWidth * kStreams; // 8192
 constexpr int kRank    = 256;
 constexpr int kPartStride = kRank + kStreams; // 260 floats per stream (M <= 2)
 constexpr double kErrUpSmall =
-    ninfer::ops::detail::volta_hmma_chain_err_coeff(8, 6, 2); // 70 * 6.02e-8 = 4.214e-6
+    ninfer::ops::detail::volta_hmma_chain_err_coeff(2, 8, 2); // 24 * 6.02e-8 = 1.4448e-6
 constexpr double kErrUpPrefill =
-    ninfer::ops::detail::volta_hmma_chain_err_coeff(8, 12, 2); // 76 * 6.02e-8 = 4.5752e-6
+    ninfer::ops::detail::volta_hmma_chain_err_coeff(2, 18, 2); // 34 * 6.02e-8 = 2.0468e-6
 constexpr double kErrDnK4Rn2 =
     ninfer::ops::detail::volta_2level_fp64_outer_k4rn2_err_coeff(); // 8 * 6.02e-8 = 4.816e-7
 constexpr double kErrUp512 =
@@ -1845,8 +1845,8 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
             tot_post_dq += s_post_dsq2[w];
             post_nf |= s_nf2[w];
         }
-        // Alignment-aware 2-level Volta HMMA.884 bound (8 steps/chunk => <= 62u alignment+RZ)
-        // directly on ur_f = |u_hi| + |u_lo|/2048.
+        // Alignment-aware 3-level Volta HMMA.884 bound: each k=8 step (2 HMMA steps from 0 -> <= 14u)
+        // folds into k_acc (<= 3u) and c_acc (<= 3u/15u) directly on ur_f = |u_hi| + |u_lo|/2048.
         const double gamma_up = (count <= kFusedHmmaMaxM) ? kErrUpSmall : kErrUpPrefill;
         const double eb =
             1.002 * (sqrt(tot_eu) + gamma_up * sqrt(tot_ur)) * static_cast<double>(u_inv);
@@ -1992,46 +1992,44 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 4 : 3) void hc_up_hmma_small_v100
 
         const int k_base = warp * 32;
         const int u_vec0 = (kt * kBK + k_base) >> 3;
-        float t_acc[Tiles][8]{};
+        // 3-level alignment-aware accumulation: k=8 inner (2 HMMA steps -> <= 14u) -> 4-step tile
+        // accumulator k_acc (<= 3u) -> c_acc (2 hi + 2 lo = 3u) + 4-warp tree (2u) + 2u = 24u.
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const uint4 bv =
-                *reinterpret_cast<const uint4*>(smem.w_s + phys_wr * kStride + k_base + s * 8);
+        for (int t = 0; t < Tiles; ++t) {
+            const int tok = t * 8 + r;
+            float k_acc[8]{};
 #pragma unroll
-            for (int t = 0; t < Tiles; ++t) {
-                const int tok     = t * 8 + r;
+            for (int s = 0; s < 4; ++s) {
+                const uint4 bv =
+                    *reinterpret_cast<const uint4*>(smem.w_s + phys_wr * kStride + k_base + s * 8);
                 const int col     = hc_u_col(tok, u_vec0 + s);
                 const uint4 av_hi = u_hi[tok][col];
-                volta_qpn_mma(t_acc[t], av_hi.x, av_hi.y, bv.x, bv.y);
-                volta_qpn_mma(t_acc[t], av_hi.z, av_hi.w, bv.z, bv.w);
-            }
-        }
+                float h[8]{};
+                volta_qpn_mma(h, av_hi.x, av_hi.y, bv.x, bv.y);
+                volta_qpn_mma(h, av_hi.z, av_hi.w, bv.z, bv.w);
 #pragma unroll
-        for (int t = 0; t < Tiles; ++t) {
+                for (int i = 0; i < 8; ++i) k_acc[i] += h[i];
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                c_acc[t][i] += t_acc[t][i];
-                t_acc[t][i] = 0.0f;
+                c_acc[t][i] += k_acc[i];
+                k_acc[i] = 0.0f;
             }
-        }
 #pragma unroll
-        for (int s = 0; s < 4; ++s) {
-            const uint4 bv =
-                *reinterpret_cast<const uint4*>(smem.w_s + phys_wr * kStride + k_base + s * 8);
-#pragma unroll
-            for (int t = 0; t < Tiles; ++t) {
-                const int tok     = t * 8 + r;
+            for (int s = 0; s < 4; ++s) {
+                const uint4 bv =
+                    *reinterpret_cast<const uint4*>(smem.w_s + phys_wr * kStride + k_base + s * 8);
                 const int col     = hc_u_col(tok, u_vec0 + s);
                 const uint4 av_lo = u_lo[tok][col];
-                volta_qpn_mma(t_acc[t], av_lo.x, av_lo.y, bv.x, bv.y);
-                volta_qpn_mma(t_acc[t], av_lo.z, av_lo.w, bv.z, bv.w);
-            }
-        }
+                float h[8]{};
+                volta_qpn_mma(h, av_lo.x, av_lo.y, bv.x, bv.y);
+                volta_qpn_mma(h, av_lo.z, av_lo.w, bv.z, bv.w);
 #pragma unroll
-        for (int t = 0; t < Tiles; ++t) {
+                for (int i = 0; i < 8; ++i) k_acc[i] += h[i];
+            }
 #pragma unroll
             for (int i = 0; i < 8; ++i)
-                c_acc[t][i] = fmaf(t_acc[t][i], 1.0f / 2048.0f, c_acc[t][i]);
+                c_acc[t][i] = fmaf(k_acc[i], 1.0f / 2048.0f, c_acc[t][i]);
         }
         __syncthreads();
     }
@@ -2358,65 +2356,52 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
             rw1           = __ldg(reinterpret_cast<const uint4*>(wp1 + nkb + w_c16 * 16));
         }
 
-        // Reuse a single t_acc[2][2][8] tile accumulator (same 64 accum regs -> REG<=127, STACK:0):
-        // two 32-element hi halves (<= 16u each) + one 64-element lo tile (<= 0.02u) -> gamma_up=1.85e-6.
-        float t_acc[2][2][8]{};
+        // 3-level alignment-aware accumulation (uses only 16 live temp regs instead of 32):
+        // k=8 inner (2 HMMA steps -> <= 14u) -> 4-step k_acc (<= 3u) -> c_acc (8 hi + 8 lo = 15u)
+        // + 2u safety = 34u * 6.02e-8 = 2.0468e-6 for both u_hi and u_lo.
 #pragma unroll
         for (int half_k = 0; half_k < 2; ++half_k) {
             const int kb = half_k * 32;
-#pragma unroll 1
-            for (int k8 = 0; k8 < 32; k8 += 8) {
-                uint4 bv[2];
-                bv[0] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr0 * kStride + kb + k8);
-                bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + kb + k8);
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int phys_wr = (mi == 0) ? phys_wr0 : phys_wr1;
 #pragma unroll
                 for (int ni = 0; ni < 2; ++ni) {
                     const int xr = warp_n * 16 + ni * 8 + r;
-                    const uint4 ahi =
-                        *reinterpret_cast<const uint4*>(smem.stage.x_s + xr * kStride + kb + k8);
+                    float k_acc[8]{};
+#pragma unroll 1
+                    for (int k8 = 0; k8 < 32; k8 += 8) {
+                        const uint4 bv = *reinterpret_cast<const uint4*>(
+                            smem.stage.w_s + phys_wr * kStride + kb + k8);
+                        const uint4 ahi = *reinterpret_cast<const uint4*>(
+                            smem.stage.x_s + xr * kStride + kb + k8);
+                        float h[8]{};
+                        volta_qpn_mma(h, ahi.x, ahi.y, bv.x, bv.y);
+                        volta_qpn_mma(h, ahi.z, ahi.w, bv.z, bv.w);
 #pragma unroll
-                    for (int mi = 0; mi < 2; ++mi) {
-                        volta_qpn_mma(t_acc[mi][ni], ahi.x, ahi.y, bv[mi].x, bv[mi].y);
-                        volta_qpn_mma(t_acc[mi][ni], ahi.z, ahi.w, bv[mi].z, bv[mi].w);
+                        for (int i = 0; i < 8; ++i) k_acc[i] += h[i];
                     }
-                }
-            }
-#pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-#pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
 #pragma unroll
                     for (int i = 0; i < 8; ++i) {
-                        c_acc[mi][ni][i] += t_acc[mi][ni][i];
-                        t_acc[mi][ni][i] = 0.0f;
+                        c_acc[mi][ni][i] += k_acc[i];
+                        k_acc[i] = 0.0f;
                     }
-                }
-            }
-        }
 #pragma unroll 1
-        for (int k8 = 0; k8 < kBK; k8 += 8) {
-            uint4 bv[2];
-            bv[0] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr0 * kStride + k8);
-            bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + k8);
+                    for (int k8 = 0; k8 < 32; k8 += 8) {
+                        const uint4 bv = *reinterpret_cast<const uint4*>(
+                            smem.stage.w_s + phys_wr * kStride + kb + k8);
+                        const uint4 alo = *reinterpret_cast<const uint4*>(
+                            smem.stage.x_lo_s + xr * kStride + kb + k8);
+                        float h[8]{};
+                        volta_qpn_mma(h, alo.x, alo.y, bv.x, bv.y);
+                        volta_qpn_mma(h, alo.z, alo.w, bv.z, bv.w);
 #pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-                const int xr = warp_n * 16 + ni * 8 + r;
-                const uint4 alo =
-                    *reinterpret_cast<const uint4*>(smem.stage.x_lo_s + xr * kStride + k8);
+                        for (int i = 0; i < 8; ++i) k_acc[i] += h[i];
+                    }
 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi) {
-                    volta_qpn_mma(t_acc[mi][ni], alo.x, alo.y, bv[mi].x, bv[mi].y);
-                    volta_qpn_mma(t_acc[mi][ni], alo.z, alo.w, bv[mi].z, bv[mi].w);
+                    for (int i = 0; i < 8; ++i)
+                        c_acc[mi][ni][i] = fmaf(k_acc[i], 1.0f / 2048.0f, c_acc[mi][ni][i]);
                 }
-            }
-        }
-#pragma unroll
-        for (int mi = 0; mi < 2; ++mi) {
-#pragma unroll
-            for (int ni = 0; ni < 2; ++ni) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    c_acc[mi][ni][i] = fmaf(t_acc[mi][ni][i], 1.0f / 2048.0f, c_acc[mi][ni][i]);
             }
         }
         __syncthreads();
