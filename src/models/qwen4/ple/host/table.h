@@ -8,7 +8,7 @@
 
 namespace ninfer::models::qwen4::ple::host {
 
-// Owns compact NF4 or contiguous BF16 rows in ordinary RAM. Construction borrows the Reader for sequential
+// Owns compact NF4 rows in ordinary RAM. Construction borrows the Reader for sequential
 // loading. Concurrent lookup only reads the table and writes the caller's destination.
 struct RowRequest {
     std::uint32_t destination, row;
@@ -33,10 +33,8 @@ public:
     [[nodiscard]] static std::size_t memory_bytes(const LookupParameters&);
     void decode_row(std::uint32_t global_row, std::span<std::uint16_t> output) const;
 
-    // Destinations are row indices in output. Requests may appear in any order.
-    void decode_rows(std::span<const RowRequest>, std::span<std::uint16_t> output) const;
-
 private:
+    friend class RowDecoder;
 
     struct Shard {
         struct Free {
@@ -44,21 +42,21 @@ private:
         };
 
         std::unique_ptr<std::byte, Free> rows;
-        std::optional<Nf4Bf16Lut> lut;
         std::uint64_t end;
     };
 
     struct Row {
-        const Shard* shard;
+        std::size_t shard_index;
         const std::byte* encoded;
     };
 
     [[nodiscard]] Row locate(std::uint32_t global_row) const;
-    void copy_row(Row row, std::span<std::uint16_t> output) const;
+    void decode_rows(std::span<const RowRequest>, std::span<std::uint16_t> output) const;
 
     RowGeometry row_;
     HashControls hash_;
     std::vector<Shard> shards_;
+    std::vector<Nf4Bf16Lut> luts_;
     std::uint64_t rows_, uniform_shard_rows_, read_bytes_ = 0;
     std::size_t bytes_;
 };

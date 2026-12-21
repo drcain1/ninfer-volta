@@ -22,8 +22,7 @@ struct ReadSegment {
 // never this Reader. Encodings are interpreted only for requested objects.
 class Reader {
 public:
-    explicit Reader(const std::filesystem::path& path,
-                    DirectoryRole role = DirectoryRole::Model);
+    explicit Reader(const std::filesystem::path& path);
     ~Reader();
     Reader(Reader&&) noexcept;
     Reader& operator=(Reader&&) noexcept;

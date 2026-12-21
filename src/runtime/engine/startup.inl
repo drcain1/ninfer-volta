@@ -8,7 +8,6 @@
 #include "artifact/reader.h"
 #include "artifact/formats.h"
 #include "models/registry.h"
-#include "core/cgroup_memory.h"
 #include "core/startup.h"
 #include "core/platform.h"
 
@@ -108,7 +107,7 @@ calibrate_plan(const Setup& setup, RankModelInstance<typename Setup::Types>& ins
         }
         const auto graph          = found->memory;
         const auto graph_bytes    = graph.rebuild_estimate_bytes;
-        const auto snapshot       = planning_memory_snapshot(device.device());
+        const auto snapshot       = device_memory_snapshot(device.device());
         auto available            = budget.planning_available(snapshot);
         const auto available_host = budget.available_host(snapshot);
         if (graph_bytes > available) return std::nullopt;
@@ -152,7 +151,7 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         const auto explicit_bytes = startup.sequence.device_reservation_bytes();
         const auto host_bytes     = startup.sequence.host_capacity_bytes();
         const auto retained =
-            budget.retained(planning_memory_snapshot(device.device()),
+            budget.retained(device_memory_snapshot(device.device()),
                             instance.model->storage_stats().device_capacity_bytes);
         if (explicit_bytes != startup.capacity.runtime_reservation_bytes)
             throw std::logic_error("resolved capacity differs from the finalized Program plan");
@@ -164,7 +163,7 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
                                                    models::GraphPreparationMode::Capture);
             prepared_session.emplace(prepare_session(setup.definition(), std::move(control_plan)));
             device.synchronize();
-            ready = planning_memory_snapshot(device.device());
+            ready = device_memory_snapshot(device.device());
             if (budget.fits(*ready)) {
                 options.prefill_chunk                                      = startup.chunk;
                 options.context_cache.host_capacity_bytes                  = host_bytes;
@@ -203,7 +202,7 @@ prepare_program(const Setup& setup, RankModelInstance<typename Setup::Types>& in
         instance.program.reset();
         device.synchronize();
         if (attempts == 1) return std::nullopt;
-        const auto after_cleanup = planning_memory_snapshot(device.device());
+        const auto after_cleanup = device_memory_snapshot(device.device());
         const auto available     = budget.planning_available(after_cleanup);
         if (reserve > available) return std::nullopt;
         auto candidate = replan(setup, device, options, startup,
@@ -240,7 +239,7 @@ initialize_program(const Setup& setup, RankModelInstance<typename Setup::Types>&
                 return calibrate_plan(setup, instance, device, options, budget, std::move(plan), measured);
             };
             const auto offer = [&] {
-                const auto snapshot = planning_memory_snapshot(device.device());
+                const auto snapshot = device_memory_snapshot(device.device());
                 return std::pair{budget.planning_available(snapshot), budget.available_host(snapshot)};
             };
             const auto [available, available_host] = offer();
@@ -316,6 +315,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
                 throw std::system_error(errno, std::generic_category(),
                                         "set local rank environment");
         rank_reader = std::make_unique<artifact::Reader>(node.artifact);
+        if (!node.ngram_table.empty()) options.ngram_table_path = node.ngram_table;
     }
     Setup setup(reader, rank_reader ? *rank_reader : reader, options, Device::cuda(options.device));
     std::unique_ptr<DeviceContext> device_owner;
@@ -325,7 +325,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         phase.complete();
     }
     auto& device       = *device_owner;
-    const auto initial = planning_memory_snapshot(device.device());
+    const auto initial = device_memory_snapshot(device.device());
     const auto limit            = device_budget(initial.available_bytes());
     const auto host_reservation = options.enable_vision ? options.media_live_bytes : 0;
     StartupMemoryBudget budget(initial, limit, options.memory_headroom_bytes, host_reservation);
@@ -356,7 +356,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         }
         return std::optional<typename Setup::ExecutionPlan>{};
     };
-    auto candidate = choose(planning_memory_snapshot(device.device()));
+    auto candidate = choose(device_memory_snapshot(device.device()));
     if (!candidate)
         throw std::invalid_argument(
             "Device budget cannot hold model weights and required execution resources");
@@ -388,7 +388,7 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
                                              options.startup_observer);
             }();
             device.synchronize();
-            available_after_weights = planning_memory_snapshot(device.device()).available_bytes();
+            available_after_weights = device_memory_snapshot(device.device()).available_bytes();
             const auto& stats       = model->storage_stats();
             summary.upload_seconds += stats.upload_seconds;
             summary.artifact_bytes_read += stats.read_bytes;
@@ -408,13 +408,13 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         if (++selected == choices.size())
             throw std::invalid_argument(
                 "Device budget cannot hold the calibrated runtime and requested Context capacity");
-        candidate = choose(planning_memory_snapshot(device.device()));
+        candidate = choose(device_memory_snapshot(device.device()));
         if (!candidate)
             throw std::invalid_argument("Device budget cannot hold model execution resources");
     }
     memory.context_capacities.front().available_after_weights_bytes = available_after_weights;
     memory.context_capacities.front().available_after_startup_bytes =
-        planning_memory_snapshot(device.device()).available_bytes();
+        device_memory_snapshot(device.device()).available_bytes();
     const auto signature =
         setup.prefill_signature(calibrated->startup.preparation, options.prefill_chunk);
     auto context_cost = resolve_context_machine_cost(

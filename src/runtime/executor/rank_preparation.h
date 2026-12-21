@@ -1,7 +1,6 @@
 #pragma once
 
 #include "artifact/reader.h"
-#include "core/cgroup_memory.h"
 #include "distributed/communication/preparation.h"
 #include "runtime/executor/preparation.h"
 #include "runtime/engine/startup_memory.h"
@@ -31,18 +30,27 @@ template <class Preparation>
 [[nodiscard]] std::optional<std::uint32_t>
 prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact::Reader> reader,
              std::span<const std::byte> payload, std::size_t memory_headroom_bytes,
-             std::unique_ptr<Preparation>& preparing) {
+             std::unique_ptr<Preparation>& preparing,
+             std::unique_ptr<artifact::Reader> auxiliary_reader = {}) {
     namespace wire       = distributed::wire;
     auto& device         = connection.device();
     const auto& topology = connection.topology();
-    const auto initial   = apply_cgroup_memory_limit(connection.memory_origin(),
-                                                     cgroup_available_memory_bytes());
+    const auto initial   = connection.memory_origin();
     const auto observer  = connection.startup_observer();
     {
         StartupPhaseScope phase(observer, StartupPhase::TargetPlan);
-        preparing =
-            std::make_unique<Preparation>(*reader, payload, connection.bootstrap().identity, device,
-                                          topology, connection.communication(), observer);
+        if constexpr (requires {
+                          Preparation(*reader, payload, connection.bootstrap().identity, device,
+                                      topology, connection.communication(), observer,
+                                      auxiliary_reader.get());
+                      })
+            preparing = std::make_unique<Preparation>(
+                *reader, payload, connection.bootstrap().identity, device, topology,
+                connection.communication(), observer, auxiliary_reader.get());
+        else
+            preparing = std::make_unique<Preparation>(
+                *reader, payload, connection.bootstrap().identity, device, topology,
+                connection.communication(), observer);
         phase.complete();
     }
     const auto requirement = preparing->memory();
@@ -50,7 +58,7 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
                                memory_headroom_bytes, requirement.host_reservation_bytes);
     {
         StartupPhaseScope phase(observer, StartupPhase::RuntimeMemoryCheck);
-        const auto before_weights    = planning_memory_snapshot(device.device());
+        const auto before_weights    = device_memory_snapshot(device.device());
         const auto available_weights = budget.planning_available(before_weights);
         if (requirement.weight_bytes > available_weights ||
             (before_weights.shared_physical_memory &&
@@ -63,12 +71,13 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
     }
     preparing->materialize();
     reader.reset();
-    const auto after_weights    = planning_memory_snapshot(device.device());
+    auxiliary_reader.reset();
+    const auto after_weights    = device_memory_snapshot(device.device());
     std::uint32_t attempt       = 0;
     std::size_t maximum_runtime = SIZE_MAX;
     ContextCapacityPlan capacity_plan;
     const auto report = [&] {
-        const auto snapshot  = planning_memory_snapshot(device.device());
+        const auto snapshot  = device_memory_snapshot(device.device());
         const auto available = budget.planning_available(snapshot);
         wire::Encoder out;
         out.u64(topology.plan);
@@ -94,9 +103,7 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
     const auto describe = [&] {
         auto result = preparing->describe();
         connection.communication().sample_startup_memory();
-        const auto physical                         = device_memory_snapshot(device.device());
-        const auto after =
-            apply_cgroup_memory_limit(physical, cgroup_available_memory_bytes());
+        const auto after                            = device_memory_snapshot(device.device());
         auto& observation                           = result.observation;
         const auto& identity                        = connection.bootstrap().identity;
         observation.rank                            = identity.rank;
@@ -104,11 +111,11 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
         observation.hardware                        = device.properties().name;
         observation.communication                   = connection.communication().statistics();
         observation.stamp                           = {0, observation_time_ns()};
-        observation.physical_memory                 = PhysicalMemorySample{physical.total_bytes,
-                                                           physical.cuda_free_bytes,
-                                                           physical.system_total_bytes,
-                                                           physical.system_available_bytes,
-                                                           physical.shared_physical_memory,
+        observation.physical_memory                 = PhysicalMemorySample{after.total_bytes,
+                                                           after.cuda_free_bytes,
+                                                           after.system_total_bytes,
+                                                           after.system_available_bytes,
+                                                           after.shared_physical_memory,
                                                            observation.stamp.sampled_ns};
         result.budget.limit_bytes                   = budget.limit();
         result.budget.context_control_budget_bytes  = control_reservation_bytes;
@@ -255,7 +262,7 @@ prepare_rank(distributed::WorkerConnection& connection, std::unique_ptr<artifact
         if (action != PreparationAction::Allocate || entered)
             throw std::logic_error("rank allocation is already entered");
         StartupPhaseScope phase(observer, StartupPhase::ProgramInitialize);
-        const auto before         = planning_memory_snapshot(device.device());
+        const auto before         = device_memory_snapshot(device.device());
         allocation_snapshot       = before;
         const auto available      = budget.allocation_available(before);
         control_reservation_bytes = planned_control_bytes;

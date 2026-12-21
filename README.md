@@ -1,6 +1,6 @@
 # NInfer Volta (`sm_70`)
 
-Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `10fed7e8`, release `9f9ac047`).
+Native C++/CUDA LLM inference for **NVIDIA Tesla V100 32 GB (`sm_70`)**, ported from upstream [NInfer](https://github.com/Neroued/ninfer) (synced through `06013e64`, release `9f9ac047`).
 
 Built to push both **MTP / DFlash2 / DSpark speculative decoding with CUDA graphs** and **long-context prefill** close to the V100's compute and HBM2 ceilings—supporting **Qwen4-35B-A3B** (262K context, `786K–859K` FP8 KV or **`1.33M` opt-in RHT+INT4 KV**, direct upstream `.ninfer` artifact with zero repacking), **Inkling-2-Mini** (320K context, zero repacking), and **Qwen3.5/3.8 27B** (232K context) inside a single 32 GB card with no Python inference runtime.
 
@@ -47,7 +47,7 @@ Upstream NInfer targets Blackwell / Hopper (`sm_100`/`sm_120`) and drops `sm_70`
 - **Hyper-Connections, Prefill GEMM, PLE, Drafter SWA & Proposal Heads**:
   - Fused `hc::mix` FP8 (`2`-kernel GEMV for `m <= 2` with 256-thread 132-CTA `hc_fused_combine_down`, 4-stream prefetched `hc_fused_reduce_up_gemv`, and zero `cudaMemsetAsync`; `3`-kernel FP16 `HMMA.884` with `64x` input scaling, `kDownSplitSmall=32`, and 96 KiB SMEM carveout for `3 <= m <= 16`; `hc_down_prefill`/`hc_up_prefill` for `17 <= m <= 1024`; 96 KiB SMEM `hc_prefill_prep` + 1 MiB RAII scratch cuBLAS workspace `hc_down` + fused 8-warp `128×64×32` padded-SMEM `hc_up_collapse_prefill` for `m >= 1025`, plus cold-path FP64 RMSNorm overflow/underflow guards in `norm.cuh`/`norm_word.cuh`).
   - Tensor Core prefill linear GEMM (`prepared_cutlass.cuh`): `cublasGemmEx` (`CUBLAS_GEMM_DEFAULT_TENSOR_OP` / `ALGO3` for `shared_gu`/`shared_dn` / `ALGO13`) with RAII scratch workspace support at `T >= 33` (eliminating the `T=33..127` prefill cliff), `VoltaGemm<128/256>` CUTLASS fallback under CUDA-graph capture, vectorized `volta_finish_gemm_vec8`, and FP64 cold fallback.
-  - 3-chain dilation-3 PLE conv (`8,340 B` SMEM), ZFS ARC- & cgroup-aware Host RAM PLE (`ple_placement = "auto"` keeps the 10.7 GiB NF4 table in host RAM on 32 GiB hosts), plus optional external full-BF16 Engram tables (`--ngram-table`, adapted from [WaveCut/ninfer-all](https://github.com/iamwavecut/ninfer-all) & PR #1 by `@mylordmonkeyman`).
+  - 3-chain dilation-3 PLE conv (`8,340 B` SMEM), ZFS ARC-aware Host RAM PLE (`ple_placement = "auto"` keeps the 10.7 GiB NF4 table in host RAM on 32 GiB hosts), plus upstream multi-precision companion n-gram table overrides (`--ngram-table` for official Q8 `20.35 GiB` / BF16 `38.15 GiB` `NInferTableOverride` artifacts and `--ple-placement device|host|disk`).
   - Load-time in-place `VoltaQpn` FP8/Q8/Q4 prepacking (`prepack_policy.h`, `linear/topk/fp8/v100/`, cross-iteration software-pipelined `volta_direct_qpn` & `SplitK=5` `o_proj`, biased-ALU cross-tile-prefetched `Q4_G64_FP16` optimized proposal head with sound Higham & `126u` 16-step HMMA bounds, `1x`-weight `thin_qpn_hmma` at `17 <= T <= 32`, `SegmentList` zero-spill segmented projections), hardware `HMMA.884` causal drafter SWA (`16–25 µs/call`), MTP decaying prefix inheritance, and standalone/hybrid **Context-Lookup N-Gram Drafting** (`--lookup-ngram`).
 - **Workspace Slimming & Opt-In RHT+INT4 G32 KV Cache (B4 / P3.2)**:
   - Slimmed transient workspaces (`950.4 MiB` total device workspace) allow **`--prefill-chunk 8192`** with zero KV regression on Qwen4 Unbound (`786,432` FP8 KV tokens, `>= 534 MiB` free).
@@ -180,6 +180,7 @@ Or with explicit CLI flags:
 Useful Qwen4 options:
 - **MTP-only artifacts (`qwen4_35b_a3b_unbound.ninfer`):** replace `--spec dflash2 --draft-tokens 7` with `--spec mtp --draft-tokens 3`.
 - **Opt-in RHT+INT4 KV cache (+68.9% KV capacity, ~1.33M tokens on Unbound):** change `--kv-dtype fp8` to `--kv-dtype int4`.
+- **Higher-precision n-gram table overrides:** pass `--ngram-table /path/to/qwen4_35b_a3b.ngram-q8.ninfer` (or `.ngram-bf16.ninfer`) with official upstream `NInferTableOverride` companion artifacts (or `model.ngram_table` in TOML; pass `--ngram-table ""` to clear).
 - **Zero-drafter n-gram lookup drafting:** replace `--spec ...` with `--spec none --lookup-ngram 5 --lookup-draft-tokens 15`.
 
 ### Inkling-2-Mini
@@ -217,6 +218,6 @@ See [CLI](docs/cli.md), [serving](docs/serving.md), and [startup configuration](
 
 ## Credits & License
 
-Built on [Neroued/NInfer](https://github.com/Neroued/ninfer), with Volta porting work building on [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), [liujun-7788/ninfer-v3-v100](https://github.com/liujun-7788/ninfer-v3-v100), `ninfer-v100-fast`, and Infernix, plus prefill optimization inspiration from `u/ddominico` and optional external BF16 Engram support adapted from [WaveCut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Exact provenance and retained third-party notices are in [third_party/volta/NOTICE](third_party/volta/NOTICE).
+Built on [Neroued/NInfer](https://github.com/Neroued/ninfer), with Volta porting work building on [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), [liujun-7788/ninfer-v3-v100](https://github.com/liujun-7788/ninfer-v3-v100), `ninfer-v100-fast`, and Infernix, plus prefill optimization inspiration from `u/ddominico`. Exact provenance and retained third-party notices are in [third_party/volta/NOTICE](third_party/volta/NOTICE).
 
 Licensed under [Apache 2.0](LICENSE).
