@@ -44,6 +44,8 @@ struct Storage {
     int* small_jobs                = nullptr;
     Tensor shared_product;
     Tensor shared_output;
+    float* shared_gu_partials      = nullptr;
+    unsigned* shared_gu_max        = nullptr;
     VoltaLinearScratch shared_gate_scratch;
     VoltaLinearScratch shared_down_scratch;
 };
@@ -68,6 +70,12 @@ Storage allocate(Arena& arena, const SwiGLUProfile&, const SwiGLUProfile* shared
             s.shared_gate_scratch = allocate_volta_linear(gate_arena, 2 * I, H, tokens);
             MemoryArena down_arena(shared_span);
             s.shared_down_scratch = allocate_volta_linear(down_arena, H, I, tokens);
+        }
+        if (tokens <= kDecodeGrouped) {
+            s.shared_gu_partials = static_cast<float*>(
+                arena.alloc_bytes(std::size_t(4) * (2 * I) * tokens * sizeof(float), 256).data);
+            s.shared_gu_max = static_cast<unsigned*>(
+                arena.alloc_bytes(std::size_t(4) * tokens * sizeof(unsigned), 256).data);
         }
     }
 

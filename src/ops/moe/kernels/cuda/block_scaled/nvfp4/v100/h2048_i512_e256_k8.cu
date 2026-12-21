@@ -251,16 +251,20 @@ __device__ __forceinline__ void decode_nvfp4_k32_to_smem(half* dst, uint4 w4, st
     *reinterpret_cast<uint4*>(dst + 24) = *reinterpret_cast<const uint4*>(h);
 }
 
+__device__ __forceinline__ float v100_fast_silu(float x) {
+    return __fdividef(x, 1.0f + __expf(-x));
+}
+
 // ---------- Decode T == 1 Direct Coalesced Vector Gate + Down ----------
 
-__global__ __launch_bounds__(256) void vector_gate_t1(const __nv_bfloat16* __restrict__ x,
-                                                      ExpertMatrixDeviceView gate_up_bank,
-                                                      ExpertMatrixDeviceView down_bank,
-                                                      const int* __restrict__ ids,
-                                                      ExpertSubsetKind subset,
-                                                      const int* __restrict__ mask,
-                                                      TokenValidity validity,
-                                                      float* __restrict__ activation) {
+__global__ __launch_bounds__(256, 4) void vector_gate_t1(const __nv_bfloat16* __restrict__ x,
+                                                         ExpertMatrixDeviceView gate_up_bank,
+                                                         ExpertMatrixDeviceView down_bank,
+                                                         const int* __restrict__ ids,
+                                                         ExpertSubsetKind subset,
+                                                         const int* __restrict__ mask,
+                                                         TokenValidity validity,
+                                                         float* __restrict__ activation) {
     if (!validity.contains(0)) return;
     const int route  = int(blockIdx.y);
     const int expert = ids[route];
@@ -269,35 +273,52 @@ __global__ __launch_bounds__(256) void vector_gate_t1(const __nv_bfloat16* __res
 
     constexpr int warps     = 8;
     constexpr int x_vectors = H / 8; // 256
+    const int row           = int(blockIdx.x) * warps + int(threadIdx.x) / 32;
+    const int lane          = int(threadIdx.x) & 31;
+    const auto* g_row       = weight.codes + std::int64_t(row) * (H / 2);
+    const auto* u_row       = weight.codes + std::int64_t(row + I) * (H / 2);
+
+    // Issue first half of HBM2 NVFP4 weights BEFORE staging x into SMEM + __syncthreads().
+    const uint4 gw0 = __ldcs(reinterpret_cast<const uint4*>(g_row + lane * 16));
+    const std::uint16_t gs0 = __ldcs(reinterpret_cast<const std::uint16_t*>(
+        weight.scales + common::nvfp4_scale_byte_offset(row, lane * 2, H)));
+    const uint4 uw0 = __ldcs(reinterpret_cast<const uint4*>(u_row + lane * 16));
+    const std::uint16_t us0 = __ldcs(reinterpret_cast<const std::uint16_t*>(
+        weight.scales + common::nvfp4_scale_byte_offset(row + I, lane * 2, H)));
+
     __shared__ uint4 input[x_vectors];
     input[threadIdx.x] = __ldg(reinterpret_cast<const uint4*>(x) + threadIdx.x);
     __syncthreads();
 
-    const int row  = int(blockIdx.x) * warps + int(threadIdx.x) / 32;
-    const int lane = int(threadIdx.x) & 31;
-    const auto* g_row = weight.codes + std::int64_t(row) * (H / 2);
-    const auto* u_row = weight.codes + std::int64_t(row + I) * (H / 2);
+    // Overlap second half of HBM2 NVFP4 weight fetches with first half's dot products.
+    const int g2_1  = 32 + lane;
+    const uint4 gw1 = __ldcs(reinterpret_cast<const uint4*>(g_row + g2_1 * 16));
+    const std::uint16_t gs1 = __ldcs(reinterpret_cast<const std::uint16_t*>(
+        weight.scales + common::nvfp4_scale_byte_offset(row, g2_1 * 2, H)));
+    const uint4 uw1 = __ldcs(reinterpret_cast<const uint4*>(u_row + g2_1 * 16));
+    const std::uint16_t us1 = __ldcs(reinterpret_cast<const std::uint16_t*>(
+        weight.scales + common::nvfp4_scale_byte_offset(row + I, g2_1 * 2, H)));
 
     float gate = 0.0f, up = 0.0f;
-#pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int g2           = p * 32 + lane; // 0..63 pairs of 16
-        const uint4 gw         = __ldcs(reinterpret_cast<const uint4*>(g_row + g2 * 16));
-        const std::uint16_t gs = __ldcs(reinterpret_cast<const std::uint16_t*>(
-            weight.scales + common::nvfp4_scale_byte_offset(row, g2 * 2, H)));
-        const uint4 uw         = __ldcs(reinterpret_cast<const uint4*>(u_row + g2 * 16));
-        const std::uint16_t us = __ldcs(reinterpret_cast<const std::uint16_t*>(
-            weight.scales + common::nvfp4_scale_byte_offset(row + I, g2 * 2, H)));
-
-        const uint4 a0 = input[g2 * 4 + 0];
-        const uint4 a1 = input[g2 * 4 + 1];
-        const uint4 a2 = input[g2 * 4 + 2];
-        const uint4 a3 = input[g2 * 4 + 3];
-
-        gate = dot_bf16_k16_fast(gate, gw.x, gw.y, gs & 255u, a0, a1);
-        gate = dot_bf16_k16_fast(gate, gw.z, gw.w, (gs >> 8) & 255u, a2, a3);
-        up   = dot_bf16_k16_fast(up, uw.x, uw.y, us & 255u, a0, a1);
-        up   = dot_bf16_k16_fast(up, uw.z, uw.w, (us >> 8) & 255u, a2, a3);
+    {
+        const uint4 a0 = input[lane * 4 + 0];
+        const uint4 a1 = input[lane * 4 + 1];
+        const uint4 a2 = input[lane * 4 + 2];
+        const uint4 a3 = input[lane * 4 + 3];
+        gate           = dot_bf16_k16_fast(gate, gw0.x, gw0.y, gs0 & 255u, a0, a1);
+        gate           = dot_bf16_k16_fast(gate, gw0.z, gw0.w, (gs0 >> 8) & 255u, a2, a3);
+        up             = dot_bf16_k16_fast(up, uw0.x, uw0.y, us0 & 255u, a0, a1);
+        up             = dot_bf16_k16_fast(up, uw0.z, uw0.w, (us0 >> 8) & 255u, a2, a3);
+    }
+    {
+        const uint4 a0 = input[g2_1 * 4 + 0];
+        const uint4 a1 = input[g2_1 * 4 + 1];
+        const uint4 a2 = input[g2_1 * 4 + 2];
+        const uint4 a3 = input[g2_1 * 4 + 3];
+        gate           = dot_bf16_k16_fast(gate, gw1.x, gw1.y, gs1 & 255u, a0, a1);
+        gate           = dot_bf16_k16_fast(gate, gw1.z, gw1.w, (gs1 >> 8) & 255u, a2, a3);
+        up             = dot_bf16_k16_fast(up, uw1.x, uw1.y, us1 & 255u, a0, a1);
+        up             = dot_bf16_k16_fast(up, uw1.z, uw1.w, (us1 >> 8) & 255u, a2, a3);
     }
     gate = scale_by_divisor(common::warp_reduce_sum(gate), 1.0f, weight.divisor);
     up   = scale_by_divisor(common::warp_reduce_sum(up), 1.0f, weight.divisor);
@@ -402,6 +423,9 @@ __device__ __noinline__ float vector_down_t1_row_f64(const VectorDownT1F64Ctx* c
     return float((sum * double(ctx->coeff)) / double(dn.divisor));
 }
 
+// 16-lane half-warp coalesced 256B uint4 + uint16_t vector_down_t1:
+// 8 rows/CTA (grid = 256 CTAs = 1 single wave on 80 V100 SMs), each half-warp batches 4 rows of
+// uint4 __ldcs up front, then reuses 16-float src_lo / src_hi register loads across all 4 rows.
 template <int Rows, class Output>
 __global__ __launch_bounds__(K * 32, 4) void vector_down_t1(
     const float* __restrict__ activation, const __nv_bfloat16* __restrict__ x_bf16,
@@ -409,64 +433,111 @@ __global__ __launch_bounds__(K * 32, 4) void vector_down_t1(
     const int* __restrict__ ids, const float* __restrict__ coefficients, ExpertSubsetKind subset,
     const int* __restrict__ mask, const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_beta, Output destination) {
+    static_assert(Rows == 8);
+    constexpr int kHalfRows = Rows / 2; // 4 rows per half-warp
     __shared__ float values[K][Rows];
     __shared__ VectorDownT1F64Ctx f64_ctx[K];
-    const int route = int(threadIdx.x) / 32;
-    const int lane  = int(threadIdx.x) & 31;
-    const bool live = destination.is_live(0);
+    const int route          = int(threadIdx.x) >> 5;
+    const int lane           = int(threadIdx.x) & 31;
+    const int hw             = lane >> 4; // 0 or 1
+    const int lane16         = lane & 15; // 0..15
+    const unsigned half_mask = hw ? 0xffff0000u : 0x0000ffffu;
+    const bool live          = destination.is_live(0);
 
-    float sums[Rows]{};
+    float sums[kHalfRows]{};
     if (live) {
         const int expert = ids[route];
         if (expert_active(subset, mask, gate_up_bank, down_bank, expert)) {
             const auto weight = nvfp4::resolve<true>(down_bank, expert);
-            // I = 512 => 32 groups of 16 => exact 1 group per lane!
-            const float* xp = activation + route * I + lane * 16;
-            const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp)),
-                                __ldg(reinterpret_cast<const float4*>(xp + 4)),
-                                __ldg(reinterpret_cast<const float4*>(xp + 8)),
-                                __ldg(reinterpret_cast<const float4*>(xp + 12))};
+            const int row0    = int(blockIdx.x) * Rows + hw * kHalfRows;
+
+            // Issue all 4 rows' coalesced 256B (16 lanes x 16B uint4) loads up front.
+            uint4 codes[kHalfRows];
+            std::uint16_t sc[kHalfRows];
+#pragma unroll
+            for (int r = 0; r < kHalfRows; ++r) {
+                const int row = row0 + r;
+                codes[r]      = __ldcs(reinterpret_cast<const uint4*>(
+                    weight.codes + std::int64_t(row) * (I / 2) + lane16 * 16));
+                sc[r] = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                    weight.scales + common::nvfp4_scale_byte_offset(row, lane16 * 2, I)));
+            }
+
+            const float* xp    = activation + route * I + lane16 * 32;
             bool src_nonfinite = false;
+            {
+                const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 4)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 8)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 12))};
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                src_nonfinite |= !isfinite(src[q].x) || !isfinite(src[q].y) || !isfinite(src[q].z) ||
-                                 !isfinite(src[q].w);
-            }
-            const bool any_src_nf = __any_sync(0xffffffffu, src_nonfinite);
+                for (int q = 0; q < 4; ++q) {
+                    src_nonfinite |= !isfinite(src[q].x) || !isfinite(src[q].y) ||
+                                     !isfinite(src[q].z) || !isfinite(src[q].w);
+                }
 #pragma unroll
-            for (int r = 0; r < Rows; ++r) {
-                const int row   = int(blockIdx.x) * Rows + r;
-                const auto code = __ldcs(reinterpret_cast<const uint2*>(
-                    weight.codes + std::int64_t(row) * (I / 2) + lane * 8));
-                const auto sc =
-                    __ldcs(weight.scales + common::nvfp4_scale_byte_offset(row, lane, I));
-                sums[r] = dot_fp32_k16_fast(sums[r], code, sc, src);
-            }
-            const float coeff = coefficients[route];
-#pragma unroll
-            for (int r = 0; r < Rows; ++r) {
-                const float reduced = common::warp_reduce_sum(sums[r]);
-                const float out_v   = scale_down_val(reduced, 1.0f, weight.divisor, coeff);
-                const bool need_f64 =
-                    __any_sync(0xffffffffu, any_src_nf || !isfinite(reduced) || !isfinite(out_v));
-                if (__builtin_expect(need_f64, false)) {
-                    if (lane == 0) {
-                        f64_ctx[route] = {activation, x_bf16,
-                                          nvfp4::resolve<true>(gate_up_bank, expert), weight,
-                                          coeff, route};
-                    }
-                    __syncwarp();
-                    sums[r] = vector_down_t1_row_f64(&f64_ctx[route], int(blockIdx.x) * Rows + r,
-                                                     lane);
-                } else {
-                    sums[r] = out_v;
+                for (int r = 0; r < kHalfRows; ++r) {
+                    sums[r] = dot_fp32_k16_fast(sums[r], make_uint2(codes[r].x, codes[r].y),
+                                                sc[r] & 255u, src);
                 }
             }
-        }
-    }
-    if (!lane) {
+            {
+                const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp + 16)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 20)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 24)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 28))};
 #pragma unroll
-        for (int r = 0; r < Rows; ++r) values[route][r] = sums[r];
+                for (int q = 0; q < 4; ++q) {
+                    src_nonfinite |= !isfinite(src[q].x) || !isfinite(src[q].y) ||
+                                     !isfinite(src[q].z) || !isfinite(src[q].w);
+                }
+#pragma unroll
+                for (int r = 0; r < kHalfRows; ++r) {
+                    sums[r] = dot_fp32_k16_fast(sums[r], make_uint2(codes[r].z, codes[r].w),
+                                                (sc[r] >> 8) & 255u, src);
+                }
+            }
+
+            const bool any_src_nf = __any_sync(0xffffffffu, src_nonfinite);
+            const float coeff     = coefficients[route];
+            unsigned fb_bits      = 0u;
+#pragma unroll
+            for (int r = 0; r < kHalfRows; ++r) {
+                float v = sums[r];
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) v += __shfl_xor_sync(half_mask, v, off, 16);
+                const float out_v = scale_down_val(v, 1.0f, weight.divisor, coeff);
+                if (__builtin_expect(any_src_nf || !isfinite(v) || !isfinite(out_v), false)) {
+                    fb_bits |= (1u << (hw * kHalfRows + r));
+                }
+                if (lane16 == 0) values[route][hw * kHalfRows + r] = out_v;
+            }
+            const bool warp_need_f64 = __any_sync(0xffffffffu, fb_bits != 0u);
+            if (__builtin_expect(warp_need_f64, false)) {
+#pragma unroll
+                for (int d = 16; d > 0; d >>= 1)
+                    fb_bits |= __shfl_xor_sync(0xffffffffu, fb_bits, d);
+                if (lane == 0) {
+                    f64_ctx[route] = {activation, x_bf16,
+                                      nvfp4::resolve<true>(gate_up_bank, expert), weight, coeff,
+                                      route};
+                }
+                __syncwarp();
+                while (fb_bits != 0u) {
+                    const int r = __ffs(fb_bits) - 1;
+                    fb_bits &= fb_bits - 1u;
+                    const float fv = vector_down_t1_row_f64(&f64_ctx[route],
+                                                            int(blockIdx.x) * Rows + r, lane);
+                    if (lane == 0) values[route][r] = fv;
+                }
+            }
+        } else if (lane16 == 0) {
+#pragma unroll
+            for (int r = 0; r < kHalfRows; ++r) values[route][hw * kHalfRows + r] = 0.0f;
+        }
+    } else if (lane16 == 0) {
+#pragma unroll
+        for (int r = 0; r < kHalfRows; ++r) values[route][hw * kHalfRows + r] = 0.0f;
     }
     __syncthreads();
 
@@ -736,6 +807,7 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
             s_fb[tid]        = 0u;
         }
     }
+    __syncthreads();
 
     const int g_load_row = row_tile * 16 + (load_row & 15) + ((load_row >> 4) * I);
     const auto* w_row    = weight.codes + std::int64_t(g_load_row) * (H / 2);
@@ -749,7 +821,6 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
     uint4 rw;
     std::uint16_t rs;
     load_w(0, rw, rs);
-    __syncthreads();
 
     const auto* x_h2       = reinterpret_cast<const uint4*>(x_fp16);
     constexpr int x_stride = H / 8;
@@ -883,14 +954,14 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
 
     if (tid < TileCols) {
         if (tid < count) {
-            const int packed   = base_off + tid;
-            const int assign   = groups.assignments[packed];
-            const unsigned fl  = prod_max[packed];
-            const float cval   = coefficients[assign];
-            s_packed[tid]      = packed;
-            s_tokens[tid]      = assign / K;
-            s_coeff[tid]       = cval;
-            s_fb[tid]          = prod_flags_need_fallback(fl, cval, weight.divisor) ? 1u : 0u;
+            const int packed  = base_off + tid;
+            const int assign  = groups.assignments[packed];
+            const unsigned fl = prod_max[packed];
+            const float cval  = coefficients[assign];
+            s_packed[tid]     = packed;
+            s_tokens[tid]     = assign / K;
+            s_coeff[tid]      = cval;
+            s_fb[tid]         = prod_flags_need_fallback(fl, cval, weight.divisor) ? 1u : 0u;
         } else {
             s_packed[tid] = -1;
             s_tokens[tid] = 0;
@@ -898,6 +969,7 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
             s_fb[tid]     = 0u;
         }
     }
+    __syncthreads();
 
     const int g_load_row = row_tile * kBM + load_row;
     const auto* w_row    = weight.codes + std::int64_t(g_load_row) * (I / 2);
@@ -911,7 +983,6 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
     uint4 rw;
     std::uint16_t rs;
     load_w(0, rw, rs);
-    __syncthreads();
 
     const auto* a_h2       = reinterpret_cast<const uint4*>(prod_fp16);
     constexpr int a_stride = I / 8;
@@ -2224,6 +2295,229 @@ __device__ __forceinline__ float dot_fp8_bf16_k8(float sum, uint2 cw, uint4 xv) 
     return sum;
 }
 
+// High-occupancy 4-warp SplitK=4 Kernel A (193-201 CTAs per 8-token tile, 16 KB/CTA balanced):
+//   blockIdx.x 0..127   : shared_gate_up SplitK=4 (32 row blocks x 4 K-splits) -> shared_gu_partials
+//   blockIdx.x 128..192 : 257-row BF16 router (65 CTAs x 4 rows/CTA) -> router.scores
+//   blockIdx.x 193..200 : prepare_bf16_to_fp16 (1 CTA/token when tokens > 1)
+__global__ __launch_bounds__(128, 6) void v100_decode_control_shared_splitk_kernel(
+    const __nv_bfloat16* __restrict__ x_all, const __nv_bfloat16* __restrict__ control_w,
+    VoltaPackedFp8 shared_gu, float* __restrict__ scores, float* __restrict__ shared_gu_partials,
+    unsigned* __restrict__ shared_gu_max, std::uint16_t* __restrict__ x_fp16,
+    float* __restrict__ x_scale, std::uint8_t* __restrict__ x_fallback, int tokens) {
+    constexpr int kWarps   = 4;
+    constexpr int kThreads = kWarps * 32;
+    constexpr int kSplitK  = 4;
+    const int tid          = int(threadIdx.x);
+    const int warp         = tid >> 5;
+    const int lane         = tid & 31;
+    const int tok0         = int(blockIdx.y) * 8;
+    const int local_tokens = min(8, tokens - tok0);
+    if (local_tokens <= 0) return;
+    const auto* x = x_all + std::int64_t(tok0) * H;
+
+    // Branch 3: Fused single-pass prepare_bf16_to_fp16 (128 threads x 16 BF16s = 2048).
+    if (int(blockIdx.x) >= 193) {
+        const int local_t = int(blockIdx.x) - 193;
+        if (!x_fp16 || local_t >= local_tokens) return;
+        const int g_tok = tok0 + local_t;
+        const auto* row = x_all + std::int64_t(g_tok) * H;
+        const uint4 pv0 = __ldg(reinterpret_cast<const uint4*>(row + tid * 8));
+        const uint4 pv1 = __ldg(reinterpret_cast<const uint4*>(row + (tid + 128) * 8));
+        const unsigned w[8]{pv0.x, pv0.y, pv0.z, pv0.w, pv1.x, pv1.y, pv1.z, pv1.w};
+        unsigned largest  = 0u;
+        unsigned smallest = 0x7fffu;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const unsigned lo = w[j] & 0x7fffu;
+            const unsigned hi = (w[j] >> 16) & 0x7fffu;
+            largest           = max(largest, max(lo, hi));
+            smallest          = min(smallest, min(lo ? lo : 0x7fffu, hi ? hi : 0x7fffu));
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            largest  = max(largest, __shfl_xor_sync(0xffffffffu, largest, d));
+            smallest = min(smallest, __shfl_xor_sync(0xffffffffu, smallest, d));
+        }
+        __shared__ unsigned s_prep_max[kWarps];
+        __shared__ unsigned s_prep_min[kWarps];
+        if (lane == 0) {
+            s_prep_max[warp] = largest;
+            s_prep_min[warp] = smallest;
+        }
+        __syncthreads();
+        largest  = max(max(s_prep_max[0], s_prep_max[1]), max(s_prep_max[2], s_prep_max[3]));
+        smallest = min(min(s_prep_min[0], s_prep_min[1]), min(s_prep_min[2], s_prep_min[3]));
+
+        float scale = 1.0f;
+        bool fb     = false;
+        if (largest >= 0x7f80u) {
+            fb = true;
+        } else if (largest != 0u) {
+            const int exp_max = int(largest >> 7) - 127;
+            const int shift   = min(120, max(-120, 15 - exp_max));
+            scale             = __uint_as_float(unsigned(shift + 127) << 23);
+            if (exp_max + shift > 15 || smallest < 128u || int(smallest >> 7) + shift < 110)
+                fb = true;
+        }
+        if (tid == 0) {
+            x_scale[g_tok]    = scale;
+            x_fallback[g_tok] = fb ? 1u : 0u;
+        }
+        if (fb) return;
+
+        auto* dst = reinterpret_cast<half2*>(x_fp16 + std::int64_t(g_tok) * H);
+        {
+            const auto* v0 = reinterpret_cast<const __nv_bfloat16*>(&pv0);
+            __align__(16) half2 o0[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                o0[j] = __floats2half2_rn(__bfloat162float(v0[j]) * scale,
+                                          __bfloat162float(v0[j + 4]) * scale);
+            }
+            common::store_vec(dst + tid * 4, *reinterpret_cast<const uint4*>(o0));
+        }
+        {
+            const auto* v1 = reinterpret_cast<const __nv_bfloat16*>(&pv1);
+            __align__(16) half2 o1[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                o1[j] = __floats2half2_rn(__bfloat162float(v1[j]) * scale,
+                                          __bfloat162float(v1[j + 4]) * scale);
+            }
+            common::store_vec(dst + (tid + 128) * 4, *reinterpret_cast<const uint4*>(o1));
+        }
+        return;
+    }
+
+    // Branch 2: 257-row BF16 router (65 CTAs x 4 warps = 260 warps, 16 KB/CTA).
+    if (int(blockIdx.x) >= 128) {
+        const int row = (int(blockIdx.x) - 128) * kWarps + warp;
+        if (row >= Shape::control_rows) return;
+        const auto* wrow = control_w + std::int64_t(row) * H;
+        float acc[8]{};
+        uint4 wv_cur = __ldcs(reinterpret_cast<const uint4*>(wrow + lane * 8));
+        for (int it = 0; it < H / (32 * 8); ++it) {
+            const int vec = it * 32 + lane;
+            uint4 wv_nxt{};
+            if (it + 1 < H / (32 * 8)) {
+                wv_nxt = __ldcs(reinterpret_cast<const uint4*>(wrow + ((it + 1) * 32 + lane) * 8));
+            }
+            const float2 wf[4]{common::bf16x2_bits_to_float2(wv_cur.x),
+                               common::bf16x2_bits_to_float2(wv_cur.y),
+                               common::bf16x2_bits_to_float2(wv_cur.z),
+                               common::bf16x2_bits_to_float2(wv_cur.w)};
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < local_tokens) {
+                    const uint4 xv =
+                        __ldg(reinterpret_cast<const uint4*>(x + std::int64_t(t) * H + vec * 8));
+                    const float2 xf[4]{common::bf16x2_bits_to_float2(xv.x),
+                                       common::bf16x2_bits_to_float2(xv.y),
+                                       common::bf16x2_bits_to_float2(xv.z),
+                                       common::bf16x2_bits_to_float2(xv.w)};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        acc[t] = fmaf(wf[j].x, xf[j].x, fmaf(wf[j].y, xf[j].y, acc[t]));
+                }
+            }
+            wv_cur = wv_nxt;
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < local_tokens) {
+                const float total = common::warp_reduce_sum(acc[t]);
+                if (lane == 0) scores[std::int64_t(tok0 + t) * Shape::score_rows + row] = total;
+            }
+        }
+        return;
+    }
+
+    // Branch 1: Shared expert gate_up SplitK=4 (128 CTAs x 4 warps, 16 KB/CTA).
+    __shared__ float partial[kWarps][8 * 32];
+    __shared__ unsigned s_max[kWarps][8];
+
+    const int row_blk = int(blockIdx.x) & 31;
+    const int split   = int(blockIdx.x) >> 5;
+    const int qp      = (lane >> 2) & 3;
+    const int r       = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int local_r = qp * 8 + r;
+    const int weight_r =
+        local_r < 16 ? (row_blk * 16 + local_r) : (I + row_blk * 16 + (local_r - 16));
+
+    float c[8]{};
+    unsigned tok_max = 0u;
+
+    constexpr int kChunksPerSplit = (H / 16) / kSplitK;         // 32
+    constexpr int kChunksPerWarp  = kChunksPerSplit / kWarps;   // 8
+    const int begin               = split * kChunksPerSplit + warp * kChunksPerWarp;
+    const std::int64_t tile_base  = volta_qpn_tile_base(weight_r, H);
+
+    const auto* cp =
+        reinterpret_cast<const uint4*>(shared_gu.codes) + tile_base + std::int64_t(begin) * 32;
+    unsigned weight_nan = 0u;
+
+    auto consume_chunk = [&](int g, const uint4& cw) {
+        half2 b[8];
+        volta_decode_fp8_u4_track_nan(cw, b, weight_nan);
+        const auto* bv = reinterpret_cast<const unsigned*>(b);
+        uint4 raw[2]{};
+        if (r < local_tokens) {
+            const auto* src = x + std::int64_t(r) * H + g * 16;
+            const uint4 s0  = __ldg(reinterpret_cast<const uint4*>(src));
+            const uint4 s1  = __ldg(reinterpret_cast<const uint4*>(src + 8));
+            if (row_blk == 0) {
+                raw[0] = volta_bf16_u4_to_fp16_u4_track(s0, tok_max);
+                raw[1] = volta_bf16_u4_to_fp16_u4_track(s1, tok_max);
+            } else {
+                raw[0] = volta_bf16_u4_to_fp16_u4_notrack(s0);
+                raw[1] = volta_bf16_u4_to_fp16_u4_notrack(s1);
+            }
+        }
+        const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
+    };
+
+    uint4 cur0 = __ldcs(cp);
+    uint4 cur1 = __ldcs(cp + 32);
+    cp += 64;
+#pragma unroll
+    for (int u = 0; u < kChunksPerWarp - 2; u += 2) {
+        const uint4 nxt0 = __ldcs(cp);
+        const uint4 nxt1 = __ldcs(cp + 32);
+        cp += 64;
+        consume_chunk(begin + u, cur0);
+        consume_chunk(begin + u + 1, cur1);
+        cur0 = nxt0;
+        cur1 = nxt1;
+    }
+    consume_chunk(begin + kChunksPerWarp - 2, cur0);
+    consume_chunk(begin + kChunksPerWarp - 1, cur1);
+    volta_qpn_propagate_fp8_nan_1(weight_nan, lane, qp, c);
+
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int token = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int col   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+        partial[warp][token * 32 + v100_moe_pcol32(token, qp * 8 + col)] = c[i];
+    }
+    if (row_blk == 0 && qp == 0) s_max[warp][r] = tok_max;
+    __syncthreads();
+
+    if (row_blk == 0 && tid < local_tokens) {
+        unsigned mx = max(max(s_max[0][tid], s_max[1][tid]), max(s_max[2][tid], s_max[3][tid]));
+        shared_gu_max[(tok0 + tid) * kSplitK + split] = mx;
+    }
+    for (int e = tid; e < local_tokens * 32; e += kThreads) {
+        const int tok_e = e >> 5;
+        const int loc_e = e & 31;
+        const int pe    = tok_e * 32 + v100_moe_pcol32(tok_e, loc_e);
+        const float val = (partial[0][pe] + partial[1][pe]) + (partial[2][pe] + partial[3][pe]);
+        const int row   = loc_e < 16 ? (row_blk * 16 + loc_e) : (I + row_blk * 16 + (loc_e - 16));
+        shared_gu_partials[(std::int64_t(tok0 + tok_e) * kSplitK + split) * (2 * I) + row] = val;
+    }
+}
+
 // Kernel A (65-73 CTAs per 8-token tile):
 //   blockIdx.x 0..31 : shared_gate_up (VoltaQpn HMMA.884 or RowScale fallback) -> shared_product
 //   blockIdx.x 32..64: 257-row BF16 router -> router.scores[tok * score_rows + row]
@@ -2490,10 +2784,15 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
 // Kernel B (65 CTAs per 8-token tile; CTA 64 runs on blockIdx.y == 0 only):
 //   blockIdx.x 0..63: shared_down (VoltaQpn HMMA.884 or RowScale fallback) -> shared_output
 //                     + zero routed_sum (eliminates cudaMemsetAsync)
+//                     When ReduceGuSplitK=true: prefetches shared_dn weights up front while
+//                     reducing shared_gu SplitK=4 partials directly into SMEM s_prod (zero HBM2
+//                     round-trip for shared_product!).
 //   blockIdx.x 64   : fused select_experts<FixedIndices=true> + group_small (when tokens > 1)
-template <bool Packed, bool SmallM>
+template <bool Packed, bool SmallM, bool ReduceGuSplitK = false>
 __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_kernel(
-    const __nv_bfloat16* __restrict__ shared_prod_all, VoltaPackedFp8 shared_dn,
+    const __nv_bfloat16* __restrict__ shared_prod_all, const __nv_bfloat16* __restrict__ x_all,
+    VoltaPackedFp8 shared_gu, const float* __restrict__ shared_gu_partials,
+    const unsigned* __restrict__ shared_gu_max, VoltaPackedFp8 shared_dn,
     __nv_bfloat16* __restrict__ shared_out, float* __restrict__ routed_sum,
     unsigned* __restrict__ prod_max, const float* __restrict__ scores, int* __restrict__ ids,
     float* __restrict__ alpha, float* __restrict__ beta, ExpertSubsetKind subset,
@@ -2508,6 +2807,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     union alignas(16) {
         struct {
             float partial[kWarps][8 * 32];
+            __nv_bfloat16 s_prod[ReduceGuSplitK ? 8 : 1][ReduceGuSplitK ? I : 1];
             unsigned s_max[kWarps][8];
             std::uint8_t s_tok_fb[8];
         } dn;
@@ -2597,6 +2897,60 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
         uint4 cw[kChunksPerWarp];
 #pragma unroll
         for (int u = 0; u < kChunksPerWarp; ++u) cw[u] = __ldcs(cp + u * 32);
+
+        if constexpr (ReduceGuSplitK) {
+            // Reduce SplitK=4 shared_gu partials directly into SMEM s_prod while shared_dn weights
+            // arrive from HBM2 (zero HBM2 round-trip for shared_product!).
+            const float g_sc0 = 256.0f * volta_weight_factor(shared_gu, tid);
+            const float u_sc0 = 256.0f * volta_weight_factor(shared_gu, tid + I);
+            const float g_sc1 = 256.0f * volta_weight_factor(shared_gu, tid + 256);
+            const float u_sc1 = 256.0f * volta_weight_factor(shared_gu, tid + 256 + I);
+            for (int t = 0; t < local_tokens; ++t) {
+                const int g_tok   = tok0 + t;
+                const auto* mx_p  = shared_gu_max + g_tok * 4;
+                const unsigned mx = max(max(__ldg(mx_p + 0), __ldg(mx_p + 1)),
+                                        max(__ldg(mx_p + 2), __ldg(mx_p + 3)));
+                const bool gu_fb  = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
+                if (__builtin_expect(!gu_fb, true)) {
+                    const auto* sp = shared_gu_partials + std::int64_t(g_tok) * 4 * (2 * I);
+                    const float gv0 = ((__ldg(sp + 0 * (2 * I) + tid) + __ldg(sp + 1 * (2 * I) + tid)) +
+                                       (__ldg(sp + 2 * (2 * I) + tid) + __ldg(sp + 3 * (2 * I) + tid))) *
+                                      g_sc0;
+                    const float uv0 = ((__ldg(sp + 0 * (2 * I) + I + tid) +
+                                        __ldg(sp + 1 * (2 * I) + I + tid)) +
+                                       (__ldg(sp + 2 * (2 * I) + I + tid) +
+                                        __ldg(sp + 3 * (2 * I) + I + tid))) *
+                                      u_sc0;
+                    smem.dn.s_prod[t][tid] = common::bf16_rn(v100_fast_silu(gv0) * uv0);
+
+                    const int r1    = tid + 256;
+                    const float gv1 = ((__ldg(sp + 0 * (2 * I) + r1) + __ldg(sp + 1 * (2 * I) + r1)) +
+                                       (__ldg(sp + 2 * (2 * I) + r1) + __ldg(sp + 3 * (2 * I) + r1))) *
+                                      g_sc1;
+                    const float uv1 = ((__ldg(sp + 0 * (2 * I) + I + r1) +
+                                        __ldg(sp + 1 * (2 * I) + I + r1)) +
+                                       (__ldg(sp + 2 * (2 * I) + I + r1) +
+                                        __ldg(sp + 3 * (2 * I) + I + r1))) *
+                                      u_sc1;
+                    smem.dn.s_prod[t][r1] = common::bf16_rn(v100_fast_silu(gv1) * uv1);
+                } else {
+                    const auto* xt = x_all + std::int64_t(g_tok) * H;
+                    for (int rr = warp; rr < I; rr += kWarps) {
+                        float gv = 0.0f, uv = 0.0f;
+                        for (int k = lane; k < H; k += 32) {
+                            const float xv = __bfloat162float(xt[k]);
+                            gv             = fmaf(xv, volta_weight(shared_gu, rr, k), gv);
+                            uv             = fmaf(xv, volta_weight(shared_gu, rr + I, k), uv);
+                        }
+                        gv = common::warp_reduce_sum(gv) * volta_weight_factor(shared_gu, rr);
+                        uv = common::warp_reduce_sum(uv) * volta_weight_factor(shared_gu, rr + I);
+                        if (lane == 0) smem.dn.s_prod[t][rr] = common::bf16_rn(common::silu(gv) * uv);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
         unsigned weight_nan = 0u;
 #pragma unroll
         for (int u = 0; u < kChunksPerWarp; ++u) {
@@ -2605,11 +2959,19 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
             const auto* bv = reinterpret_cast<const unsigned*>(b);
             uint4 raw[2]{};
             if (r < local_tokens) {
-                const auto* src = x + std::int64_t(r) * I + (begin + u) * 16;
-                raw[0]          = volta_bf16_u4_to_fp16_u4_track(
-                    __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
-                raw[1] = volta_bf16_u4_to_fp16_u4_track(
-                    __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
+                if constexpr (ReduceGuSplitK) {
+                    const auto* src = &smem.dn.s_prod[r][(begin + u) * 16];
+                    raw[0]          = volta_bf16_u4_to_fp16_u4_track(
+                        *reinterpret_cast<const uint4*>(src), tok_max);
+                    raw[1] = volta_bf16_u4_to_fp16_u4_track(
+                        *reinterpret_cast<const uint4*>(src + 8), tok_max);
+                } else {
+                    const auto* src = x + std::int64_t(r) * I + (begin + u) * 16;
+                    raw[0]          = volta_bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
+                    raw[1] = volta_bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
+                }
             }
             const auto* av = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
@@ -2631,7 +2993,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
             unsigned mx = 0u;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) mx = max(mx, smem.dn.s_max[w][tid]);
-            const bool fb      = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
+            const bool fb         = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
             smem.dn.s_tok_fb[tid] = fb ? 1u : 0u;
             if (fb) thread_fb = true;
         }
@@ -2642,7 +3004,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
             float value     = 0.0f;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w) value += smem.dn.partial[w][pe];
-            const int row         = int(blockIdx.x) * 32 + loc_e;
+            const int row          = int(blockIdx.x) * 32 + loc_e;
             smem.dn.partial[0][pe] = value * 256.0f * volta_weight_factor(shared_dn, row);
         }
         const bool any_fb = __syncthreads_or(thread_fb) != 0;
@@ -2652,7 +3014,8 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
                 if (!smem.dn.s_tok_fb[tok_e]) continue;
                 const int loc_e = e & 31;
                 const int row   = int(blockIdx.x) * 32 + loc_e;
-                const auto* xt  = x + std::int64_t(tok_e) * I;
+                const auto* xt  = ReduceGuSplitK ? &smem.dn.s_prod[tok_e][0]
+                                                 : (x + std::int64_t(tok_e) * I);
                 float value     = 0.0f;
                 for (int k = lane; k < I; k += 32)
                     value = fmaf(__bfloat162float(xt[k]), volta_weight(shared_dn, row, k), value);
@@ -2778,7 +3141,13 @@ void ensure_static_smem_carveout() {
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);
     if (static_smem_carveout_mask().load(std::memory_order_relaxed) & bit) return;
-    if (cudaFuncSetAttribute(grouped_gate_up_prefill_bn32_v100,
+    if (cudaFuncSetAttribute(grouped_gate_up_decode_v100,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+        cudaFuncSetAttribute(grouped_down_decode_v100,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+        cudaFuncSetAttribute(grouped_gate_up_prefill_bn32_v100,
                              cudaFuncAttributePreferredSharedMemoryCarveout,
                              cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
         cudaFuncSetAttribute(grouped_down_prefill_bn32_v100,
@@ -2908,19 +3277,31 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
     const VoltaPackedFp8 dn_op{fp8_a16_operands(storage.shared_product, dn)};
 
     const unsigned prep_ctas = tokens > 1 ? static_cast<unsigned>(std::min(8, tokens)) : 0u;
-    const dim3 grid_a(65u + prep_ctas, static_cast<unsigned>(tok_blocks));
-    if (gu_packed) {
-        v100_decode_control_shared_kernel<true><<<grid_a, 256, 0, stream>>>(
+    const bool use_splitk_gu =
+        gu_packed && dn_packed && storage.shared_gu_partials != nullptr &&
+        storage.shared_gu_max != nullptr;
+    if (use_splitk_gu) {
+        const dim3 grid_a(193u + prep_ctas, static_cast<unsigned>(tok_blocks));
+        v100_decode_control_shared_splitk_kernel<<<grid_a, 128, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
-            static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
-            storage.x_scale, storage.x_fallback, tokens);
+            storage.shared_gu_partials, storage.shared_gu_max, storage.x_fp16, storage.x_scale,
+            storage.x_fallback, tokens);
     } else {
-        v100_decode_control_shared_kernel<false><<<grid_a, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data),
-            static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
-            static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
-            storage.x_scale, storage.x_fallback, tokens);
+        const dim3 grid_a(65u + prep_ctas, static_cast<unsigned>(tok_blocks));
+        if (gu_packed) {
+            v100_decode_control_shared_kernel<true><<<grid_a, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
+                static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
+                storage.x_scale, storage.x_fallback, tokens);
+        } else {
+            v100_decode_control_shared_kernel<false><<<grid_a, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weights.control.qdata), gu_op, router.scores,
+                static_cast<__nv_bfloat16*>(storage.shared_product.data), storage.x_fp16,
+                storage.x_scale, storage.x_fallback, tokens);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 
@@ -2930,26 +3311,33 @@ bool launch_decode_control_shared(const Tensor& x, const MoeWeights& weights,
     unsigned* prod_max = (tokens > 1 && subset.kind != ExpertSubsetKind::None)
                              ? reinterpret_cast<unsigned*>(storage.product_scale)
                              : nullptr;
-    const auto launch_b = [&]<bool Packed, bool SmallM>() {
-        v100_decode_select_group_shared_down_kernel<Packed, SmallM><<<grid_b, 256, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(storage.shared_product.data), dn_op,
-            static_cast<__nv_bfloat16*>(storage.shared_output.data), routed_sum, prod_max,
-            router.scores, static_cast<int*>(routes.ids.data),
-            static_cast<float*>(routes.coefficients.data), static_cast<float*>(coefficient.data),
-            subset.kind, static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
-            weights.routed.bank.down, validity, storage.experts.groups, tokens);
+    const auto launch_b = [&]<bool Packed, bool SmallM, bool ReduceSplitK>() {
+        v100_decode_select_group_shared_down_kernel<Packed, SmallM, ReduceSplitK>
+            <<<grid_b, 256, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(storage.shared_product.data),
+                static_cast<const __nv_bfloat16*>(x.data), gu_op, storage.shared_gu_partials,
+                storage.shared_gu_max, dn_op, static_cast<__nv_bfloat16*>(storage.shared_output.data),
+                routed_sum, prod_max, router.scores, static_cast<int*>(routes.ids.data),
+                static_cast<float*>(routes.coefficients.data), static_cast<float*>(coefficient.data),
+                subset.kind, static_cast<const int*>(subset.mask.data), weights.routed.bank.gate_up,
+                weights.routed.bank.down, validity, storage.experts.groups, tokens);
     };
     const bool small_m = tokens <= 32;
-    if (dn_packed) {
+    if (use_splitk_gu) {
         if (small_m)
-            launch_b.template operator()<true, true>();
+            launch_b.template operator()<true, true, true>();
         else
-            launch_b.template operator()<true, false>();
+            launch_b.template operator()<true, false, true>();
+    } else if (dn_packed) {
+        if (small_m)
+            launch_b.template operator()<true, true, false>();
+        else
+            launch_b.template operator()<true, false, false>();
     } else {
         if (small_m)
-            launch_b.template operator()<false, true>();
+            launch_b.template operator()<false, true, false>();
         else
-            launch_b.template operator()<false, false>();
+            launch_b.template operator()<false, false, false>();
     }
     CUDA_CHECK(cudaGetLastError());
     return true;
@@ -3000,7 +3388,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         with_output(
             destination, mode,
             [&](auto output) {
-                constexpr int rows = 4;
+                constexpr int rows = 8;
                 vector_down_t1<rows><<<dim3(H / rows, 1), K * 32, 0, stream>>>(
                     s.activation_fp32, input, experts.bank.gate_up, experts.bank.down, ids,
                     coefficients, subset.kind, mask, shared_out, shared_beta, output);
@@ -3046,6 +3434,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
 
     const int max_jobs = std::min(assignments, assignments / cols + std::min(E, assignments));
     if (cols == 8) {
+        ensure_static_smem_carveout();
         if (!shared_prepared) {
             CUDA_CHECK(cudaMemsetAsync(prod_max, 0, std::size_t(assignments) * sizeof(unsigned),
                                        stream));

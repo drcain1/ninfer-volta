@@ -625,7 +625,10 @@ __device__ __forceinline__ uint4 volta_bf16_u4_to_fp16_u4_notrack(uint4 raw) {
 // exact per-token FP32 fallback on overflow, underflow, or non-finite inputs.
 // Eliminates the separate volta_prepare_activation launch and global activation staging traffic.
 template <int Tiles, int Warps, bool Paired, class Operands, class Output, class Epilogue>
-__global__ __launch_bounds__(Warps * 32, (16 / Warps) > 0 ? (16 / Warps) : 1) void
+__global__ __launch_bounds__(Warps * 32,
+                             (Tiles == 1 && Warps == 4)
+                                 ? 6
+                                 : ((16 / Warps) > 0 ? (16 / Warps) : 1)) void
 volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
     static_assert(volta_packed_v<Operands>);
     constexpr int Threads = Warps * 32;
@@ -706,22 +709,34 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
                 sp += 32;
             }
         } else {
-            constexpr int kBatch = 4;
             const auto* cp =
                 reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
             unsigned weight_nan = 0u;
             int cb              = begin;
-            for (; cb + kBatch <= end; cb += kBatch) {
-                uint4 cw[kBatch];
-#pragma unroll
-                for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
-#pragma unroll
-                for (int u = 0; u < kBatch; ++u) {
-                    half2 b[8];
-                    volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
-                    consume_bf16(cb + u, b);
+            if (cb + 2 <= end) {
+                uint4 cur0 = __ldcs(cp);
+                uint4 cur1 = __ldcs(cp + 32);
+                cp += 64;
+                for (; cb + 4 <= end; cb += 2) {
+                    const uint4 nxt0 = __ldcs(cp);
+                    const uint4 nxt1 = __ldcs(cp + 32);
+                    cp += 64;
+                    half2 b0[8], b1[8];
+                    volta_decode_fp8_u4_track_nan(cur0, b0, weight_nan);
+                    consume_bf16(cb, b0);
+                    volta_decode_fp8_u4_track_nan(cur1, b1, weight_nan);
+                    consume_bf16(cb + 1, b1);
+                    cur0 = nxt0;
+                    cur1 = nxt1;
                 }
-                cp += kBatch * 32;
+                {
+                    half2 b0[8], b1[8];
+                    volta_decode_fp8_u4_track_nan(cur0, b0, weight_nan);
+                    consume_bf16(cb, b0);
+                    volta_decode_fp8_u4_track_nan(cur1, b1, weight_nan);
+                    consume_bf16(cb + 1, b1);
+                }
+                cb += 2;
             }
             for (; cb < end; ++cb) {
                 half2 b[8];
@@ -808,10 +823,11 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
 }
 
 // Split-K VoltaQpn kernel for narrow-N, wide-K decode/verify shapes (e.g. N=2048, K=4096, T<=8)
-// where N/32 = 64 CTAs under-fills V100's 80 SMs. Splits K across SplitK CTAs (4x -> 256 CTAs)
-// so all 80 SMs stay saturated in a single wave, writing tiny L2-resident FP32 partials.
+// where N/32 = 64 CTAs under-fills V100's 80 SMs. Splits K across SplitK=5 CTAs (64x5 = 320 CTAs
+// = exact 4 CTAs/SM on 80 SMs with 0 tail imbalance) x 8 warps/CTA = 32 warps/SM (50% occupancy),
+// software-pipelining uint4 __ldcs loads against inline BF16->FP16 + HMMA.884.
 template <int Warps, int SplitK, class Operands>
-__global__ __launch_bounds__(Warps * 32, (16 / Warps) > 0 ? (16 / Warps) : 1) void
+__global__ __launch_bounds__(Warps * 32, (32 / Warps) > 0 ? (32 / Warps) : 1) void
 volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
                         unsigned* __restrict__ split_max) {
     static_assert(volta_packed_v<Operands> && !volta_nvfp4_v<Operands>);
@@ -862,22 +878,34 @@ volta_direct_qpn_splitk(Operands p, float* __restrict__ partials,
             for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
         };
 
-        constexpr int kBatch = 4;
         const auto* cp =
             reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
         unsigned weight_nan = 0u;
         int cb              = begin;
-        for (; cb + kBatch <= end; cb += kBatch) {
-            uint4 cw[kBatch];
-#pragma unroll
-            for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
-#pragma unroll
-            for (int u = 0; u < kBatch; ++u) {
-                half2 b[8];
-                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
-                consume_bf16(cb + u, b);
+        if (cb + 2 <= end) {
+            uint4 cur0 = __ldcs(cp);
+            uint4 cur1 = __ldcs(cp + 32);
+            cp += 64;
+            for (; cb + 4 <= end; cb += 2) {
+                const uint4 nxt0 = __ldcs(cp);
+                const uint4 nxt1 = __ldcs(cp + 32);
+                cp += 64;
+                half2 b0[8], b1[8];
+                volta_decode_fp8_u4_track_nan(cur0, b0, weight_nan);
+                consume_bf16(cb, b0);
+                volta_decode_fp8_u4_track_nan(cur1, b1, weight_nan);
+                consume_bf16(cb + 1, b1);
+                cur0 = nxt0;
+                cur1 = nxt1;
             }
-            cp += kBatch * 32;
+            {
+                half2 b0[8], b1[8];
+                volta_decode_fp8_u4_track_nan(cur0, b0, weight_nan);
+                consume_bf16(cb, b0);
+                volta_decode_fp8_u4_track_nan(cur1, b1, weight_nan);
+                consume_bf16(cb + 1, b1);
+            }
+            cb += 2;
         }
         for (; cb < end; ++cb) {
             half2 b[8];

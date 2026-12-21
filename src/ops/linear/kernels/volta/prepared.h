@@ -44,7 +44,7 @@ VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tok
         out.results = static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4, 256).data);
     } else if (tokens <= 8 && n <= 2048 && k >= 4096) {
         out.results =
-            static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4 * 4, 256).data);
+            static_cast<float*>(arena.alloc_bytes(std::size_t(n) * tokens * 4 * 5, 256).data);
     }
     return out;
 }

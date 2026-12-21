@@ -120,13 +120,13 @@ void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
                     if constexpr (!Paired) {
                         if (p.rows <= 2048 && p.k >= 4096 && scratch.results != nullptr &&
                             scratch.metadata != nullptr) {
-                            constexpr int kSplitK     = 4;
+                            constexpr int kSplitK     = 5;
                             const unsigned row_blocks = static_cast<unsigned>((p.rows + 31) / 32);
                             auto* split_max           = static_cast<unsigned*>(scratch.metadata);
                             const unsigned tok_blocks =
                                 static_cast<unsigned>((p.tokens + 3) / 4);
-                            volta_direct_qpn_splitk<4, kSplitK>
-                                <<<dim3(row_blocks, 1, kSplitK), 4 * 32, 0, stream>>>(
+                            volta_direct_qpn_splitk<8, kSplitK>
+                                <<<dim3(row_blocks, 1, kSplitK), 8 * 32, 0, stream>>>(
                                     p, scratch.results, split_max);
                             volta_direct_qpn_splitk_reduce<kSplitK>
                                 <<<dim3(row_blocks, tok_blocks), 128, 0, stream>>>(
