@@ -1689,35 +1689,81 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                         }
                     }
                 } else if (nin > 0) {
+                    if constexpr (!GateUp) {
+                        const uint4* a_p0 = a0 + c_base * kABuf;
+                        const uint4* b_p0 = b0 + c_base * kBBuf;
+                        const uint4* a_p1 = a_p0 + kABuf;
+                        const uint4* b_p1 = b_p0 + kBBuf;
+                        uint4 fa[2][4], fb[2][3];
 #pragma unroll
-                    for (int sub = 0; sub < 2; ++sub) {
-                        const uint4* a = a0 + (c_base + sub) * kABuf;
-                        const uint4* b = b0 + (c_base + sub) * kBBuf;
+                        for (int i = 0; i < 4; ++i) fa[0][i] = a_p0[i * 16];
 #pragma unroll
-                        for (int c = 0; c < 4; ++c) {
-                            uint4 fa[4], fb[4];
+                        for (int i = 0; i < 3; ++i) fb[0][i] = b_p0[i * 16];
 #pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                fa[i] = a[c * kALd + i * 16];
-                                fb[i] = b[c * kBLd + i * 16];
-                            }
+                        for (int ks = 0; ks < 8; ++ks) {
+                            const int cur = ks & 1;
+                            const int nxt = cur ^ 1;
 #pragma unroll
                             for (int in = 0; in < 3; ++in) {
                                 if (in < nin) {
 #pragma unroll
                                     for (int im = 0; im < 4; ++im) {
-                                        volta_qpn_mma(acc[im][in], fa[im].x, fa[im].y, fb[in].x,
-                                                      fb[in].y);
+                                        volta_qpn_mma(acc[im][in], fa[cur][im].x, fa[cur][im].y,
+                                                      fb[cur][in].x, fb[cur][in].y);
                                     }
                                 }
                             }
+                            if (ks + 1 < 8) {
+                                const int nks     = ks + 1;
+                                const uint4* a_ns = (nks < 4 ? a_p0 : a_p1) + (nks & 3) * kALd;
+                                const uint4* b_ns = (nks < 4 ? b_p0 : b_p1) + (nks & 3) * kBLd;
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) fa[nxt][i] = a_ns[i * 16];
+#pragma unroll
+                                for (int i = 0; i < 3; ++i) fb[nxt][i] = b_ns[i * 16];
+                            }
 #pragma unroll
                             for (int in = 0; in < 3; ++in) {
                                 if (in < nin) {
 #pragma unroll
                                     for (int im = 0; im < 4; ++im) {
-                                        volta_qpn_mma(acc[im][in], fa[im].z, fa[im].w, fb[in].z,
-                                                      fb[in].w);
+                                        volta_qpn_mma(acc[im][in], fa[cur][im].z, fa[cur][im].w,
+                                                      fb[cur][in].z, fb[cur][in].w);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int sub = 0; sub < 2; ++sub) {
+                            const uint4* a = a0 + (c_base + sub) * kABuf;
+                            const uint4* b = b0 + (c_base + sub) * kBBuf;
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                uint4 fa[4], fb[4];
+#pragma unroll
+                                for (int i = 0; i < 4; ++i) {
+                                    fa[i] = a[c * kALd + i * 16];
+                                    fb[i] = b[c * kBLd + i * 16];
+                                }
+#pragma unroll
+                                for (int in = 0; in < 3; ++in) {
+                                    if (in < nin) {
+#pragma unroll
+                                        for (int im = 0; im < 4; ++im) {
+                                            volta_qpn_mma(acc[im][in], fa[im].x, fa[im].y, fb[in].x,
+                                                          fb[in].y);
+                                        }
+                                    }
+                                }
+#pragma unroll
+                                for (int in = 0; in < 3; ++in) {
+                                    if (in < nin) {
+#pragma unroll
+                                        for (int im = 0; im < 4; ++im) {
+                                            volta_qpn_mma(acc[im][in], fa[im].z, fa[im].w, fb[in].z,
+                                                          fb[in].w);
+                                        }
                                     }
                                 }
                             }
@@ -1918,22 +1964,40 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
                 rx1          = x_ptr1 ? __ldg(x_ptr1 + nk + xk1) : uint4{};
             }
 
+            const half* ws0 = smem.stage.w_s + phys_wr0 * kStride;
+            const half* ws1 = smem.stage.w_s + phys_wr1 * kStride;
+            const half* xs0 = smem.stage.x_s + (warp_n * 16 + r) * kStride;
+            const half* xs1 = smem.stage.x_s + (warp_n * 16 + 8 + r) * kStride;
+            uint4 bv[2][2], av[2][2];
+            bv[0][0] = *reinterpret_cast<const uint4*>(ws0);
+            bv[0][1] = *reinterpret_cast<const uint4*>(ws1);
+            av[0][0] = *reinterpret_cast<const uint4*>(xs0);
+            av[0][1] = *reinterpret_cast<const uint4*>(xs1);
 #pragma unroll
-            for (int k8 = 0; k8 < kBK; k8 += 8) {
-                uint4 bv[2], av[2];
-                bv[0] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr0 * kStride + k8);
-                bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + k8);
+            for (int s = 0; s < 8; ++s) {
+                const int ci = s & 1;
+                const int ni = ci ^ 1;
 #pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
-                    const int xr = warp_n * 16 + ni * 8 + r;
-                    av[ni]       = *reinterpret_cast<const uint4*>(smem.stage.x_s + xr * kStride + k8);
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int n_i = 0; n_i < 2; ++n_i) {
+                        volta_qpn_mma(c[mi][n_i], av[ci][n_i].x, av[ci][n_i].y, bv[ci][mi].x,
+                                      bv[ci][mi].y);
+                    }
+                }
+                if (s + 1 < 8) {
+                    const int off = (s + 1) * 8;
+                    bv[ni][0]     = *reinterpret_cast<const uint4*>(ws0 + off);
+                    bv[ni][1]     = *reinterpret_cast<const uint4*>(ws1 + off);
+                    av[ni][0]     = *reinterpret_cast<const uint4*>(xs0 + off);
+                    av[ni][1]     = *reinterpret_cast<const uint4*>(xs1 + off);
                 }
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
-                    for (int ni = 0; ni < 2; ++ni) {
-                        volta_qpn_mma(c[mi][ni], av[ni].x, av[ni].y, bv[mi].x, bv[mi].y);
-                        volta_qpn_mma(c[mi][ni], av[ni].z, av[ni].w, bv[mi].z, bv[mi].w);
+                    for (int n_i = 0; n_i < 2; ++n_i) {
+                        volta_qpn_mma(c[mi][n_i], av[ci][n_i].z, av[ci][n_i].w, bv[ci][mi].z,
+                                      bv[ci][mi].w);
                     }
                 }
             }
@@ -2117,22 +2181,40 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
                 rx1          = x_ptr1 ? __ldg(x_ptr1 + nk + xk1) : uint4{};
             }
 
+            const half* ws0 = smem.stage.w_s + phys_wr0 * kStride;
+            const half* ws1 = smem.stage.w_s + phys_wr1 * kStride;
+            const half* xs0 = smem.stage.x_s + (warp_n * 16 + r) * kStride;
+            const half* xs1 = smem.stage.x_s + (warp_n * 16 + 8 + r) * kStride;
+            uint4 bv[2][2], av[2][2];
+            bv[0][0] = *reinterpret_cast<const uint4*>(ws0);
+            bv[0][1] = *reinterpret_cast<const uint4*>(ws1);
+            av[0][0] = *reinterpret_cast<const uint4*>(xs0);
+            av[0][1] = *reinterpret_cast<const uint4*>(xs1);
 #pragma unroll
-            for (int k8 = 0; k8 < kBK; k8 += 8) {
-                uint4 bv[2], av[2];
-                bv[0] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr0 * kStride + k8);
-                bv[1] = *reinterpret_cast<const uint4*>(smem.stage.w_s + phys_wr1 * kStride + k8);
+            for (int s = 0; s < 8; ++s) {
+                const int ci = s & 1;
+                const int ni = ci ^ 1;
 #pragma unroll
-                for (int ni = 0; ni < 2; ++ni) {
-                    const int xr = warp_n * 16 + ni * 8 + r;
-                    av[ni]       = *reinterpret_cast<const uint4*>(smem.stage.x_s + xr * kStride + k8);
+                for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+                    for (int n_i = 0; n_i < 2; ++n_i) {
+                        volta_qpn_mma(c[mi][n_i], av[ci][n_i].x, av[ci][n_i].y, bv[ci][mi].x,
+                                      bv[ci][mi].y);
+                    }
+                }
+                if (s + 1 < 8) {
+                    const int off = (s + 1) * 8;
+                    bv[ni][0]     = *reinterpret_cast<const uint4*>(ws0 + off);
+                    bv[ni][1]     = *reinterpret_cast<const uint4*>(ws1 + off);
+                    av[ni][0]     = *reinterpret_cast<const uint4*>(xs0 + off);
+                    av[ni][1]     = *reinterpret_cast<const uint4*>(xs1 + off);
                 }
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
 #pragma unroll
-                    for (int ni = 0; ni < 2; ++ni) {
-                        volta_qpn_mma(c[mi][ni], av[ni].x, av[ni].y, bv[mi].x, bv[mi].y);
-                        volta_qpn_mma(c[mi][ni], av[ni].z, av[ni].w, bv[mi].z, bv[mi].w);
+                    for (int n_i = 0; n_i < 2; ++n_i) {
+                        volta_qpn_mma(c[mi][n_i], av[ci][n_i].z, av[ci][n_i].w, bv[ci][mi].z,
+                                      bv[ci][mi].w);
                     }
                 }
             }

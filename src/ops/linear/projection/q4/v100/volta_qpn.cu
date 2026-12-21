@@ -66,18 +66,23 @@ __device__ __forceinline__ float q4_dot_word_f32_unscaled(unsigned word, const _
     return acc;
 }
 
+__device__ __forceinline__ float q4_nibble_f32_biased(unsigned shifted) {
+    // Bit-exact IEEE-754 float: 16.0f + u for u in [0..15] (0 F2F/XU ops, 0 FADD).
+    return __uint_as_float((shifted & 0x00780000u) | 0x41800000u);
+}
+
 __device__ __forceinline__ float q4_dot_word_f32_smem(unsigned word, const float4* sx2, float acc) {
     const float4 a0   = sx2[0];
     const float4 a1   = sx2[1];
     const unsigned p4 = word ^ 0x88888888u;
-    acc               = fmaf(q4_nibble_f32(p4 << 19), a0.x, acc);
-    acc               = fmaf(q4_nibble_f32(p4 << 15), a0.y, acc);
-    acc               = fmaf(q4_nibble_f32(p4 << 11), a0.z, acc);
-    acc               = fmaf(q4_nibble_f32(p4 << 7), a0.w, acc);
-    acc               = fmaf(q4_nibble_f32(p4 << 3), a1.x, acc);
-    acc               = fmaf(q4_nibble_f32(p4 >> 1), a1.y, acc);
-    acc               = fmaf(q4_nibble_f32(p4 >> 5), a1.z, acc);
-    acc               = fmaf(q4_nibble_f32(p4 >> 9), a1.w, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 << 19), a0.x, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 << 15), a0.y, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 << 11), a0.z, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 << 7), a0.w, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 << 3), a1.x, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 >> 1), a1.y, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 >> 5), a1.z, acc);
+    acc               = fmaf(q4_nibble_f32_biased(p4 >> 9), a1.w, acc);
     return acc;
 }
 
@@ -86,10 +91,11 @@ __device__ __forceinline__ float q4_group_gemv_exact_scale(const uint4& cw0, con
                                                            std::uint16_t sc_bits,
                                                            const __nv_bfloat16* x,
                                                            const float4* s_x4, int g, float acc,
-                                                           float grp_l1, float outer_k,
-                                                           float& err_acc) {
-    // Four independent 16-term FP32 accumulators shorten the FMA dependency chain to depth <= 18
-    // (improving both ILP and deterministic Higham rounding bound).
+                                                           float grp_l1, float grp_sum,
+                                                           float outer_k, float& err_acc) {
+    // Four independent 16-term FP32 accumulators shorten the FMA dependency chain to depth <= 18.
+    // For CacheX, eliminate 64 per-nibble FADD(-24.0f) by summing (16+u)*x and subtracting
+    // 24.0f * grp_sum once per group (halves FP32 ALU; sound 896*||x_g||_1 Higham bound).
     float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
     if constexpr (CacheX) {
         const float4* sx = s_x4 + g * 16;
@@ -112,11 +118,13 @@ __device__ __forceinline__ float q4_group_gemv_exact_scale(const uint4& cw0, con
         g2              = q4_dot_word_f32_unscaled(cw1.z, x + kbase + 48, g2);
         g3              = q4_dot_word_f32_unscaled(cw1.w, x + kbase + 56, g3);
     }
-    const float gsum = (g0 + g1) + (g2 + g3);
+    const float gsum =
+        CacheX ? fmaf(-24.0f, grp_sum, (g0 + g1) + (g2 + g3)) : ((g0 + g1) + (g2 + g3));
     const float sc_f = __half2float(__ushort_as_half(sc_bits));
     if constexpr (CacheX) {
-        // Per-row per-group Higham bound: 160 * |sc| * ||x_g||_1 + (k_groups + 4) * |gsum * sc|.
-        err_acc = fmaf(fabsf(sc_f), fmaf(outer_k, fabsf(gsum), 160.0f * grp_l1), err_acc);
+        // Sound Higham bound for biased (16+u)*x - 24*sum(x): <= 896 * |sc| * ||x_g||_1 +
+        // (k_groups + 4) * |gsum * sc|.
+        err_acc = fmaf(fabsf(sc_f), fmaf(outer_k, fabsf(gsum), 896.0f * grp_l1), err_acc);
     }
     return fmaf(gsum, sc_f, acc);
 }
@@ -331,12 +339,13 @@ __device__ __forceinline__ void q4_group_mma_exact_scale(float (&c)[Tiles][8], c
 // Dedicated T==1 bandwidth-bound VoltaQpn Q4 GEMV (zero HMMA padding, zero activation FP16
 // rounding, 0-F2F FP32 bit-decode, optional 8 KiB SMEM x staging, kBlk=2 512B weight prefetching).
 template <int RowTiles, bool CacheX>
-__global__ __launch_bounds__(128, 8) void q4_volta_qpn_gemv_t1_kernel(
+__global__ __launch_bounds__(128, (CacheX || RowTiles == 1) ? 8 : 6) void q4_volta_qpn_gemv_t1_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint16_t* __restrict__ scales, __nv_bfloat16* __restrict__ out, int rows, int k) {
     constexpr int kSplitK = 4;
     __shared__ float4 s_x4[CacheX ? 512 : 1]; // 8,192 B when k <= 2048 (8 CTAs/SM in 96 KiB SMEM)
     __shared__ float s_grp_l1[CacheX ? 32 : 1];
+    __shared__ float s_grp_sum[CacheX ? 32 : 1];
     __shared__ float cs[kSplitK][32];
     __shared__ float cs_err[CacheX ? kSplitK : 1][32];
     __shared__ double s_exact[kSplitK][40]; // 1,280 B (20 buckets + 20 Shewchuk expansion / warp)
@@ -375,10 +384,16 @@ __global__ __launch_bounds__(128, 8) void q4_volta_qpn_gemv_t1_kernel(
             s_x4[idx * 2 + 1] = make_float4(f2.x, f2.y, f3.x, f3.y);
             // k % 64 == 0 => k8 % 8 == 0: every 8-lane subwarp owns one exact 64-element group.
             float gsum_l1 = gl1;
+            float gsum_s  = ((f0.x + f0.y) + (f1.x + f1.y)) + ((f2.x + f2.y) + (f3.x + f3.y));
 #pragma unroll
-            for (int off = 4; off > 0; off >>= 1)
+            for (int off = 4; off > 0; off >>= 1) {
                 gsum_l1 += __shfl_xor_sync(0xffffffffu, gsum_l1, off, 8);
-            if ((tid & 7) == 0) s_grp_l1[idx >> 3] = gsum_l1;
+                gsum_s += __shfl_xor_sync(0xffffffffu, gsum_s, off, 8);
+            }
+            if ((tid & 7) == 0) {
+                s_grp_l1[idx >> 3]  = gsum_l1;
+                s_grp_sum[idx >> 3] = gsum_s;
+            }
         }
     }
 #pragma unroll
@@ -404,8 +419,21 @@ __global__ __launch_bounds__(128, 8) void q4_volta_qpn_gemv_t1_kernel(
     const int g0         = warp * base_g + (warp < rem_g ? warp : rem_g);
     const int gend       = g0 + base_g + (warp < rem_g ? 1 : 0);
 
+    const int base_tile0 = static_cast<int>(blockIdx.x) * RowTiles;
+    uint4 cur_cw0{}, cur_cw1{};
+    std::uint16_t cur_sc = 0u;
+    if (base_tile0 * 32 < rows && g0 < gend) {
+        const auto* c_init = reinterpret_cast<const uint4*>(codes) +
+                             static_cast<std::int64_t>(base_tile0) * k_groups * 64 + lane;
+        const std::uint16_t* s_init =
+            scales + static_cast<std::int64_t>(base_tile0) * k_groups * 32 + lane;
+        cur_cw0 = __ldcs(c_init + static_cast<std::int64_t>(g0) * 64);
+        cur_cw1 = __ldcs(c_init + static_cast<std::int64_t>(g0) * 64 + 32);
+        cur_sc  = __ldcs(s_init + static_cast<std::int64_t>(g0) * 32);
+    }
+
     for (int rt = 0; rt < RowTiles; ++rt) {
-        const int tile_idx = static_cast<int>(blockIdx.x) * RowTiles + rt;
+        const int tile_idx = base_tile0 + rt;
         const int row0     = tile_idx * 32;
         if (row0 >= rows) break;
 
@@ -417,29 +445,33 @@ __global__ __launch_bounds__(128, 8) void q4_volta_qpn_gemv_t1_kernel(
         float acc       = 0.0f;
         float err_acc   = 0.0f;
         unsigned max_sc = 0u;
-        int g           = g0;
-        for (; g + 2 <= gend; g += 2) {
-            const uint4 cw0_a        = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64);
-            const uint4 cw1_a        = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64 + 32);
-            const std::uint16_t sc_a = __ldcs(scales_pre + static_cast<std::int64_t>(g) * 32);
-            const uint4 cw0_b        = __ldcs(codes_pre + static_cast<std::int64_t>(g + 1) * 64);
-            const uint4 cw1_b        = __ldcs(codes_pre + static_cast<std::int64_t>(g + 1) * 64 + 32);
-            const std::uint16_t sc_b = __ldcs(scales_pre + static_cast<std::int64_t>(g + 1) * 32);
-            max_sc = max(max_sc, max(static_cast<unsigned>(sc_a) & 0x7fffu,
-                                     static_cast<unsigned>(sc_b) & 0x7fffu));
+        for (int g = g0; g < gend; ++g) {
+            uint4 nxt_cw0{}, nxt_cw1{};
+            std::uint16_t nxt_sc = 0u;
+            if (g + 1 < gend) {
+                nxt_cw0 = __ldcs(codes_pre + static_cast<std::int64_t>(g + 1) * 64);
+                nxt_cw1 = __ldcs(codes_pre + static_cast<std::int64_t>(g + 1) * 64 + 32);
+                nxt_sc  = __ldcs(scales_pre + static_cast<std::int64_t>(g + 1) * 32);
+            } else if (rt + 1 < RowTiles && (row0 + 32) < rows) {
+                // Prefetch next RowTile's first group BEFORE the epilogue barriers so HBM2
+                // latency hides the two __syncthreads() and warp-0 FP64 error-bound check.
+                const auto* c_nxt =
+                    codes_pre + static_cast<std::int64_t>(k_groups) * 64 +
+                    static_cast<std::int64_t>(g0) * 64;
+                const std::uint16_t* s_nxt =
+                    scales_pre + static_cast<std::int64_t>(k_groups) * 32 +
+                    static_cast<std::int64_t>(g0) * 32;
+                nxt_cw0 = __ldcs(c_nxt);
+                nxt_cw1 = __ldcs(c_nxt + 32);
+                nxt_sc  = __ldcs(s_nxt);
+            }
+            max_sc = max(max_sc, static_cast<unsigned>(cur_sc) & 0x7fffu);
             acc    = q4_group_gemv_exact_scale<CacheX>(
-                cw0_a, cw1_a, sc_a, x, s_x4, g, acc, CacheX ? s_grp_l1[g] : 0.0f, outer_k, err_acc);
-            acc    = q4_group_gemv_exact_scale<CacheX>(cw0_b, cw1_b, sc_b, x, s_x4, g + 1, acc,
-                                                       CacheX ? s_grp_l1[g + 1] : 0.0f, outer_k,
-                                                       err_acc);
-        }
-        for (; g < gend; ++g) {
-            const uint4 cw0         = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64);
-            const uint4 cw1         = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64 + 32);
-            const std::uint16_t sc0 = __ldcs(scales_pre + static_cast<std::int64_t>(g) * 32);
-            max_sc                  = max(max_sc, static_cast<unsigned>(sc0) & 0x7fffu);
-            acc                     = q4_group_gemv_exact_scale<CacheX>(
-                cw0, cw1, sc0, x, s_x4, g, acc, CacheX ? s_grp_l1[g] : 0.0f, outer_k, err_acc);
+                cur_cw0, cur_cw1, cur_sc, x, s_x4, g, acc, CacheX ? s_grp_l1[g] : 0.0f,
+                CacheX ? s_grp_sum[g] : 0.0f, outer_k, err_acc);
+            cur_cw0 = nxt_cw0;
+            cur_cw1 = nxt_cw1;
+            cur_sc  = nxt_sc;
         }
 
         cs[warp][wrow] = acc;
@@ -505,7 +537,7 @@ __global__ __launch_bounds__(128, 8) void q4_volta_qpn_gemv_t1_kernel(
                 live && (any_sc_fb || tok_fb || !isfinite(val) || !isfinite(err_bound) ||
                          (may_flip &&
                           (tile_exceeded || (row_post_e > 0.0075 * double(tile_max_y)))));
-            cs[0][lane]    = val;
+            if (live && !need_fb) out[row] = common::bf16_rn(val);
             s_row_fb[lane] = need_fb ? 1u : 0u;
             any_fb         = __any_sync(0xffffffffu, need_fb) != 0;
         }
@@ -519,12 +551,10 @@ __global__ __launch_bounds__(128, 8) void q4_volta_qpn_gemv_t1_kernel(
                     scales + static_cast<std::int64_t>(tile_idx) * k_groups * 32 + src_lane;
                 const float exact_val = q4_warp_exact_dot_prepacked(
                     x, c_tile, s_tile, k_groups, lane, s_exact[warp], s_exact[warp] + 20);
-                if (lane == 0) cs[0][local] = exact_val;
+                if (lane == 0) out[row0 + local] = common::bf16_rn(exact_val);
             }
             __syncthreads();
         }
-        if (warp == 0 && row0 + lane < rows) out[row0 + lane] = common::bf16_rn(cs[0][lane]);
-        if (rt + 1 < RowTiles) __syncthreads();
     }
 }
 

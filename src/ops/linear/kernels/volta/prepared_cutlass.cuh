@@ -515,7 +515,8 @@ inline bool volta_cublas_prepare_impl(cudaStream_t stream) {
 }
 
 inline bool volta_cublas_gemm_tn_impl(const half* a, const half* b, void* c, cudaDataType_t c_type,
-                                      int m, int n, int k, float alpha, cudaStream_t stream) {
+                                      int m, int n, int k, float alpha, cudaStream_t stream,
+                                      void* ws = nullptr, std::size_t ws_bytes = 0) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone)
         return false;
@@ -527,11 +528,26 @@ inline bool volta_cublas_gemm_tn_impl(const half* a, const half* b, void* c, cud
     std::lock_guard<std::mutex> lock(slot.mu);
     if (!volta_ensure_cublas_locked(slot, stream)) return false;
 
-    const float zero  = 0.0f;
-    const cublasGemmAlgo_t algo =
-        (c_type == CUDA_R_32F && m == 12288 && n == 2048 && k == 2048)
-            ? CUBLAS_GEMM_ALGO13_TENSOR_OP
-            : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    const bool has_ws =
+        (ws != nullptr && ws_bytes > 0 &&
+         cublasSetWorkspace(slot.handle, ws, ws_bytes) == CUBLAS_STATUS_SUCCESS);
+    struct WsResetGuard {
+        cublasHandle_t handle;
+        bool active;
+        ~WsResetGuard() noexcept {
+            if (active && handle) (void)cublasSetWorkspace(handle, nullptr, 0);
+        }
+    } ws_guard{slot.handle, has_ws};
+
+    const float zero      = 0.0f;
+    cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+    if (!has_ws && c_type == CUDA_R_32F) {
+        if (m == 2048 && k == 512 && (n >= 2048 || n <= 1280)) {
+            algo = CUBLAS_GEMM_ALGO3_TENSOR_OP;
+        } else if (m == 1024 && k == 2048 && (n > 2560 || (n >= 768 && n <= 1280))) {
+            algo = CUBLAS_GEMM_ALGO3_TENSOR_OP;
+        }
+    }
     cublasStatus_t st = cublasGemmEx(slot.handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, a,
                                      CUDA_R_16F, k, b, CUDA_R_16F, k, &zero, c, c_type, m,
                                      CUBLAS_COMPUTE_32F, algo);

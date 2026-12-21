@@ -141,36 +141,43 @@ __global__ __launch_bounds__(kWarps * 32, 5) void volta_gdn_qpn_conv_control_ker
         constexpr int kChunks        = kInputRows / 16; // 128
         constexpr int kChunksPerWarp = kChunks / kWarps; // 32
         const int begin              = warp * kChunksPerWarp;
-        const int end                = begin + kChunksPerWarp;
         const std::int64_t tile_base = volta_qpn_tile_base(weight_row, kInputRows);
 
-        constexpr int kBatch = 4;
         const auto* cp =
             reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
         unsigned weight_nan = 0u;
-        for (int cb = begin; cb < end; cb += kBatch) {
-            uint4 cw[kBatch];
-#pragma unroll
-            for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
-#pragma unroll
-            for (int u = 0; u < kBatch; ++u) {
-                half2 b[8];
-                volta_decode_fp8_u4_track_nan(cw[u], b, weight_nan);
-                const auto* bv = reinterpret_cast<const unsigned*>(b);
-                uint4 raw[2]{};
-                if (r < Tokens) {
-                    const auto* source = x + std::int64_t(r) * kInputRows + (cb + u) * 16;
-                    raw[0]             = gdn_bf16_u4_to_fp16_u4_scaled64(
-                        __ldg(reinterpret_cast<const uint4*>(source)), tok_bad, tok_max);
-                    raw[1] = gdn_bf16_u4_to_fp16_u4_scaled64(
-                        __ldg(reinterpret_cast<const uint4*>(source + 8)), tok_bad, tok_max);
-                }
-                const auto* av = reinterpret_cast<const unsigned*>(raw);
-#pragma unroll
-                for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
+
+        auto consume_chunk = [&](int g, const uint4& cw) {
+            half2 b[8];
+            volta_decode_fp8_u4_track_nan(cw, b, weight_nan);
+            const auto* bv = reinterpret_cast<const unsigned*>(b);
+            uint4 raw[2]{};
+            if (r < Tokens) {
+                const auto* source = x + std::int64_t(r) * kInputRows + g * 16;
+                raw[0]             = gdn_bf16_u4_to_fp16_u4_scaled64(
+                    __ldg(reinterpret_cast<const uint4*>(source)), tok_bad, tok_max);
+                raw[1] = gdn_bf16_u4_to_fp16_u4_scaled64(
+                    __ldg(reinterpret_cast<const uint4*>(source + 8)), tok_bad, tok_max);
             }
-            cp += kBatch * 32;
+            const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+            for (int j = 0; j < 8; j += 2) volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]);
+        };
+
+        uint4 cur0 = __ldcs(cp);
+        uint4 cur1 = __ldcs(cp + 32);
+        cp += 64;
+        for (int u = 0; u < kChunksPerWarp - 2; u += 2) {
+            const uint4 nxt0 = __ldcs(cp);
+            const uint4 nxt1 = __ldcs(cp + 32);
+            cp += 64;
+            consume_chunk(begin + u, cur0);
+            consume_chunk(begin + u + 1, cur1);
+            cur0 = nxt0;
+            cur1 = nxt1;
         }
+        consume_chunk(begin + kChunksPerWarp - 2, cur0);
+        consume_chunk(begin + kChunksPerWarp - 1, cur1);
         volta_qpn_propagate_fp8_nan_1(weight_nan, lane, qp, c);
 
 #pragma unroll
@@ -343,14 +350,19 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
         const int end                = begin + kChunksPerWarp;
         const std::int64_t tile_base = volta_qpn_tile_base(weight_row, kInputRows);
 
-        constexpr int kBatch = (Tiles == 4) ? 2 : 4;
+        constexpr int kBatch = 2;
         const auto* cp =
             reinterpret_cast<const uint4*>(p.codes) + tile_base + std::int64_t(begin) * 32;
         unsigned weight_nan = 0u;
+        uint4 cur0          = __ldcs(cp);
+        uint4 cur1          = __ldcs(cp + 32);
         for (int cb = begin; cb < end; cb += kBatch) {
-            uint4 cw[kBatch];
-#pragma unroll
-            for (int u = 0; u < kBatch; ++u) cw[u] = __ldcs(cp + u * 32);
+            uint4 nxt0{}, nxt1{};
+            if (cb + kBatch < end) {
+                nxt0 = __ldcs(cp + 2 * 32);
+                nxt1 = __ldcs(cp + 3 * 32);
+            }
+            const uint4 cw[kBatch]{cur0, cur1};
 #pragma unroll
             for (int u = 0; u < kBatch; ++u) {
                 half2 b[8];
@@ -375,6 +387,8 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
                         volta_qpn_mma(c[ti], av[j], av[j + 1], bv[j], bv[j + 1]);
                 }
             }
+            cur0 = nxt0;
+            cur1 = nxt1;
             cp += kBatch * 32;
         }
         volta_qpn_propagate_fp8_nan<Tiles>(weight_nan, lane, qp, c);
