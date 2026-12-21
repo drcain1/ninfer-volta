@@ -756,21 +756,31 @@ void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue e
         CUDA_CHECK(cudaGetLastError());
     };
 
-    // For K >= 256 (aligned), run a single-launch 2-level Volta HMMA.884 GEMM accumulating
-    // 4 consecutive BK=32 tiles (32 HMMA.884 RZ steps, <= 64u) into FP32 outer registers.
-    // Eliminates multi-launch K-chunked cuBLAS overhead while keeping k_err_coeff tight
-    // (~4.94e-6 for K=2048, ~5.90e-6 for K=4096, eager and CUDA-graph captured identically).
+    // For K >= 256 (aligned), run a single-launch 2-level Volta HMMA.884 GEMM:
+    // - Long-K narrow projections (n <= 2048 && k >= 4096, e.g. GDN out_proj 2048x4096 and QSA
+    //   o_proj 2048x5120) use Fp64OuterSteps=4 (k=16 -> 32*6.02e-8 = 1.9264e-6, REG:168 3 CTAs/SM)
+    //   to eliminate outer FP32 RN accumulation slack and prevent finish fallback spikes.
+    // - All other aligned shapes use FlushTiles=1 (BK=32, 8 HMMA steps -> (64 + ceil(K/32))*6.02e-8).
     if (p.k >= 256 && (p.k & 7) == 0 && (p.rows & 3) == 0) {
+        if (p.rows <= 2048 && p.k >= 4096 && p.k <= 16384) {
+            launch_volta_2level_fp64_outer_k16_gemm_f32(prepared.values, weight, values, p.tokens,
+                                                        p.rows, p.k, stream);
+            finish_slice(values, 0, p.tokens,
+                         static_cast<float>(volta_2level_fp64_outer_k16_err_coeff()));
+            return;
+        }
         launch_volta_2level_gemm_f32(prepared.values, weight, values, p.tokens, p.rows, p.k,
                                      stream);
-        finish_slice(values, 0, p.tokens, volta_2level_flush4_err_coeff(p.k));
+        finish_slice(values, 0, p.tokens,
+                     static_cast<float>(volta_2level_flush1_err_coeff(p.k)));
         return;
     }
 
     if (p.k >= 512) {
-        const int k_chunk       = 256;
-        const int s_cnt         = (p.k + k_chunk - 1) / k_chunk;
-        const float k_err_coeff = static_cast<float>(2 * (k_chunk >> 2) + 2 + s_cnt) * 6.02e-8f;
+        const int k_chunk = 256;
+        const int s_cnt   = (p.k + k_chunk - 1) / k_chunk;
+        const float k_err_coeff =
+            static_cast<float>(volta_hmma_chain_err_coeff((k_chunk + 3) / 4, s_cnt, 2));
         for (int s = 0; s < s_cnt; ++s) {
             const int k0 = s * k_chunk;
             const int kc = std::min(k_chunk, p.k - k0);
@@ -782,7 +792,8 @@ void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue e
     }
 
     run_gemm_slice(weight, prepared.values, values, p.tokens, p.k, p.k, 0.0f);
-    const float k_err_coeff = static_cast<float>(2 * (p.k >> 2) + 2) * 6.02e-8f;
+    const float k_err_coeff =
+        static_cast<float>(volta_hmma_chain_err_coeff((p.k + 3) / 4, 2, 2));
     finish_slice(values, 0, p.tokens, k_err_coeff);
 }
 

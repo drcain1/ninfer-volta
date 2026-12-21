@@ -65,6 +65,37 @@ inline std::size_t volta_linear_capacity(int n, int k, int tokens) {
     return peak;
 }
 
+// Alignment-aware Volta sm_70 HMMA.884 error coefficient for `steps` consecutive k=4 instructions
+// starting from 0.0f: Volta aligns the 5-term adder to 24 bits (n_eab = 0, RZ truncation per
+// product; Khattak & Mikaitis 2025 §4.1.1, hardware-verified on V100), so step 0 loses <= 6u and
+// each subsequent step loses <= 8u (total inner <= (8*steps - 2)*u * sum|p|, plus extra FP32 RN
+// outer adds and safety_u margin; 6.02e-8 gives +1% over u = 2^-24 = 5.9604645e-8).
+inline constexpr double volta_hmma_chain_err_coeff(int steps, int extra_rn_adds = 0,
+                                                   int safety_u = 2) {
+    const int align_u = (steps > 0) ? (8 * steps - 2) : 0;
+    return static_cast<double>(align_u + extra_rn_adds + safety_u) * 6.02e-8;
+}
+
+// Canonical error coefficients for volta_2level_fp64_outer_*_gemm_f32:
+// - k4rn2 (k=4 HMMA.884 from 0.0f => <= 6u alignment+RZ, paired via 1 IEEE FP32 RN FADD => <= 1u,
+//   folded into FP64 outer every k=8 => <= 2.3e-13 for K <= 16384): (6 + 1 + 1 safety) * 6.02e-8 = 4.816e-7.
+// - k16 (4 chained HMMA.884 steps from 0.0f => <= 30u alignment+RZ, folded into FP64 outer every
+//   k=16 => <= 1.2e-13 for K <= 16384): (30 + 2 safety) * 6.02e-8 = 1.9264e-6.
+inline constexpr double volta_2level_fp64_outer_k4rn2_err_coeff() {
+    return volta_hmma_chain_err_coeff(1, 1, 1);
+}
+
+inline constexpr double volta_2level_fp64_outer_k16_err_coeff() {
+    return volta_hmma_chain_err_coeff(4, 0, 2);
+}
+
+// Single canonical error coefficient for volta_2level_gemm_f32 (FlushTiles = 1 => BK_inner = 32 =
+// 8 HMMA.884 steps => 62u alignment + ceil(K/32) FP32 RN outer adds + 2u safety).
+inline constexpr double volta_2level_flush1_err_coeff(int k) {
+    const int outer_adds = (k + 31) / 32;
+    return volta_hmma_chain_err_coeff(8, outer_adds, 2);
+}
+
 void volta_linear_projection(const Tensor&, const Weight&, std::span<const Tensor>,
                              VoltaLinearScratch, cudaStream_t);
 void volta_linear_add(const Tensor&, const Weight&, Tensor&, VoltaLinearScratch, cudaStream_t);

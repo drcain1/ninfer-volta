@@ -8,6 +8,7 @@
 #include "ops/common/numeric/convert.cuh"
 #include "ops/common/numeric/math.cuh"
 #include "ops/common/quant/fp8.cuh"
+#include "ops/linear/kernels/volta/prepared.h"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -22,12 +23,10 @@
 
 namespace ninfer::ops::detail {
 bool volta_cublas_prepare(cudaStream_t stream);
-bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
-                          int n, int k, float alpha, cudaStream_t stream);
-bool volta_cublas_gemm_tn_beta(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
-                               int n, int k, float alpha, float beta, cudaStream_t stream);
-void volta_2level_fp64_outer_gemm_f32(const half* x_ptr, const half* w_ptr, float* dst, int m,
-                                      int n, int k, cudaStream_t stream);
+void volta_2level_gemm_f32_alpha(const half* x_ptr, const half* w_ptr, float* dst, int m, int n,
+                                 int k, float alpha, cudaStream_t stream);
+void volta_2level_fp64_outer_k4rn2_gemm_f32(const half* x_ptr, const half* w_ptr, float* dst, int m,
+                                            int n, int k, cudaStream_t stream);
 } // namespace ninfer::ops::detail
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
@@ -38,6 +37,14 @@ constexpr int kStreams = hc::kStreams; // 4
 constexpr int kTotal   = kWidth * kStreams; // 8192
 constexpr int kRank    = 256;
 constexpr int kPartStride = kRank + kStreams; // 260 floats per stream (M <= 2)
+constexpr double kErrUpSmall =
+    ninfer::ops::detail::volta_hmma_chain_err_coeff(8, 6, 2); // 70 * 6.02e-8 = 4.214e-6
+constexpr double kErrUpPrefill =
+    ninfer::ops::detail::volta_hmma_chain_err_coeff(8, 12, 2); // 76 * 6.02e-8 = 4.5752e-6
+constexpr double kErrDnK4Rn2 =
+    ninfer::ops::detail::volta_2level_fp64_outer_k4rn2_err_coeff(); // 8 * 6.02e-8 = 4.816e-7
+constexpr double kErrUp512 =
+    ninfer::ops::detail::volta_2level_flush1_err_coeff(2 * kRank); // 80 * 6.02e-8 = 4.816e-6
 constexpr int kFusedGemvMaxM        = 2;
 constexpr int kFusedHmmaMaxM        = 16;
 constexpr int kFusedHmmaBatchedMaxM = 16;   // fused HMMA only for decode/spec (M <= 16)
@@ -1840,11 +1847,9 @@ __global__ __launch_bounds__(256, 2) void hc_down_reduce_v100_kernel(
             tot_post_dq += s_post_dsq2[w];
             post_nf |= s_nf2[w];
         }
-        // Exact 2-level Volta HMMA.884 RZ step bound (<= 2u/step, 8 steps/chunk = 16u) directly on
-        // ur_f = |u_hi| + |u_lo|/2048 (no sqrt(2) needed):
-        // hc_up_hmma_small (M<=16): (16u + 4u + 2u + 2u) = 24u * 6.02e-8 < 1.50e-6;
-        // hc_up_prefill (M>16):     (16u + 12u + 2u)     = 30u * 6.02e-8 < 1.85e-6.
-        const double gamma_up = (count <= kFusedHmmaMaxM) ? 1.50e-6 : 1.85e-6;
+        // Alignment-aware 2-level Volta HMMA.884 bound (8 steps/chunk => <= 62u alignment+RZ)
+        // directly on ur_f = |u_hi| + |u_lo|/2048.
+        const double gamma_up = (count <= kFusedHmmaMaxM) ? kErrUpSmall : kErrUpPrefill;
         const double eb =
             1.002 * (sqrt(tot_eu) + gamma_up * sqrt(tot_ur)) * static_cast<double>(u_inv);
         const double dn_eb_d = (post_nf != 0u) ? double(CUDART_INF_F) : (1.002 * sqrt(tot_post_dq));
@@ -3436,14 +3441,6 @@ inline bool hc_cublas_can_launch(cudaStream_t stream) {
     return ninfer::ops::detail::volta_cublas_prepare(stream);
 }
 
-inline void hc_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
-                              int n, int k, float alpha, cudaStream_t stream, float beta = 0.0f) {
-    if (!ninfer::ops::detail::volta_cublas_gemm_tn_beta(a, b, c, c_type, m, n, k, alpha, beta,
-                                                        stream)) {
-        throw std::runtime_error("HC cuBLAS GEMM failed to launch");
-    }
-}
-
 // Decode W_up [8192, 256] from FP8 E4M3 -> 2^-8 scaled FP16 (when WriteFp16=true),
 // compute per-row L2 norm ||W_up_fp16[d, :]||_2 (when WriteFp16=true), and global scalar max
 // max_d ||W_up_real[d, :]||_2 for sound Cauchy-Schwarz gate & up-projection bounds.
@@ -3877,7 +3874,7 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
     const int g_tok = tok_offset + tok;
     const int row   = int(threadIdx.x); // 0..255
 
-    constexpr double kErrDn   = 8.2 * 6.02e-8; // k=16 (4 HMMA.884 RZ steps) + FP64 outer sum (4.9364e-7)
+    constexpr double kErrDn = kErrDnK4Rn2;
     const __nv_bfloat16 dn_sc = dn_scales[row];
     const double zinv_d       = static_cast<double>(z_inv[tok]);
     const double acc_d        = static_cast<double>(down_f32[std::int64_t(tok) * kRank + row]) * zinv_d;
@@ -4057,9 +4054,9 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
             tot_post_dq += s_dsq[w];
             post_nf |= s_nf[w];
         }
-        // Single fused K=512 (128 HMMA.884 RZ steps) GEMM: <= (2*128 + 2)*6.02e-8 = 1.553e-5 -> 1.56e-5.
+        // Single fused K=512 (128 HMMA.884 steps) GEMM alignment-aware bound (kErrUp512).
         const double eb =
-            1.002 * (sqrt(tot_eu) + 1.56e-5 * sqrt(tot_ur)) * static_cast<double>(u_inv);
+            1.002 * (sqrt(tot_eu) + kErrUp512 * sqrt(tot_ur)) * static_cast<double>(u_inv);
         const double dn_eb_d = (post_nf != 0u) ? double(CUDART_INF_F) : (1.002 * sqrt(tot_post_dq));
         if (!isfinite(eb) || (eb > 0.0 && eb < 1.0e-35)) u_fb = true;
         u_inv_out[tok]   = u_fb ? 0.0f : u_inv;
@@ -4606,8 +4603,8 @@ void launch_prefill_cublas_v100(Weights w, hc::Operands o, const __nv_bfloat16* 
         }
         CUDA_CHECK(cudaGetLastError());
 
-        ninfer::ops::detail::volta_2level_fp64_outer_gemm_f32(c.z_fp16, pw.w_dn_fp16, c.down_f32, n,
-                                                              kRank, kTotal, stream);
+        ninfer::ops::detail::volta_2level_fp64_outer_k4rn2_gemm_f32(
+            c.z_fp16, pw.w_dn_fp16, c.down_f32, n, kRank, kTotal, stream);
 
         hc_gates_prefill_v100_kernel<Combine><<<n, 256, 0, stream>>>(
             c.down_f32, pw.w_dn_l2, c.z_l2, pw.max_w_up_l2, c.z_inv, c.z_fb, c.z_err_l1, z_base,
@@ -4615,9 +4612,11 @@ void launch_prefill_cublas_v100(Weights w, hc::Operands o, const __nv_bfloat16* 
             c.u_eb, c.u_dn_eb, offset);
         CUDA_CHECK(cudaGetLastError());
 
-        // Single fused K=512 GEMM: (1/16384) * (W_hi * u_hi + W_lo * u_lo) = W_fp16 * (u_hi + u_lo/2048).
-        hc_cublas_gemm_tn(pw.w_up_fp16, c.u_2x_fp16, c.up_f32, CUDA_R_32F, kTotal, n, kRank * 2,
-                          1.0f / 16384.0f, stream, 0.0f);
+        // Single fused K=512 2-level FlushTiles=1 HMMA GEMM (<= 80*6.02e-8 = 4.816e-6 alignment-aware):
+        // (1/16384) * (W_hi * u_hi + W_lo * u_lo) = W_fp16 * (u_hi + u_lo/2048).
+        ninfer::ops::detail::volta_2level_gemm_f32_alpha(c.u_2x_fp16, pw.w_up_fp16, c.up_f32, n,
+                                                         kTotal, kRank * 2, 1.0f / 16384.0f,
+                                                         stream);
 
         const dim3 col_grid(1u, static_cast<unsigned>(common::div_up(n, 2)));
         hc_collapse_prefill_v100_kernel<Combine><<<col_grid, 256, 0, stream>>>(

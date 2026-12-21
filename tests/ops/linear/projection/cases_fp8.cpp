@@ -1158,6 +1158,90 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                 }
             }
 
+            // Turn 18 P1 #1 Counterexample B: HMMA.884 128-element inner alignment truncation
+            // crossing BF16 overflow midpoint (2048x4096, T={48,128} eager & captured,
+            // x[0]=2 w[0]=1, x[1..127]=255*2^-21 w[1..127]=2^-9, x[128]=-1/16 w[128]=1/16,
+            // x[129]=-1/256 w[129]=1/256, row_scale=2^127 -> exact 0x7f80, NOT 0x7f7f).
+            {
+                constexpr int BN = 2048;
+                constexpr int BK = 4096;
+                auto bpacked     = ninfer::test::quantized_weight::make_patterned_weight(
+                    QType::FP8_E4M3FN_ROW_BF16, BN, BK, 9629U);
+                std::fill(bpacked.payload.begin(),
+                          bpacked.payload.begin() + std::size_t(BN) * BK, std::uint8_t(0));
+                for (int r = 0; r < BN; ++r) {
+                    bpacked.payload[std::size_t(r) * BK + 0] = 0x38u; // 1.0
+                    for (int j = 1; j <= 127; ++j)
+                        bpacked.payload[std::size_t(r) * BK + j] = 0x01u; // 2^-9
+                    bpacked.payload[std::size_t(r) * BK + 128] = 0x18u;   // 1/16
+                    bpacked.payload[std::size_t(r) * BK + 129] = 0x02u;   // 1/256
+                    ninfer::test::quantized_weight::detail::store_u16_le(
+                        bpacked.payload, bpacked.scale_plane_offset + 2 * r,
+                        ninfer::test::f32_to_bf16(std::ldexp(1.0F, 127)));
+                }
+                auto& env       = ninfer::test::cuda_environment();
+                const auto exec = env.context.execution_view();
+                DeviceBuffer bdw(env.context.device(), bpacked.payload.size());
+                bdw.copy_from_host(bpacked.payload.data(), bpacked.payload.size());
+                Weight bw = bpacked.device_weight(bdw.span());
+                ops::volta_prepack_fp8_qpn(bw, exec);
+                ninfer::test::cuda_synchronize(exec.stream());
+
+                const float small_x = 255.0F * std::ldexp(1.0F, -21);
+                for (int BT : {48, 128}) {
+                    std::vector<std::uint16_t> bhx(std::size_t(BT) * BK, 0);
+                    for (int t = 0; t < BT; ++t) {
+                        const std::size_t base = std::size_t(t) * BK;
+                        bhx[base + 0]          = ninfer::test::f32_to_bf16(2.0F);
+                        for (int j = 1; j <= 127; ++j)
+                            bhx[base + j] = ninfer::test::f32_to_bf16(small_x);
+                        bhx[base + 128] = ninfer::test::f32_to_bf16(-1.0F / 16.0F);
+                        bhx[base + 129] = ninfer::test::f32_to_bf16(-1.0F / 256.0F);
+                    }
+                    const std::size_t bws = ops::linear_workspace_capacity_bytes(
+                        QType::FP8_E4M3FN_ROW_BF16, BN, BK, ops::LinearPolicy::A16Only, BT, BT);
+                    DeviceBuffer bdx(env.context.device(), bhx.size() * 2);
+                    DeviceBuffer bdout(env.context.device(), std::size_t(BN) * BT * 2);
+                    DeviceBuffer bdws(env.context.device(), std::max<std::size_t>(256, bws));
+                    bdx.copy_from_host(bhx.data(), bdx.size());
+                    Tensor btx(bdx.span(), DType::BF16, {BK, BT});
+                    Tensor btout(bdout.span(), DType::BF16, {BN, BT});
+                    for (int mode = 0; mode < 2; ++mode) {
+                        const bool captured = (mode == 1);
+                        MemoryArena barena(bdws.span());
+                        if (!captured) {
+                            ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);
+                        } else {
+                            cudaGraph_t graph        = nullptr;
+                            cudaGraphExec_t graph_ex = nullptr;
+                            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(),
+                                                              cudaStreamCaptureModeThreadLocal));
+                            ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);
+                            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+                            CUDA_CHECK(cudaGraphInstantiate(&graph_ex, graph, nullptr, nullptr, 0));
+                            CUDA_CHECK(cudaGraphLaunch(graph_ex, exec.stream()));
+                            ninfer::test::cuda_synchronize(exec.stream());
+                            CUDA_CHECK(cudaGraphExecDestroy(graph_ex));
+                            CUDA_CHECK(cudaGraphDestroy(graph));
+                        }
+                        ninfer::test::cuda_synchronize(exec.stream());
+                        std::vector<std::uint16_t> bgot(std::size_t(BN) * BT);
+                        CUDA_CHECK(cudaMemcpy(bgot.data(), bdout.data(), bdout.size(),
+                                              cudaMemcpyDeviceToHost));
+                        for (int idx = 0; idx < BN * BT; ++idx) {
+                            if (bgot[idx] != 0x7f80u) {
+                                std::cerr << "volta turn18-P1#1 ovf-midpoint-alignment T=" << BT
+                                          << " captured=" << captured << " idx=" << idx
+                                          << " got=0x" << std::hex << bgot[idx]
+                                          << " expected=0x7f80" << std::dec << '\n';
+                                ++failures;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             constexpr int N = 16384;
             constexpr int K = 5120;
             auto packed = ninfer::test::quantized_weight::make_patterned_weight(

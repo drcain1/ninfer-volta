@@ -938,6 +938,228 @@ void add_combine_mix_cases(OpSuite& suite) {
                     }
                 }
             }
+
+            // Turn 18 P1 #2 (fused CombineNorm) & P2 #4 (partial second prefill chunk M=4097,4099):
+            // Construct bit-exact z via h[s,1024]=h[s,1025]=32 (weight=-1 -> z=0) so inv~=1 and
+            // BF16 normalized z matches the standalone HMMA.884 alignment counterexample exactly.
+            {
+                mix::fp8::Weights w18(mix::fp8::Pattern::Zero, 2048, 256);
+                for (int r = 0; r < 256; ++r) {
+                    quantized_weight::detail::store_u16_le(
+                        w18.down.payload, w18.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                }
+                for (int r = 0; r < 8192; ++r) {
+                    quantized_weight::detail::store_u16_le(
+                        w18.up.payload, w18.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+                }
+                w18.down.payload[0] = 0x38u; // 1.0
+                for (int j = 1; j <= 15; ++j) w18.down.payload[j] = 0x01u; // 2^-9
+                w18.down.payload[16]   = 0x08u; // 1/64
+                w18.down.payload[2048] = 0x38u; // 1.0 at stream 1 feature 0
+                quantized_weight::detail::store_u16_le(
+                    w18.down.payload, w18.down.scale_plane_offset + 0,
+                    f32_to_bf16(std::ldexp(1.F, 19)));
+                w18.up.payload[0] = 0x38u; // 1.0
+                quantized_weight::detail::store_u16_le(
+                    w18.up.payload, w18.up.scale_plane_offset + 0, f32_to_bf16(1.F / 32.F));
+                std::fill(w18.inject.bits.begin(), w18.inject.bits.end(), f32_to_bf16(0.F));
+                w18.dd.copy_from_host(w18.down.payload.data(), w18.dd.bytes());
+                w18.du.copy_from_host(w18.up.payload.data(), w18.du.bytes());
+                w18.dj.copy_from_host(w18.inject.bits.data(), w18.dj.bytes());
+
+                const float small_z = 255.F * std::ldexp(1.F, -22);
+                const float med_z   = 188.F * std::ldexp(1.F, -14);
+                const double dot =
+                    (1.0 + 15.0 * double(small_z) * std::ldexp(1.0, -9) +
+                     double(med_z) * (1.0 / 64.0) - 1.0) *
+                    0.25 * std::ldexp(1.0, 19);
+                const double u0 = dot / (1.0 + std::exp(-dot));
+                const double p0 = 1.0 / (1.0 + std::exp(-(u0 * (1.0 / 32.0))));
+                std::vector<double> ref_col(2048, 0.0);
+                ref_col[0] = 0.25 * (p0 * 1.0 + 0.5 * (-1.0));
+                for (int j = 1; j <= 15; ++j) ref_col[j] = 0.25 * 0.5 * double(small_z);
+
+                const double b_dot = 2.0 * 0.25 * std::ldexp(1.0, 19);
+                const double b_u0  = b_dot / (1.0 + std::exp(-b_dot));
+                const double b_p0  = 1.0 / (1.0 + std::exp(-(b_u0 * (1.0 / 32.0))));
+                std::vector<double> benign_ref(2048, 0.0);
+                benign_ref[0] = 0.25 * (b_p0 * 2.0);
+
+                for (int m : {1, 2, 4, 16, 33, 1025}) {
+                    hc::Fixture n(Form::CombineNorm, m, false, 2048);
+                    n.epsilon = 1e-5F;
+                    std::fill(n.h.begin(), n.h.end(), 0.F);
+                    std::fill(n.block.begin(), n.block.end(), 0.F);
+                    std::fill(n.injection.begin(), n.injection.end(), 1.F);
+                    std::fill(n.weight.begin(), n.weight.end(), 0.F);
+                    for (int s = 0; s < 4; ++s) {
+                        n.weight[std::size_t(s) * 2048 + 1024] = -1.F;
+                        n.weight[std::size_t(s) * 2048 + 1025] = -1.F;
+                    }
+                    for (int c = 0; c < m; ++c) {
+                        const std::size_t base  = std::size_t(c) * 4 * 2048;
+                        n.h[base + 1024]        = 32.F;
+                        n.h[base + 1025]        = 32.F;
+                        n.h[base + 2048 + 1024] = 32.F;
+                        n.h[base + 2048 + 1025] = 32.F;
+                        n.h[base + 0]           = 1.F;
+                        for (int j = 1; j <= 15; ++j) n.h[base + j] = small_z;
+                        n.h[base + 16]        = med_z;
+                        n.h[base + 2048 + 0]  = -1.F;
+                        n.h[base + 2048 + 16] = -med_z;
+                    }
+                    n.upload(e.stream());
+
+                    mix::fp8::Fixture v(w18, m, false, A16Only);
+                    const auto cap =
+                        ops::hc_combine_norm_mix_workspace_capacity_bytes(w18.bound, m, m);
+                    GuardedDeviceBuffer storage(std::max<std::size_t>(256, cap));
+                    MemoryArena arena(storage.span());
+                    ops::hc_combine_norm_mix(n.th, n.tb, n.tj, n.tw, n.epsilon, w18.bound, arena,
+                                             n.tr, v.x, v.j, e);
+                    cuda_synchronize(e.stream());
+
+                    const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                    for (int c = 0; c < m; ++c) {
+                        const auto col = std::span(ax).subspan(std::size_t(c) * 2048, 2048);
+                        if (verify_reduction("combine-norm-mix turn18-P1#2 M=" + std::to_string(m) +
+                                                 " col=" + std::to_string(c),
+                                             col, ref_col, kMixOutput) != 0) {
+                            std::cerr << "combine-norm-mix turn18-P1#2 M=" << m << " col=" << c
+                                      << " gx0=" << col[0] << " (expected " << ref_col[0] << ")\n";
+                            ++failed;
+                            break;
+                        }
+                    }
+                }
+            }
+            return failed;
+        },
+        {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
+
+    // Turn 18 P2 #4: fused CombineNorm partial second prefill chunk (M=4097, M=4099) with
+    // distinct chunk-0 vs tail-token inputs and forced DD alignment refinement in the tail.
+    suite.add(
+        "combine-norm-mix/fp8/turn18-partial-second-chunk",
+        [] {
+            using enum ops::LinearPolicy;
+            auto e     = cuda_environment().context.execution_view();
+            int failed = 0;
+
+            mix::fp8::Weights w18(mix::fp8::Pattern::Zero, 2048, 256);
+            for (int r = 0; r < 256; ++r) {
+                quantized_weight::detail::store_u16_le(
+                    w18.down.payload, w18.down.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+            }
+            for (int r = 0; r < 8192; ++r) {
+                quantized_weight::detail::store_u16_le(
+                    w18.up.payload, w18.up.scale_plane_offset + 2 * r, f32_to_bf16(1.F));
+            }
+            w18.down.payload[0] = 0x38u; // 1.0
+            for (int j = 1; j <= 15; ++j) w18.down.payload[j] = 0x01u; // 2^-9
+            w18.down.payload[16]   = 0x08u; // 1/64
+            w18.down.payload[2048] = 0x38u; // 1.0 at stream 1 feature 0
+            quantized_weight::detail::store_u16_le(w18.down.payload,
+                                                   w18.down.scale_plane_offset + 0,
+                                                   f32_to_bf16(std::ldexp(1.F, 19)));
+            w18.up.payload[0] = 0x38u; // 1.0
+            quantized_weight::detail::store_u16_le(
+                w18.up.payload, w18.up.scale_plane_offset + 0, f32_to_bf16(1.F / 32.F));
+            std::fill(w18.inject.bits.begin(), w18.inject.bits.end(), f32_to_bf16(0.F));
+            w18.dd.copy_from_host(w18.down.payload.data(), w18.dd.bytes());
+            w18.du.copy_from_host(w18.up.payload.data(), w18.du.bytes());
+            w18.dj.copy_from_host(w18.inject.bits.data(), w18.dj.bytes());
+
+            const float small_z = 255.F * std::ldexp(1.F, -22);
+            const float med_z   = 188.F * std::ldexp(1.F, -14);
+            const double dot =
+                (1.0 + 15.0 * double(small_z) * std::ldexp(1.0, -9) +
+                 double(med_z) * (1.0 / 64.0) - 1.0) *
+                0.25 * std::ldexp(1.0, 19);
+            const double u0 = dot / (1.0 + std::exp(-dot));
+            const double p0 = 1.0 / (1.0 + std::exp(-(u0 * (1.0 / 32.0))));
+            std::vector<double> ref_col(2048, 0.0);
+            ref_col[0] = 0.25 * (p0 * 1.0 + 0.5 * (-1.0));
+            for (int j = 1; j <= 15; ++j) ref_col[j] = 0.25 * 0.5 * double(small_z);
+
+            const double b_dot = 2.0 * 0.25 * std::ldexp(1.0, 19);
+            const double b_u0  = b_dot / (1.0 + std::exp(-b_dot));
+            const double b_p0  = 1.0 / (1.0 + std::exp(-(b_u0 * (1.0 / 32.0))));
+            std::vector<double> benign_ref(2048, 0.0);
+            benign_ref[0] = 0.25 * (b_p0 * 2.0);
+
+            for (int m : {4097, 4099}) {
+                hc::Fixture n(Form::CombineNorm, m, false, 2048);
+                n.epsilon = 1e-5F;
+                std::fill(n.h.begin(), n.h.end(), 0.F);
+                std::fill(n.block.begin(), n.block.end(), 0.F);
+                std::fill(n.injection.begin(), n.injection.end(), 1.F);
+                std::fill(n.weight.begin(), n.weight.end(), 0.F);
+                for (int s = 0; s < 4; ++s) {
+                    n.weight[std::size_t(s) * 2048 + 1024] = -1.F;
+                    n.weight[std::size_t(s) * 2048 + 1025] = -1.F;
+                }
+                for (int c = 0; c < m; ++c) {
+                    const std::size_t base  = std::size_t(c) * 4 * 2048;
+                    n.h[base + 1024]        = 32.F;
+                    n.h[base + 1025]        = 32.F;
+                    n.h[base + 2048 + 1024] = 32.F;
+                    n.h[base + 2048 + 1025] = 32.F;
+                    if (c == m - 1) {
+                        n.h[base + 0] = 1.F;
+                        for (int j = 1; j <= 15; ++j) n.h[base + j] = small_z;
+                        n.h[base + 16]        = med_z;
+                        n.h[base + 2048 + 0]  = -1.F;
+                        n.h[base + 2048 + 16] = -med_z;
+                    } else if (c < 4096) {
+                        n.h[base + 0] = 2.F;
+                    } else {
+                        n.h[base + 0] = 2.F;
+                        n.h[base + 2] = 0.5F * static_cast<float>(c - 4095);
+                    }
+                }
+                n.upload(e.stream());
+
+                mix::fp8::Fixture v(w18, m, false, A16Only);
+                const auto cap =
+                    ops::hc_combine_norm_mix_workspace_capacity_bytes(w18.bound, m, m);
+                GuardedDeviceBuffer storage(std::max<std::size_t>(256, cap));
+                MemoryArena arena(storage.span());
+                ops::hc_combine_norm_mix(n.th, n.tb, n.tj, n.tw, n.epsilon, w18.bound, arena, n.tr,
+                                         v.x, v.j, e);
+                cuda_synchronize(e.stream());
+
+                const auto ax = from_device_bf16(v.x.data, std::size_t(2048) * m);
+                for (int c : {0, 4095}) {
+                    const auto col = std::span(ax).subspan(std::size_t(c) * 2048, 2048);
+                    if (verify_reduction("combine-norm-mix turn18-P2#4 chunk0 M=" +
+                                             std::to_string(m) + " col=" + std::to_string(c),
+                                         col, benign_ref, kMixOutput) != 0) {
+                        ++failed;
+                        break;
+                    }
+                }
+                for (int c = 4096; c < m; ++c) {
+                    const auto col = std::span(ax).subspan(std::size_t(c) * 2048, 2048);
+                    if (c == m - 1) {
+                        if (verify_reduction("combine-norm-mix turn18-P2#4 tail-dd M=" +
+                                                 std::to_string(m) + " col=" + std::to_string(c),
+                                             col, ref_col, kMixOutput) != 0) {
+                            ++failed;
+                            break;
+                        }
+                    } else {
+                        auto tail_ref = benign_ref;
+                        tail_ref[2]   = 0.25 * 0.5 * (0.5 * double(c - 4095));
+                        if (verify_reduction("combine-norm-mix turn18-P2#4 tail-distinct M=" +
+                                                 std::to_string(m) + " col=" + std::to_string(c),
+                                             col, tail_ref, kMixOutput) != 0) {
+                            ++failed;
+                            break;
+                        }
+                    }
+                }
+            }
             return failed;
         },
         {{"width", "2048"}, {"format", "fp8"}, {"suite", "fused"}});
