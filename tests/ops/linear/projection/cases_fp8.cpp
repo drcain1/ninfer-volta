@@ -1208,6 +1208,9 @@ void ninfer::test::linear::add_fp8_cases(Suite& suite) {
                     Tensor btout(bdout.span(), DType::BF16, {BN, BT});
                     for (int mode = 0; mode < 2; ++mode) {
                         const bool captured = (mode == 1);
+                        // Poison output buffer before each mode so captured cannot inherit eager.
+                        CUDA_CHECK(cudaMemsetAsync(bdout.data(), 0, bdout.size(), exec.stream()));
+                        ninfer::test::cuda_synchronize(exec.stream());
                         MemoryArena barena(bdws.span());
                         if (!captured) {
                             ops::linear(btx, bw, btout, ops::LinearPolicy::A16Only, barena, exec);

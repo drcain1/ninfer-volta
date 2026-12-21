@@ -193,7 +193,7 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
     }
 
     constexpr float kWeightMax = volta_nvfp4_v<Operands> ? 2688.0f : 448.0f;
-    constexpr float kErrTwoU   = 2.0f * 5.9604645e-8f;
+    constexpr float kErrEightU = 8.0f * 6.02e-8f;
 
 #pragma unroll
     for (int tile = 0; tile < TilesPerWarp; ++tile) {
@@ -219,15 +219,17 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_hmma(
                     } else {
                         val = volta_apply_scales_safe_256(acc[tile][i], inv, wf[ri]);
                     }
-                    // Proven Higham HMMA.884 bound summed over every k=4 MMA step:
-                    // |s_K - exact| <= 2*u * (sum_m |s_m| + W_max * ||x||_1) + W_max * ||x_res||_1.
+                    // Alignment-aware Volta HMMA.884 bound summed over every k=4 MMA step
+                    // (<= 8u per step on |C_t| + sum|p|):
+                    // |s_K - exact| <= 8*u * (sum_m |s_m| + W_max * ||x||_1) + W_max * ||x_res||_1.
                     const float abs_sum_out =
                         fabsf(volta_apply_scales_safe_256(abs_acc_sum[tile][i], inv, wf[ri]));
                     const float res_eb =
                         dense_r ? ((kWeightMax * fabsf(wf[ri])) * pt.residuals.value[1]) : 0.0f;
-                    const float raw_eb = kErrTwoU * (abs_sum_out +
-                                                     (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt) +
-                                                     fabsf(val)) +
+                    const float raw_eb = kErrEightU *
+                                             (abs_sum_out +
+                                              (kWeightMax * fabsf(wf[ri])) * volta_tile_x_l1(pt) +
+                                              fabsf(val)) +
                                          res_eb;
                     const bool nz_sup = (volta_tile_x_l1(pt) > 0.0f) || (abs_acc_sum[tile][i] > 0.0f) ||
                                         (dense_r && pt.residuals.value[1] > 0.0f);

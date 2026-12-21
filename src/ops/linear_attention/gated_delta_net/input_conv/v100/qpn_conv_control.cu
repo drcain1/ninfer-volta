@@ -737,9 +737,11 @@ volta_gdn_qpn_conv_control_kernel(VoltaPackedFp8 p, ControlOperands ctrl,
 
     constexpr int kChunks        = kInputRows / 16;   // 128
     constexpr int kChunksPerWarp = kChunks / kWarps;  // 32
-    // Exact 2-level Volta HMMA.884 bound: each 2-chunk pair (8 HMMA.884 RZ steps -> <= 16u) folds
-    // into FP32 c (16 pairs -> <= 16u) + 4-warp tree sum (<= 2u) + 2u safety = 36u * 6.02e-8.
-    constexpr float kL2ErrCoeff = 36.0f * 6.02e-8f;
+    // Alignment-aware 2-level Volta HMMA.884 bound: each 2-chunk pair (8 HMMA.884 steps -> <= 62u
+    // alignment+RZ) folds into FP32 c (16 pairs -> <= 16u) + 4-warp tree sum (<= 2u) + 2u safety
+    // = 82u * 6.02e-8 = 4.9364e-6.
+    constexpr float kL2ErrCoeff =
+        static_cast<float>(volta_hmma_chain_err_coeff(8, 18, 2));
 
     bool thread_fb = false;
     {
@@ -1051,7 +1053,8 @@ volta_gdn_qpn_conv_control_batched_kernel(VoltaPackedFp8 p, ControlOperands ctrl
 
     constexpr int kChunks        = kInputRows / 16;   // 128
     constexpr int kChunksPerWarp = kChunks / kWarps;  // 32
-    constexpr float kL2ErrCoeff  = 36.0f * 6.02e-8f;
+    constexpr float kL2ErrCoeff =
+        static_cast<float>(volta_hmma_chain_err_coeff(8, 18, 2));
 
     bool thread_fb = false;
     {

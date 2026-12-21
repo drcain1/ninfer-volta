@@ -70,6 +70,9 @@ inline std::size_t volta_linear_capacity(int n, int k, int tokens) {
 // product; Khattak & Mikaitis 2025 §4.1.1, hardware-verified on V100), so step 0 loses <= 6u and
 // each subsequent step loses <= 8u (total inner <= (8*steps - 2)*u * sum|p|, plus extra FP32 RN
 // outer adds and safety_u margin; 6.02e-8 gives +1% over u = 2^-24 = 5.9604645e-8).
+#ifdef __CUDACC__
+__host__ __device__
+#endif
 inline constexpr double volta_hmma_chain_err_coeff(int steps, int extra_rn_adds = 0,
                                                    int safety_u = 2) {
     const int align_u = (steps > 0) ? (8 * steps - 2) : 0;

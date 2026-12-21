@@ -1,4 +1,5 @@
 #pragma once
+#include "ops/linear/kernels/volta/prepared.h"
 #include "ops/linear/kernels/volta/prepared_activation.cuh"
 
 namespace ninfer::ops::detail {
@@ -215,7 +216,7 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
     const int pairs_per_warp = (max_chunks_per_warp + 1) / 2;
     const int warp_tree_u    = (Warps == 4) ? 2 : Warps;
     const float l2_err_coeff =
-        static_cast<float>(16 + pairs_per_warp + warp_tree_u + 2) * 6.02e-8f;
+        static_cast<float>(volta_hmma_chain_err_coeff(8, pairs_per_warp + warp_tree_u, 2));
 
     bool thread_fb = false;
     {
@@ -600,7 +601,7 @@ volta_prepared_qpn(Operands p, Output output, Epilogue epilogue,
                             : fabsf(volta_apply_scales_safe(peak_sum, inv, wf));
                     const float res_eb =
                         dense_r ? ((kWMax * fabsf(wf)) * tile.residuals.value[1]) : 0.0f;
-                    const float raw_eb = (2.0f * 5.9604645e-8f) *
+                    const float raw_eb = (8.0f * 6.02e-8f) *
                                              (peak_steps * peak_out +
                                               (3.05f * kWMax * fabsf(wf)) * volta_tile_x_l1(tile) +
                                               fabsf(out_val)) +
@@ -943,11 +944,12 @@ volta_direct_qpn(Operands p, Output output, Epilogue epilogue) {
     constexpr float kWMax         = volta_nvfp4_v<Operands> ? 2688.0f : 448.0f;
     const int chunks              = p.k / 16;
     const int max_chunks_per_warp = (chunks + Warps - 1) / Warps;
-    // Two-level HMMA.884 bound: each 2-chunk inner pair (8 HMMA.884 RZ steps, <= 16u) folds into
-    // FP32 c (<= ceil(chunks_per_warp/2) RN adds) + Warps RN reduction adds + 2u safety.
-    const int pairs_per_warp      = (max_chunks_per_warp + 1) / 2;
+    // Alignment-aware two-level HMMA.884 bound: each 2-chunk inner pair (8 HMMA.884 steps,
+    // <= 62u alignment+RZ) folds into FP32 c (<= ceil(chunks_per_warp/2) RN adds) + Warps RN
+    // reduction adds + 2u safety.
+    const int pairs_per_warp = (max_chunks_per_warp + 1) / 2;
     const float l2_err_coeff =
-        static_cast<float>(16 + pairs_per_warp + Warps + 2) * 6.02e-8f;
+        static_cast<float>(volta_hmma_chain_err_coeff(8, pairs_per_warp + Warps, 2));
 
     bool thread_fb = false;
     {
@@ -1479,11 +1481,11 @@ __global__ __launch_bounds__(128, 4) void volta_direct_qpn_splitk_reduce(
 
     constexpr int kTotalWarps     = SplitK * Warps;
     const int max_chunks_per_warp = (p.k / 16 + kTotalWarps - 1) / kTotalWarps;
-    const int pairs_per_warp      = (max_chunks_per_warp + 1) / 2;
-    const int warp_tree_u         = (Warps == 4) ? 2 : Warps;
-    const int split_tree_u        = (SplitK == 4) ? 2 : SplitK;
-    const float l2_err_coeff =
-        static_cast<float>(16 + pairs_per_warp + warp_tree_u + split_tree_u + 2) * 6.02e-8f;
+    const int pairs_per_warp = (max_chunks_per_warp + 1) / 2;
+    const int warp_tree_u    = (Warps == 4) ? 2 : Warps;
+    const int split_tree_u   = (SplitK == 4) ? 2 : SplitK;
+    const float l2_err_coeff = static_cast<float>(
+        volta_hmma_chain_err_coeff(8, pairs_per_warp + warp_tree_u + split_tree_u, 2));
 
     float final_v  = 0.f;
     float eb_full  = 0.f;

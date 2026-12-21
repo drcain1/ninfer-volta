@@ -10,7 +10,6 @@
 #include "ops/common/quant/fp8.cuh"
 #include "ops/linear/kernels/volta/prepared.h"
 
-#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <math_constants.h>
@@ -22,7 +21,6 @@
 #include <string>
 
 namespace ninfer::ops::detail {
-bool volta_cublas_prepare(cudaStream_t stream);
 void volta_2level_gemm_f32_alpha(const half* x_ptr, const half* w_ptr, float* dst, int m, int n,
                                  int k, float alpha, cudaStream_t stream);
 void volta_2level_fp64_outer_k4rn2_gemm_f32(const half* x_ptr, const half* w_ptr, float* dst, int m,
@@ -3437,8 +3435,11 @@ void launch_fused_gemv_up(const float* partials, const std::uint8_t* dn_codes,
 
 // ---------- Prefill M > 32: Fused Prep + One-Shot FP8 Weight Decode + cuBLAS Tensor-Op ----------
 
-inline bool hc_cublas_can_launch(cudaStream_t stream) {
-    return ninfer::ops::detail::volta_cublas_prepare(stream);
+// Prefill CUTLASS path uses zero cuBLAS handles/mutexes; preserve captured-stream legacy routing.
+inline bool hc_prefill_stream_eligible(cudaStream_t stream) {
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(stream, &status) == cudaSuccess &&
+           status == cudaStreamCaptureStatusNone;
 }
 
 // Decode W_up [8192, 256] from FP8 E4M3 -> 2^-8 scaled FP16 (when WriteFp16=true),
@@ -4732,7 +4733,7 @@ void launch_v100_h2048(Weights w, const Tensor& z, Tensor& out, Tensor* j, Works
     auto* x_base       = static_cast<__nv_bfloat16*>(out.data);
     float* j_base      = j ? static_cast<float*>(j->data) : nullptr;
 
-    if (total_m >= kCublasPrefillMinM && hc_cublas_can_launch(stream)) {
+    if (total_m >= kCublasPrefillMinM && hc_prefill_stream_eligible(stream)) {
         const auto mem = workspace.reserve(prefill_capacity_v100(total_m, false));
         MemoryArena local(mem);
         hc::Operands empty_o{};
@@ -4932,7 +4933,7 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
         return;
     }
 
-    if (m >= kCublasPrefillMinM && hc_cublas_can_launch(stream)) {
+    if (m >= kCublasPrefillMinM && hc_prefill_stream_eligible(stream)) {
         launch_prefill_cublas_v100<true>(w, o, nullptr, static_cast<__nv_bfloat16*>(x.data),
                                          j ? static_cast<float*>(j->data) : nullptr, m, arena,
                                          stream);
