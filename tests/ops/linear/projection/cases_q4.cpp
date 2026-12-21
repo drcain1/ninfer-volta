@@ -616,6 +616,87 @@ void q4_a16_conformance(Suite& suite) {
                         }
                     }
                 }
+                // 11. Turn 20 Astra P1: 16-step HMMA.884 alignment truncation in Q4_G64_FP16
+                //     (N=3456, K=1152, T=4): two groups cancel +/-66048 while discarding 126
+                //     sub-ULP positive products (255*2^-15), crossing BF16 midpoint 1028.0
+                //     (HMMA 1027.25 -> 1024 vs exact 1028.23053 -> 1032, rel L2 0.00411 > 1/256).
+                {
+                    constexpr int N3 = 3456;
+                    constexpr int K3 = 1152;
+                    constexpr int G3 = K3 / 64;
+                    constexpr int T3 = 4;
+                    const auto geom3 = weight_geometry(QType::Q4_G64_FP16, QuantLayout::RowSplit,
+                                                       std::array<std::uint64_t, 2>{
+                                                           static_cast<std::uint64_t>(N3),
+                                                           static_cast<std::uint64_t>(K3)});
+                    std::vector<std::uint8_t> codes3(std::size_t(N3) * G3 * 32, 0x88u); // q = -8
+                    std::vector<std::uint16_t> scales3(std::size_t(N3) * G3, to_fp16(1.f));
+                    DeviceBuffer dw3(env.device(), geom3.bytes);
+                    CUDA_CHECK(cudaMemcpy(dw3.data(), codes3.data(), codes3.size(),
+                                          cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(static_cast<std::byte*>(dw3.data()) + geom3.scale_offset,
+                                          scales3.data(), scales3.size() * 2,
+                                          cudaMemcpyHostToDevice));
+                    const WeightParent p3{geom3, env.device(),
+                                          static_cast<const std::byte*>(dw3.data())};
+                    const WeightView wv3{geom3.shape, {{&p3, 0, geom3.elements}}};
+                    Weight w3 = native_weight(wv3);
+                    ops::volta_prepack_q4_qpn(w3, exec);
+                    env.synchronize();
+
+                    const auto small_x3 = ninfer::test::f32_to_bf16(-255.f * std::ldexp(1.f, -18));
+                    std::vector<std::uint16_t> hx3(std::size_t(K3) * T3,
+                                                   ninfer::test::f32_to_bf16(0.f));
+                    for (int t = 0; t < T3; ++t) {
+                        const std::size_t base = std::size_t(t) * K3;
+                        hx3[base + 0]          = ninfer::test::f32_to_bf16(-8256.f);
+                        for (int j = 1; j <= 63; ++j) hx3[base + j] = small_x3;
+                        hx3[base + 64] = ninfer::test::f32_to_bf16(8256.f);
+                        for (int j = 65; j <= 127; ++j) hx3[base + j] = small_x3;
+                        hx3[base + 128] = ninfer::test::f32_to_bf16(-128.f);
+                        hx3[base + 192] = ninfer::test::f32_to_bf16(-0.40625f);
+                    }
+                    DeviceBuffer dx3(env.device(), hx3.size() * 2);
+                    DeviceBuffer dout3(env.device(), std::size_t(N3) * T3 * 2);
+                    dx3.copy_from_host(hx3.data(), dx3.size());
+                    Tensor tx3(dx3.span(), DType::BF16, {K3, T3});
+                    Tensor tout3(dout3.span(), DType::BF16, {N3, T3});
+                    const auto exp_bf16 = ninfer::test::f32_to_bf16(1032.f); // 0x4481
+                    for (int mode = 0; mode < 2; ++mode) {
+                        const bool captured = (mode == 1);
+                        CUDA_CHECK(cudaMemsetAsync(dout3.data(), 0, dout3.size(), exec.stream()));
+                        env.synchronize();
+                        if (!captured) {
+                            ops::linear(tx3, w3, tout3, exec);
+                        } else {
+                            cudaGraph_t graph        = nullptr;
+                            cudaGraphExec_t graph_ex = nullptr;
+                            CUDA_CHECK(cudaStreamBeginCapture(exec.stream(),
+                                                              cudaStreamCaptureModeThreadLocal));
+                            ops::linear(tx3, w3, tout3, exec);
+                            CUDA_CHECK(cudaStreamEndCapture(exec.stream(), &graph));
+                            CUDA_CHECK(cudaGraphInstantiate(&graph_ex, graph, nullptr, nullptr, 0));
+                            CUDA_CHECK(cudaGraphLaunch(graph_ex, exec.stream()));
+                            env.synchronize();
+                            CUDA_CHECK(cudaGraphExecDestroy(graph_ex));
+                            CUDA_CHECK(cudaGraphDestroy(graph));
+                        }
+                        env.synchronize();
+                        std::vector<std::uint16_t> got3(std::size_t(N3) * T3);
+                        CUDA_CHECK(cudaMemcpy(got3.data(), dout3.data(), dout3.size(),
+                                              cudaMemcpyDeviceToHost));
+                        for (int idx = 0; idx < N3 * T3; ++idx) {
+                            if (got3[idx] != exp_bf16) {
+                                std::cerr << "volta q4 turn20 alignment N=" << N3 << " K=" << K3
+                                          << " T=" << T3 << " captured=" << captured
+                                          << " idx=" << idx << " got=0x" << std::hex << got3[idx]
+                                          << " expected=0x" << exp_bf16 << std::dec << '\n';
+                                ++failures;
+                                break;
+                            }
+                        }
+                    }
+                }
                 return failures;
             });
     }

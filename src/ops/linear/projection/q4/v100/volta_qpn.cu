@@ -5,6 +5,7 @@
 #include "ops/common/cuda/volta_quadpair.cuh"
 #include "ops/common/host/operands.h"
 #include "ops/common/numeric/convert.cuh"
+#include "ops/linear/kernels/volta/prepared.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -664,9 +665,9 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 8 : 4) void q4_volta_qpn_projecti
         __syncthreads();
 
         bool any_fb = false;
-        // Inner group: 16 Volta HMMA.884 steps (<= 64 sequential FP32 ops); outer: <= ceil(k_groups/4)
-        // group FMAs per warp + 3 split-K warp adds.
-        const double acc_eps = (64.0 + double(((k_groups + 3) >> 2) + 4)) * 0x1p-24;
+        // Alignment-aware inner group: 16 Volta HMMA.884 steps from 0 (<= 126u alignment+RZ);
+        // outer: <= ceil(k_groups/4) group FMAs per warp + 3 split-K warp adds + 2u safety.
+        const double acc_eps = volta_hmma_chain_err_coeff(16, ((k_groups + 3) >> 2) + 3, 2);
         const unsigned row_max_sc =
             max(max(s_row_max_sc[0][lane], s_row_max_sc[1][lane]),
                 max(s_row_max_sc[2][lane], s_row_max_sc[3][lane]));
