@@ -119,19 +119,18 @@ void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
                 if constexpr (Tiles == 1) {
                     if constexpr (!Paired) {
                         if (p.rows <= 2048 && p.k >= 4096 && scratch.results != nullptr &&
-                            scratch.metadata != nullptr && scratch.activations != nullptr) {
+                            scratch.metadata != nullptr) {
                             constexpr int kSplitK     = 4;
                             const unsigned row_blocks = static_cast<unsigned>((p.rows + 31) / 32);
                             auto* split_max           = static_cast<unsigned*>(scratch.metadata);
-                            auto* split_peak          = static_cast<float*>(scratch.activations);
                             const unsigned tok_blocks =
                                 static_cast<unsigned>((p.tokens + 3) / 4);
                             volta_direct_qpn_splitk<4, kSplitK>
                                 <<<dim3(row_blocks, 1, kSplitK), 4 * 32, 0, stream>>>(
-                                    p, scratch.results, split_max, split_peak);
-                            volta_direct_qpn_splitk_reduce<4, kSplitK>
+                                    p, scratch.results, split_max);
+                            volta_direct_qpn_splitk_reduce<kSplitK>
                                 <<<dim3(row_blocks, tok_blocks), 128, 0, stream>>>(
-                                    p, scratch.results, split_max, split_peak, output, epilogue);
+                                    p, scratch.results, split_max, output, epilogue);
                             return;
                         }
                     }
@@ -172,19 +171,16 @@ void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
     }
 }
 
-void decode_weight_once(const Tensor& x, const Weight& w, half* decoded, float* weight_l2,
-                        cudaStream_t stream) {
+void decode_weight_once(const Tensor& x, const Weight& w, half* decoded, cudaStream_t stream) {
     if (w.layout == QuantLayout::VoltaQpn) {
         if (w.qtype == QType::NVFP4)
-            launch_volta_decode_weight(VoltaPackedNvfp4{nvfp4_a16_operands(x, w)}, decoded,
-                                       weight_l2, stream);
+            launch_volta_decode_weight(VoltaPackedNvfp4{nvfp4_a16_operands(x, w)}, decoded, stream);
         else
-            launch_volta_decode_weight(VoltaPackedFp8{fp8_a16_operands(x, w)}, decoded, weight_l2,
-                                       stream);
+            launch_volta_decode_weight(VoltaPackedFp8{fp8_a16_operands(x, w)}, decoded, stream);
     } else if (w.qtype == QType::NVFP4) {
-        launch_volta_decode_weight(nvfp4_a16_operands(x, w), decoded, weight_l2, stream);
+        launch_volta_decode_weight(nvfp4_a16_operands(x, w), decoded, stream);
     } else {
-        launch_volta_decode_weight(fp8_a16_operands(x, w), decoded, weight_l2, stream);
+        launch_volta_decode_weight(fp8_a16_operands(x, w), decoded, stream);
     }
 }
 
@@ -195,7 +191,7 @@ void launch_operands(Operands p, Output output, Epilogue epilogue,
     if (use_predecoded) {
         launch_volta_prepared_gemm_predecoded<Paired>(
             p, output, epilogue, prepared, static_cast<const half*>(scratch.weights),
-            scratch.weight_l2, scratch.results, stream);
+            scratch.results, stream);
     } else if (p.tokens <= 8) {
         dispatch_prepared_small<1, Paired>(p, output, epilogue, prepared, scratch, stream);
     } else if constexpr (volta_packed_v<Operands>) {
@@ -250,8 +246,7 @@ void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> o
             weight.scales = static_cast<const __nv_bfloat16*>(w.scales) + first;
         }
         if (use_predecoded)
-            decode_weight_once(x, weight, static_cast<half*>(scratch.weights), scratch.weight_l2,
-                               stream);
+            decode_weight_once(x, weight, static_cast<half*>(scratch.weights), stream);
         for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
             const Tensor tile = x.slice(1, begin, std::min(x.ne[1] - begin, token_cap));
             output.offset     = begin;
@@ -284,8 +279,7 @@ void volta_linear_projection(const Tensor& x, const Weight& w, std::span<const T
 void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                       cudaStream_t stream) {
     const bool use_predecoded = x.ne[1] >= volta_cublas_min_tokens(w.n, w.k);
-    if (use_predecoded)
-        decode_weight_once(x, w, static_cast<half*>(scratch.weights), scratch.weight_l2, stream);
+    if (use_predecoded) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
     for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
         const int count   = std::min(x.ne[1] - begin, token_cap);
@@ -305,26 +299,10 @@ bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t 
     return volta_cublas_gemm_tn_impl(a, b, c, c_type, m, n, k, alpha, stream);
 }
 
-bool volta_cublas_gemm_tn_beta(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
-                               int n, int k, float alpha, float beta, cudaStream_t stream) {
-    return volta_cublas_gemm_tn_impl(a, b, c, c_type, m, n, k, alpha, stream, -1, -1, beta);
-}
-
-void volta_2level_gemm_f32_alpha(const half* x_ptr, const half* w_ptr, float* dst, int m, int n,
-                                 int k, float alpha, cudaStream_t stream) {
-    launch_volta_2level_gemm_f32(x_ptr, w_ptr, dst, m, n, k, stream, alpha);
-}
-
-void volta_2level_fp64_outer_k4rn2_gemm_f32(const half* x_ptr, const half* w_ptr, float* dst, int m,
-                                            int n, int k, cudaStream_t stream) {
-    launch_volta_2level_fp64_outer_k4rn2_gemm_f32(x_ptr, w_ptr, dst, m, n, k, stream);
-}
-
 void volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                          cudaStream_t stream) {
     const bool use_predecoded = x.ne[1] >= volta_cublas_min_tokens(w.n, w.k);
-    if (use_predecoded)
-        decode_weight_once(x, w, static_cast<half*>(scratch.weights), scratch.weight_l2, stream);
+    if (use_predecoded) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
     for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
         const int count   = std::min(x.ne[1] - begin, token_cap);
