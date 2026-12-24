@@ -481,6 +481,14 @@ token reserves 12,288 bytes of prepared BF16 patches for one request, so `--medi
 must hold the whole limit (384 MiB by default, 1.5 GiB at 131,072) and the preparation gate
 described below admits the live capacity divided by that size.
 
+Prepared payloads stay referenced by a request until it completes, not only while they are being
+built. With the 2 GiB default, one in-flight prompt at 131,072 tokens holds 1.5 GiB, so another
+request that needs more than the remaining 512 MiB of uncached media waits for live bytes, under
+its own cancellation and timeout deadline, until the first one finishes. Deployments that raise
+`--max-vision-tokens` and serve media prompts concurrently should raise `--media-live-capacity`
+with it: N concurrent prompts at the limit hold up to N × 12,288 bytes × `--max-vision-tokens`
+when their media differs (6 GiB for four at 131,072).
+
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
 pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality, so repeated media
 in later requests reuses the exact immutable BF16 patch input; concurrent identical misses use one
