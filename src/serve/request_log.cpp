@@ -509,6 +509,7 @@ std::string format_server_start_json(const std::string& server_instance_id, std:
              {"media_cache_bytes", options.launch.engine.media_cache_bytes},
              {"media_live_bytes", options.launch.engine.media_live_bytes},
              {"media_preprocess_threads", options.launch.engine.media_preprocess_threads},
+             {"max_vision_tokens", options.launch.engine.max_vision_tokens},
              {"request_log_jsonl", options.launch.logging.request_jsonl.string()},
              {"default_output_tokens", options.launch.generation.max_tokens},
              {"default_thinking", options.launch.generation.enable_thinking

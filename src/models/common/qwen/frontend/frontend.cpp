@@ -219,8 +219,12 @@ public:
         if (options.max_context == 0) {
             throw std::invalid_argument("frontend max_context must be nonzero");
         }
+        if (options.max_vision_tokens == 0 ||
+            options.max_vision_tokens > kMaximumPromptVisionTokens) {
+            throw std::invalid_argument("frontend max_vision_tokens must be in [1,131072]");
+        }
         const std::uint64_t vision_tokens =
-            std::min<std::uint64_t>(options.max_context, kMaximumPromptVisionTokens);
+            std::min<std::uint64_t>(options.max_context, options.max_vision_tokens);
         processor.max_vision_tokens = vision_tokens;
         processor.max_raw_patches   = vision_tokens * kRawPatchesPerVisionToken;
         if (vision_enabled) {

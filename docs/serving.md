@@ -467,12 +467,27 @@ OpenAI image and video sources may be HTTP(S) URLs or base64 data URLs.
 
 Text and media requests use one complete-prompt context contract. After chat-template rendering and
 media-token expansion, the result must fit Engine `--max-context`. Qwen additionally limits prompt
-Vision input to 32,768 merged tokens (131,072 raw patches), bounded by the context limit. GLM uses its
+Vision input to `--max-vision-tokens` merged tokens, bounded by the context limit. GLM uses its
 processor geometry, context limit and live-payload budget. Inkling-2-Mini accepts image media only (in
 user and tool messages, rejecting video) and expands each image into 40×40-pixel merged cells (20×20
 native patches with 2×2 merge) within the context and live-payload budgets. Media admission also checks source bytes
 and decoded image/video sizes. These request limits are separate from the bounded GPU encoder/output
 window selected by `--vision-memory-budget`.
+
+`--max-vision-tokens` defaults to 32,768 merged tokens (131,072 raw patches) per prompt and accepts
+up to 131,072. It bounds the sum over every media item in the rendered prompt, including media
+replayed from earlier turns; the 16,384-token capacity of a single item is unchanged. Each permitted
+token reserves 12,288 bytes of prepared BF16 patches for one request, so `--media-live-capacity`
+must hold the whole limit (384 MiB by default, 1.5 GiB at 131,072) and the preparation gate
+described below admits the live capacity divided by that size.
+
+Prepared payloads stay referenced by a request until it completes, not only while they are being
+built. With the 2 GiB default, one in-flight prompt at 131,072 tokens holds 1.5 GiB, so another
+request that needs more than the remaining 512 MiB of uncached media waits for live bytes, under
+its own cancellation and timeout deadline, until the first one finishes. Deployments that raise
+`--max-vision-tokens` and serve media prompts concurrently should raise `--media-live-capacity`
+with it: N concurrent prompts at the limit hold up to N × 12,288 bytes × `--max-vision-tokens`
+when their media differs (6 GiB for four at 131,072).
 
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
 pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality, so repeated media

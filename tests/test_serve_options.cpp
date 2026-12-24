@@ -41,7 +41,8 @@ void test_resources_and_units() {
     require(defaults.launch.generation.max_tokens == 8192 &&
                 !defaults.launch.generation.sampling.seed &&
                 !defaults.launch.generation.enable_thinking &&
-                defaults.launch.logging.stats_interval_ms == 5000,
+                defaults.launch.logging.stats_interval_ms == 5000 &&
+                engine.max_vision_tokens == 32768,
             "server defaults changed");
     require(!defaults.model_id_override, "public model alias is unexpectedly set by default");
     for (auto [quantity, bytes] : std::vector<std::pair<std::string, std::uint64_t>>{
@@ -71,6 +72,9 @@ void test_resources_and_units() {
                 controls.launch.engine.context_capacity.mode ==
                     ninfer::ContextCapacityMode::Automatic,
             "unit, zero or automatic controls changed");
+    require(parse({"ninfer-serve", "model.ninfer", "--max-vision-tokens", "131072"})
+                    .launch.engine.max_vision_tokens == 131072,
+            "aggregate Vision token limit was not applied");
     for (const auto& suffix :
          std::vector<std::vector<std::string>>{{"--host-cache-capacity", "18446744073709551616B"},
                                                {"--context-capacity", "0B"},
@@ -87,7 +91,9 @@ void test_resources_and_units() {
                                                {"--port", "65536"},
                                                {"--top-k", "21"},
                                                {"--linear-state-dtype", "fp16"},
-                                               {"--media-preprocess-threads", "0"}}) {
+                                               {"--media-preprocess-threads", "0"},
+                                               {"--max-vision-tokens", "0"},
+                                               {"--max-vision-tokens", "131073"}}) {
         std::vector<std::string> args{"ninfer-serve", "model.ninfer"};
         args.insert(args.end(), suffix.begin(), suffix.end());
         rejects([&] { parse(args); });

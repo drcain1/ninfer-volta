@@ -40,6 +40,7 @@ enum class Field {
     MediaCache,
     MediaLive,
     MediaThreads,
+    MaxVisionTokens,
     MaxTokens,
     Thinking,
     PreserveThinking,

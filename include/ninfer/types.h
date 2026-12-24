@@ -27,6 +27,9 @@ inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 inline constexpr std::size_t kMaximumPromptMediaBytes = 256ULL << 20;
 inline constexpr std::size_t kDefaultMediaCacheBytes  = 1ULL << 30;
 inline constexpr std::size_t kDefaultMediaLiveBytes   = 2ULL << 30;
+// Aggregate merged Vision tokens one Qwen prompt may carry: the default and the largest setting.
+inline constexpr std::uint32_t kDefaultPromptVisionTokens = 32'768;
+inline constexpr std::uint32_t kMaximumPromptVisionTokens = 131'072;
 
 
 enum class EnginePurpose : std::uint8_t {
@@ -200,6 +203,8 @@ struct EngineOptions {
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
+    // Aggregate merged Vision tokens per Qwen prompt; max_context also bounds it.
+    std::uint32_t max_vision_tokens = kDefaultPromptVisionTokens;
     // Zero selects a bounded worker count from the detected host concurrency.
     std::uint32_t media_preprocess_threads = 0;
     bool enable_vision                     = false;

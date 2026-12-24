@@ -2717,6 +2717,68 @@ int test_many_images_prepare_in_one_parallel_batch() {
                  "one request with 19 distinct images did not complete as a parallel media batch");
 }
 
+int test_prompt_vision_token_limit() {
+    ninfer::models::frontend::FrontendOptions options;
+    options.max_context = std::numeric_limits<std::uint32_t>::max();
+    int failures =
+        check(options.max_vision_tokens == 32'768, "default aggregate Vision token limit changed");
+    for (const std::uint32_t unsupported : {0U, ninfer::kMaximumPromptVisionTokens + 1}) {
+        auto rejected              = options;
+        rejected.max_vision_tokens = unsupported;
+        failures +=
+            check(throws_invalid_argument([&] { (void)make_frontend(resources(), rejected); }),
+                  "frontend accepted an unsupported aggregate Vision token limit");
+    }
+    auto raised              = options;
+    raised.max_vision_tokens = ninfer::kMaximumPromptVisionTokens;
+    auto starved             = raised;
+    starved.media_live_bytes = 1ULL << 30;
+    failures += check(throws_invalid_argument([&] { (void)make_frontend(resources(), starved); }),
+                      "raised Vision token limit ignored the media live-byte capacity");
+
+    // A one-megapixel image expands to 1,024 merged Vision tokens: 32 fill the default limit.
+    const std::vector<std::uint8_t> bytes = block_ppm(1024, 1024, 127);
+    const auto prompt                     = [&](std::size_t items) {
+        ninfer::ChatMessage message;
+        message.role = ninfer::ChatRole::User;
+        for (std::size_t index = 0; index < items; ++index) {
+            ninfer::MessagePart image;
+            image.kind              = ninfer::MessagePartKind::Media;
+            image.media.kind        = ninfer::MediaKind::Image;
+            image.media.bytes       = bytes;
+            image.media.media_type  = "image/x-portable-pixmap";
+            image.media.source_name = "limit-" + std::to_string(index) + ".ppm";
+            message.parts.push_back(std::move(image));
+        }
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(message));
+        return input;
+    };
+    const auto exceeds_budget = [&](const Frontend& frontend, std::size_t items) {
+        try {
+            (void)frontend.prepare(prompt(items));
+        } catch (const ninfer::RequestError& error) {
+            return error.kind() == ninfer::RequestErrorKind::MediaBudgetExceeded;
+        }
+        return false;
+    };
+    const Frontend standard = make_frontend(resources(), options);
+    {
+        const auto prepared = standard.prepare(prompt(32));
+        failures += check(FrontendFactory::inspect(prepared).prepare.vision_tokens == 32'768,
+                          "default Vision token limit rejected a prompt that exactly fills it");
+    }
+    failures += check(exceeds_budget(standard, 33),
+                      "default Vision token limit admitted a prompt above 32,768 tokens");
+    const Frontend extended = make_frontend(resources(), raised);
+    const auto prepared     = extended.prepare(prompt(33));
+    const auto& data        = FrontendFactory::inspect(prepared);
+    failures += check(data.prepare.media_items == 33 && data.prepare.vision_tokens == 33 * 1024 &&
+                          data.prepare.raw_patches == 33 * 4096 && data.vision_items.size() == 33,
+                      "raised Vision token limit did not admit a prompt above 32,768 tokens");
+    return failures;
+}
+
 int test_media_preparation_cancellation() {
     const Frontend frontend = make_frontend(resources());
     ninfer::PreparationControl control{
@@ -2929,6 +2991,7 @@ int main() {
     failures += test_media_cache_singleflight();
     failures += test_media_cache_runs_independent_misses_in_parallel();
     failures += test_many_images_prepare_in_one_parallel_batch();
+    failures += test_prompt_vision_token_limit();
     failures += test_media_preparation_cancellation();
     failures += test_media_auto_threads_respect_affinity();
     failures += test_invalid_media_classification();
