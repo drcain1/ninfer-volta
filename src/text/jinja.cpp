@@ -1,6 +1,6 @@
-#include "text/jinja.h"
+#include "ninfer/text/jinja.h"
 
-#include "text/unicode.h"
+#include "text_unicode.h"
 
 #include <jinja/parser.h>
 
@@ -17,13 +17,15 @@ struct Interrupted {
     std::exception_ptr error;
 };
 
-std::string pointer_component(std::string value) {
+std::string pointer_component(std::string_view component) {
+    std::string value(component);
     jinja::string_replace_all(value, "~", "~0");
     jinja::string_replace_all(value, "/", "~1");
     return value;
 }
 
-jinja::value convert(const nlohmann::ordered_json& input, const std::string& pointer,
+template <class Value>
+jinja::value convert(Value input, const std::string& pointer,
                      const std::unordered_map<std::string, std::uint32_t>& tags, bool literal,
                      std::uint32_t inherited_origin = 0) {
     using namespace jinja;
@@ -32,33 +34,34 @@ jinja::value convert(const nlohmann::ordered_json& input, const std::string& poi
     value result;
     if (input.is_null())
         result = mk_val<value_none>();
-    else if (input.is_boolean())
-        result = mk_val<value_bool>(input.get<bool>());
-    else if (input.is_number_float())
-        result = mk_val<value_float>(input.get<double>());
-    else if (input.is_number_unsigned()) {
-        const auto number = input.get<std::uint64_t>();
+    else if (input.is_bool())
+        result = mk_val<value_bool>(input.as_bool());
+    else if (input.is_real())
+        result = mk_val<value_float>(input.as_f64());
+    else if (input.is_uint()) {
+        const auto number = input.as_u64();
         if (number > INT64_MAX) throw std::invalid_argument("Template integer exceeds int64");
         result = mk_val<value_int>(static_cast<std::int64_t>(number));
-    } else if (input.is_number_integer())
-        result = mk_val<value_int>(input.get<std::int64_t>());
+    } else if (input.is_int())
+        result = mk_val<value_int>(input.as_i64());
     else if (input.is_string())
-        result = mk_val<value_string>(string(input.get<std::string>(), 0, literal));
+        result = mk_val<value_string>(string(std::string(input.as_string()), 0, literal));
     else if (input.is_array()) {
-        auto array = mk_val<value_array>();
-        for (std::size_t i = 0; i < input.size(); ++i) {
+        auto array        = mk_val<value_array>();
+        std::size_t index = 0;
+        for (auto item : input.array()) {
             array->push_back(
-                convert(input[i], pointer + "/" + std::to_string(i), tags, literal, origin));
+                convert(item, pointer + "/" + std::to_string(index++), tags, literal, origin));
         }
         result = std::move(array);
     } else if (input.is_object()) {
         auto object = mk_val<value_object>();
-        for (const auto& item : input.items()) {
-            auto key = string(item.key(), 0, literal);
+        for (const auto& [name, item] : input.object()) {
+            auto key = string(std::string(name), 0, literal);
             if (origin) key.tag(origin, false);
-            object->insert(mk_val<value_string>(std::move(key)),
-                           convert(item.value(), pointer + "/" + pointer_component(item.key()),
-                                   tags, literal, origin));
+            object->insert(
+                mk_val<value_string>(std::move(key)),
+                convert(item, pointer + "/" + pointer_component(name), tags, literal, origin));
         }
         result = std::move(object);
     } else
@@ -80,7 +83,7 @@ struct JinjaTemplate::Impl {
 
     Impl(std::string text, std::string name) : source_name(std::move(name)) {
         try {
-            unicode_internal::utf8_codepoints(text, "chat template");
+            unicode_internal::validate_utf8(text, "chat template");
             auto tokens   = jinja::lexer().tokenize(text);
             source        = std::move(tokens.source);
             tokens.source = source;
@@ -94,8 +97,9 @@ struct JinjaTemplate::Impl {
 JinjaTemplate::JinjaTemplate(std::string source, std::string source_name)
     : impl_(std::make_shared<Impl>(std::move(source), std::move(source_name))) {}
 
-TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
-                                     const TemplateRenderOptions& options) const {
+template <class Value>
+TemplateOutput JinjaTemplate::render_value(Value input,
+                                           const TemplateRenderOptions& options) const {
     if (!input.is_object()) throw std::invalid_argument("Template context must be an object");
     if (options.checkpoint) options.checkpoint();
     try {
@@ -112,12 +116,12 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
         }
         std::unordered_map<std::string, std::uint32_t> tags;
         for (const auto& region : options.regions) tags.emplace(region.pointer, region.tag);
-        for (const auto& item : input.items()) {
+        for (const auto& [name, item] : input.object()) {
             const bool literal =
                 std::find(options.control_variables.begin(), options.control_variables.end(),
-                          item.key()) == options.control_variables.end();
-            context.set_val(item.key(), convert(item.value(), "/" + pointer_component(item.key()),
-                                                tags, literal));
+                          name) == options.control_variables.end();
+            context.set_val(std::string(name),
+                            convert(item, "/" + pointer_component(name), tags, literal));
         }
         jinja::runtime runtime(context);
         const auto rendered = jinja::runtime::gather_string_parts(runtime.execute(impl_->program));
@@ -151,6 +155,15 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
     } catch (const std::exception& error) {
         throw std::invalid_argument(impl_->source_name + ": " + error.what());
     }
+}
+
+TemplateOutput JinjaTemplate::render(json::Val input, const TemplateRenderOptions& options) const {
+    return render_value(input, options);
+}
+
+TemplateOutput JinjaTemplate::render(json::MutVal input,
+                                     const TemplateRenderOptions& options) const {
+    return render_value(input, options);
 }
 
 } // namespace ninfer::text

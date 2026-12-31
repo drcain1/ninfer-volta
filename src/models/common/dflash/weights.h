@@ -1,43 +1,41 @@
 #pragma once
 
-#include "models/common/weights.h"
-#include "models/common/dflash/config.h"
+#include "common/dflash/config.h"
+#include "common/parallel_weights.h"
 
-namespace ninfer::models {
-class Bindings;
-}
+#include <vector>
 
-namespace ninfer::models::dflash {
+namespace ninfer::models::common::dflash {
 
-struct AttentionWeights {
-    WeightId query, key, value, context_key, context_value;
-    WeightId query_norm, key_norm, output;
+struct DFlashLayerWeights {
+    DraftLayerKind kind = DraftLayerKind::SlidingAttention;
+    Tensor input_norm;
+    Tensor post_attention_norm;
+    ProjWeight qkv;
+    Weight context_k; // Row slice of qkv for context_kv_materialize
+    Weight context_v; // Row slice of qkv for context_kv_materialize
+    Tensor query_norm;
+    Tensor key_norm;
+    ProjWeight output;
+    DenseMlpWeights mlp;
+    // DFlash2 dynamic grouped conv
+    Tensor attn_conv_base;
+    ProjWeight attn_conv_proj;
+    Tensor mlp_conv_base;
+    ProjWeight mlp_conv_proj;
 };
 
-struct DynamicConvWeights {
-    WeightId base_kernel, kernel_projection;
+struct DFlashWeights {
+    bool loaded = false;
+    bool is_v2  = false;
+    ProjWeight feature_projection;
+    Tensor context_norm;
+    Tensor final_norm;
+    std::vector<DFlashLayerWeights> layers;
+    // DFlash2 candidate selector
+    ProjWeight selector_hidden_proj;
+    Weight selector_pred_codebook;
+    Weight selector_succ_codebook;
 };
 
-struct BlockWeights {
-    WeightId input_norm, post_attention_norm;
-    AttentionWeights attention;
-    DenseWeights mlp;
-    std::optional<DynamicConvWeights> attention_conv, mlp_conv;
-};
-
-struct SelectorWeights {
-    WeightId hidden_projection, predecessor_codebook, successor_codebook;
-};
-
-struct Weights {
-    WeightId feature_projection, context_norm, final_norm;
-    std::vector<BlockWeights> layers;
-    std::optional<SelectorWeights> selector;
-    WeightId token_embedding, output_head;
-    WeightUseId output_head_use;
-};
-
-[[nodiscard]] Weights bind_weights(Bindings&, const Config&, TargetGeometry,
-                                   const std::string& component);
-
-} // namespace ninfer::models::dflash
+} // namespace ninfer::models::common::dflash

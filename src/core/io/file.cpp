@@ -1,12 +1,14 @@
-#include "core/io/file.h"
+#include "ninfer/core/file.h"
 
 #include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <system_error>
 #include <utility>
 
@@ -50,8 +52,10 @@ ReadOnlyFile::ReadOnlyFile(const std::filesystem::path& path, ReadMode mode) : p
             const bool reported = ::statx(view_.descriptor, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC,
                                           STATX_DIOALIGN, &alignment) == 0 &&
                                   (alignment.stx_mask & STATX_DIOALIGN);
-            view_.memory_alignment = reported ? alignment.stx_dio_mem_align : 4096;
             view_.offset_alignment = reported ? alignment.stx_dio_offset_align : 4096;
+            view_.memory_alignment = reported ? std::max<std::size_t>(alignment.stx_dio_mem_align,
+                                                                      view_.offset_alignment)
+                                              : 4096;
             if (!std::has_single_bit(view_.memory_alignment) ||
                 !std::has_single_bit(view_.offset_alignment))
                 fail(path, "unsupported direct I/O alignment", EOPNOTSUPP);
@@ -86,6 +90,11 @@ ReadOnlyFile& ReadOnlyFile::operator=(ReadOnlyFile&& other) noexcept {
     return *this;
 }
 
+void ReadOnlyFile::advise_sequential() const noexcept {
+    if (view_.mode == ReadMode::Buffered && view_.descriptor >= 0)
+        (void)::posix_fadvise(view_.descriptor, 0, 0, POSIX_FADV_SEQUENTIAL);
+}
+
 void ReadOnlyFile::read_exact(std::uint64_t offset, std::span<std::byte> destination) const {
     if (view_.mode != ReadMode::Buffered || view_.descriptor < 0)
         throw std::invalid_argument("read_exact requires a buffered file");
@@ -112,7 +121,7 @@ void validate_direct_read(FileView file, std::uint64_t offset, std::span<std::by
         (!destination.empty() &&
          (!destination.data() ||
           reinterpret_cast<std::uintptr_t>(destination.data()) % file.memory_alignment)) ||
-        destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max()))
+        destination.size() > 0x7ffff000ULL)
         throw std::invalid_argument("invalid direct read range or alignment");
     (void)position(offset);
 }
@@ -142,6 +151,74 @@ DirectReadWindow direct_read_window(FileView file, std::uint64_t offset, std::si
     const auto count    = (required + alignment - 1) / alignment * alignment;
     (void)position(offset - prefix);
     return {offset - prefix, count, prefix, required};
+}
+
+DirectReadWindow read_window(FileView file, std::uint64_t offset, std::size_t bytes) {
+    if (file.mode == ReadMode::Direct) return direct_read_window(file, offset, bytes);
+    if (file.descriptor < 0 || !bytes || offset > file.bytes || bytes > file.bytes - offset)
+        throw std::invalid_argument("invalid buffered read window");
+    (void)position(offset);
+    return {offset, bytes, 0, bytes};
+}
+
+bool page_cache_can_fit(std::uint64_t file_bytes) {
+    constexpr auto reserve = std::uint64_t{32} << 30;
+    const auto fits        = [&](std::uint64_t total, std::uint64_t available) {
+        return total >= file_bytes && total - file_bytes >= file_bytes / 2 &&
+               available >= file_bytes && available - file_bytes >= reserve;
+    };
+
+    std::ifstream memory("/proc/meminfo");
+    std::uint64_t total = 0, available = 0, kib = 0;
+    std::string key, line;
+    while ((!total || !available) && memory >> key >> kib) {
+        std::getline(memory, line);
+        if (key == "MemTotal:") total = kib * 1024;
+        if (key == "MemAvailable:") available = kib * 1024;
+    }
+    if (!fits(total, available)) return false;
+
+    // A container can see host-wide meminfo while charging file pages to its own cgroup.
+    // Walk the visible memory hierarchy, checking every limit imposed by visible parents.
+    std::ifstream groups("/proc/self/cgroup");
+    while (std::getline(groups, line)) {
+        const auto first = line.find(':');
+        const auto last  = line.find(':', first + 1);
+        if (first == std::string::npos || last == std::string::npos) continue;
+        const auto controllers = "," + line.substr(first + 1, last - first - 1) + ",";
+        const bool unified     = line.starts_with("0::");
+        if (!unified && controllers.find(",memory,") == std::string::npos) continue;
+        const std::filesystem::path root = unified ? "/sys/fs/cgroup" : "/sys/fs/cgroup/memory";
+        auto relative = std::filesystem::path(line.substr(last + 1)).relative_path();
+        for (;;) {
+            const auto path          = relative.empty() ? root : root / relative;
+            constexpr auto unlimited = std::uint64_t{1} << 60;
+            const auto read_limit    = [&](const char* filename) {
+                std::uint64_t bytes = 0;
+                std::ifstream input(path / filename);
+                return input >> bytes ? std::min(bytes, unlimited) : unlimited;
+            };
+            auto limit = read_limit(unified ? "memory.max" : "memory.limit_in_bytes");
+            if (unified) limit = std::min(limit, read_limit("memory.high"));
+            if (limit < unlimited) {
+                std::uint64_t used = 0;
+                std::ifstream usage(path / (unified ? "memory.current" : "memory.usage_in_bytes"));
+                if (!(usage >> used)) return false;
+                std::uint64_t cached = 0, bytes = 0;
+                std::ifstream stats(path / "memory.stat");
+                while (stats >> key >> bytes) {
+                    if (key == (unified ? "active_file" : "total_active_file") ||
+                        key == (unified ? "inactive_file" : "total_inactive_file"))
+                        cached += bytes;
+                }
+                const auto resident = used - std::min(used, cached);
+                if (!fits(limit, limit - std::min(limit, resident))) return false;
+            }
+            if (relative.empty()) break;
+            relative = relative.parent_path();
+        }
+    }
+    return true;
 }
 
 } // namespace ninfer::io

@@ -11,11 +11,6 @@ from .model import Parameter
 from .recipe import Recipe
 from .sources.logical import array_source, gather_source
 
-DEFAULT_RANKING = (
-    Path(__file__).resolve().parents[1]
-    / "freq_corpus/fixtures/ranking/ranking.train.counts.i64"
-)
-
 
 def select_shortlist(total: np.ndarray, n: int, force_include=()) -> np.ndarray:
     counts = np.asarray(total, dtype=np.int64)
@@ -45,22 +40,22 @@ def select_shortlist(total: np.ndarray, n: int, force_include=()) -> np.ndarray:
 def add_proposal(
     recipe: Recipe,
     *,
-    ranking: str | Path = DEFAULT_RANKING,
+    ranking: str | Path | None = None,
     rows: int | None = 131072,
     source=None,
     format="q4_g64_fp16",
 ) -> None:
-    """Keep every physical vocabulary row when rows is None; otherwise select a shortlist."""
+    """Use all rows when rows is None, or select a shortlist from explicit counts."""
     model = recipe.model
     if "proposal/head" in model.parameters:
         raise ValueError("proposal head already configured")
     inputs = tuple(
         component + "/final_hidden"
-        for component in ("mtp", "dflash", "dflash2")
+        for component in ("mtp", "dflash", "dflash2", "dspark")
         if component in model.components
     )
     if not inputs:
-        raise ValueError("proposal head requires mtp, dflash or dflash2")
+        raise ValueError("proposal head requires mtp, dflash, dflash2 or dspark")
     if source is None:
         selections = recipe.selections["text/output_head"]
         if len(selections) != 1:
@@ -70,9 +65,14 @@ def add_proposal(
         source = selections[0].source
     ids = None
     if rows is not None:
-        vocab = model.config["vocab_size"]
+        if ranking is None:
+            raise ValueError("indexed proposal requires --ranking PATH with int64 vocabulary counts")
         ranking = Path(ranking)
-        if ranking.stat().st_size == 0 or ranking.stat().st_size % (vocab * 8):
+        if not ranking.is_file():
+            raise ValueError(f"indexed proposal requires an existing --ranking file: {ranking}")
+        vocab = model.config["vocab_size"]
+        size = ranking.stat().st_size
+        if size == 0 or size % (vocab * 8):
             raise ValueError("ranking must contain complete int64 vocabulary rows")
         total = np.fromfile(ranking, dtype="<i8", count=vocab)
         selected = select_shortlist(
@@ -89,11 +89,12 @@ def add_proposal(
         )
     )
     recipe.add_parameter("proposal/head")
+    row_fp8 = format == "fp8_e4m3fn_row_bf16"
     recipe.assign(
         "proposal/head",
         format=format,
-        method="grouped_mse",
-        activation_policy="A16Only",
+        method="quantize_fp8_row" if row_fp8 else "quantize_grouped",
+        activation_policy="AllowA8" if row_fp8 else "A16Only",
     )
     if ids is not None:
         model.add(
@@ -109,15 +110,19 @@ def add_proposal(
 
 
 def add_official_proposal(
-    recipe: Recipe, *, ranking=DEFAULT_RANKING, rows: int | None = 131072
+    recipe: Recipe, *, ranking: str | Path | None = None, rows: int | None = 131072
 ) -> None:
     if recipe.model.proposal_domain == "full":
         rows = None
-    elif recipe.model.proposal_domain != "indexed":
+    elif recipe.model.proposal_domain == "indexed":
+        if rows is None:
+            raise ValueError("indexed proposal requires a shortlist size")
+    else:
         raise ValueError("unknown architecture proposal domain")
     add_proposal(
         recipe,
         ranking=ranking,
         rows=rows,
         source=recipe.model.parameters["text/output_head"].source,
+        format=recipe.provenance.get("default_proposal_format", "q4_g64_fp16"),
     )

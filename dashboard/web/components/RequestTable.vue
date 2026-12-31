@@ -1,92 +1,88 @@
 <script setup lang="ts">
-import type { RequestRow } from '../../shared/types.js';
-import { age, ms, number, tokens } from '../format.js';
-
-defineProps<{
-  rows: RequestRow[];
-  completed: RequestRow[];
-  maxContext: number;
-  now: number;
-  historical: boolean;
-  more: boolean;
-}>();
-const emit = defineEmits<{ select: [row: RequestRow]; loadMore: [] }>();
-
-function trace(row: RequestRow): string {
-  if (row.trace.length < 2) return '';
-  const maximum = Math.max(1, ...row.trace.map((point) => point.speed));
-  const start = row.trace[0].at;
-  const span = Math.max(1, row.trace.at(-1)!.at - start);
-  return row.trace
-    .map(
-      (point, i) =>
-        `${i ? 'L' : 'M'}${(((point.at - start) * 96) / span).toFixed(1)},${(20 - (point.speed / maximum) * 16).toFixed(1)}`,
-    )
-    .join(' ');
-}
+import type { RequestRecord } from '../../shared/types.js';
+import {
+  formatClock,
+  formatInt,
+  formatMs,
+  label,
+  number,
+  phaseTone,
+  timestamp,
+  truncateId,
+} from '../format.js';
+defineProps<{ rows: RequestRecord[]; compact?: boolean; loading?: boolean }>();
+defineEmits<{ select: [request: RequestRecord] }>();
+const phases = ['queue', 'prefill', 'pd_transfer', 'decode'] as const;
+const tone = { queue: 'muted', prefill: 'prefill', pd_transfer: 'transfer', decode: 'decode' };
 </script>
-
 <template>
-  <section class="requests-panel">
-    <div class="section-heading">
-      <span class="label">{{ historical ? 'Request history' : 'Requests' }}</span
-      ><span class="mono muted">{{ rows.length }} {{ historical ? 'shown' : 'active' }}</span>
+  <div class="table-wrap">
+    <table class="request-table" :class="{ compact }">
+      <thead>
+        <tr>
+          <th>Request</th>
+          <th>Phase</th>
+          <th v-if="!compact">Model · API</th>
+          <th>Ingress / route</th>
+          <th>Prompt<small>cached / computed</small></th>
+          <th>Output<small>incl. reasoning</small></th>
+          <th>TTFT <small>ms</small></th>
+          <th>TPOT <small>ms</small></th>
+          <th>E2E <small>ms</small></th>
+          <th class="waterfall-cell">Phases</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="r in rows" :key="r.request_id" class="action-row" @click="$emit('select', r)">
+          <td>
+            <button class="link mono" @click.stop="$emit('select', r)">#{{ r.request_id }}</button
+            ><small :title="timestamp(r.started_unix_ms)">{{
+              formatClock(r.started_unix_ms)
+            }}</small>
+          </td>
+          <td>
+            <span class="pill" :class="phaseTone(r.phase)">{{ label(r.phase) }}</span>
+          </td>
+          <td v-if="!compact" :title="r.model">
+            {{ truncateId(r.model) }}<small>{{ r.api }}</small>
+          </td>
+          <td>
+            {{ r.ingress }}<small>{{ r.route_mode || '—' }}</small>
+          </td>
+          <td>
+            {{ formatInt(r.prompt_tokens)
+            }}<small
+              >{{ formatInt(r.cached_prompt_tokens) }} /
+              {{ formatInt(r.computed_prefill_tokens) }}</small
+            >
+          </td>
+          <td>
+            {{ formatInt(r.completion_tokens) }}
+            <small>{{ r.reasoning_tokens ? 'incl. ' + formatInt(r.reasoning_tokens) : '—' }}</small>
+          </td>
+          <td>{{ number(r.timings_ms.ttft) }}</td>
+          <td>{{ number(r.timings_ms.tpot) }}</td>
+          <td>{{ number(r.timings_ms.e2e) }}</td>
+          <td>
+            <div class="waterfall">
+              <span
+                v-for="key in phases"
+                :key="key"
+                :title="label(key) + ' · ' + formatMs(r.timings_ms[key])"
+                :style="{ flexGrow: r.timings_ms[key], background: 'var(--' + tone[key] + ')' }"
+              />
+            </div>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <div v-if="!rows.length" class="empty">
+      {{ loading ? 'Loading requests…' : 'No matching requests' }}
     </div>
-    <div class="request-scroll">
-      <div class="request-grid request-head label">
-        <span>Phase</span><span>ID</span><span>Age</span><span>Context</span><span>Speed</span
-        ><span>TTFT</span
-        ><span class="request-gen" data-priority="optional">Gen</span
-        ><span class="trace-column" data-priority="optional">Trace</span>
-      </div>
-      <template v-for="(group, index) in [rows, completed]" :key="index">
-        <div v-if="index && group.length" class="request-divider label">Recently completed</div>
-        <button
-          v-for="row in group"
-          :key="`${row.instanceId}:${row.id}`"
-          class="request-grid request-row"
-          :class="[`phase-${row.phase}`, { finished: row.terminal }]"
-          @click="emit('select', row)"
-        >
-          <span class="request-phase mono">{{ row.phase }}</span>
-          <span class="request-id mono">#{{ row.id }}</span>
-          <span class="request-age mono">{{
-            age(
-              ((row.endedAt ?? (row.terminal ? row.lastSeen : now)) -
-                (row.receivedAt ?? row.firstSeen)) /
-                1000,
-            )
-          }}</span>
-          <span class="request-context"
-            ><span class="context-track"
-              ><span
-                :style="{
-                  width: `${Math.min(100, ((row.contextTokens ?? 0) / Math.max(1, maxContext)) * 100)}%`,
-                }" /></span
-            ><span class="mono"
-              >{{ tokens(row.contextTokens)
-              }}<span class="muted"> / {{ tokens(maxContext) }}</span></span
-            ></span
-          >
-          <span class="request-speed mono"
-            >{{ number(row.phase === 'replay' ? row.replaySpeed : row.speed)
-            }}<small v-if="(row.phase === 'replay' ? row.replaySpeed : row.speed) != null">
-              tok/s</small
-            ></span
-          >
-          <span class="request-ttft mono">{{ ms(row.ttftMs) }}</span>
-          <span class="request-gen mono" data-priority="optional">{{ tokens(row.generatedTokens) }}</span>
-          <svg class="trace-column request-trace" viewBox="0 0 100 24" data-priority="optional" aria-hidden="true">
-            <path :d="trace(row)" />
-          </svg>
-        </button>
-      </template>
-      <div v-if="!rows.length && !completed.length" class="empty-state">
-        {{ historical ? 'No observed requests in this range' : 'No active requests' }}
-      </div>
-      <button v-if="more" class="text-button load-more" @click="emit('loadMore')">
-        Load more requests
-      </button>
-    </div>
-  </section>
+  </div>
+  <div class="swatches table-key">
+    <span v-for="key in phases" :key="key"
+      ><i :class="tone[key]" />{{ key === 'pd_transfer' ? 'P/D transfer' : label(key) }}</span
+    >
+  </div>
 </template>

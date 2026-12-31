@@ -46,10 +46,38 @@ class Mxfp8Format:
 
 
 @dataclass(frozen=True, slots=True)
+class Fp4G256Format:
+    """Packed E2M1 weights with one FP32 multiplier per K256 group."""
+
+    name: str
+    group_size: int = 256
+    scale_format: str = "fp32"
+
+
+@dataclass(frozen=True, slots=True)
+class Exl3Format:
+    """Closed 16x16 mul1 trellis with independent input and output transforms."""
+
+    name: str
+    bits: int
+
+
+@dataclass(frozen=True, slots=True)
 class Fp8RowFormat:
     """E4M3FN weights with one BF16 multiplier per logical row."""
 
     name: str
+
+
+@dataclass(frozen=True, slots=True)
+class IntRowFormat:
+    """Two's-complement codes with one signed FP32 multiplier per logical row."""
+
+    name: str
+    bits: int
+    qmin: int
+    qmax: int
+    scale_format: str = "fp32"
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +107,10 @@ NumericFormat: TypeAlias = (
     | QuantFormat
     | Nvfp4Format
     | Mxfp8Format
+    | Fp4G256Format
+    | Exl3Format
     | Fp8RowFormat
+    | IntRowFormat
     | Fp8BlockFormat
     | Nf4Format
 )
@@ -96,7 +127,13 @@ Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -128, 127)
 NVFP4 = Nvfp4Format("nvfp4", 16)
 NVFP4_MUL = Nvfp4Format("nvfp4_mul", 16, "multiply")
 MXFP8 = Mxfp8Format("mxfp8")
+EXL3_FORMATS = MappingProxyType({
+    f"exl3_mul1_b{bits}": Exl3Format(f"exl3_mul1_b{bits}", bits) for bits in (2, 3, 4)
+})
+FP4_E2M1_G256_FP32 = Fp4G256Format("fp4_e2m1_g256_fp32")
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16")
+INT8_ROW_FP32 = IntRowFormat("int8_row_fp32", 8, -128, 127)
+INT4_ROW_FP32 = IntRowFormat("int4_row_fp32", 4, -8, 7)
 FP8_E4M3FN_BLOCK128X128_BF16 = Fp8BlockFormat("fp8_e4m3fn_block128x128_bf16")
 FP8_E4M3FN_BLOCK128X128_FP32 = Fp8BlockFormat(
     "fp8_e4m3fn_block128x128_fp32", scale_format="fp32"
@@ -131,7 +168,11 @@ QUANT_FORMATS = MappingProxyType(
 )
 NVFP4_FORMATS = MappingProxyType({item.name: item for item in (NVFP4, NVFP4_MUL)})
 MXFP8_FORMATS = MappingProxyType({MXFP8.name: MXFP8})
+FP4_G256_FORMATS = MappingProxyType({FP4_E2M1_G256_FP32.name: FP4_E2M1_G256_FP32})
 FP8_ROW_FORMATS = MappingProxyType({FP8_E4M3FN_ROW_BF16.name: FP8_E4M3FN_ROW_BF16})
+INT_ROW_FORMATS = MappingProxyType(
+    {item.name: item for item in (INT8_ROW_FP32, INT4_ROW_FP32)}
+)
 FP8_BLOCK_FORMATS = MappingProxyType(
     {
         item.name: item
@@ -145,7 +186,10 @@ NUMERIC_FORMATS = MappingProxyType(
         **QUANT_FORMATS,
         **NVFP4_FORMATS,
         **MXFP8_FORMATS,
+        **FP4_G256_FORMATS,
+        **EXL3_FORMATS,
         **FP8_ROW_FORMATS,
+        **INT_ROW_FORMATS,
         **FP8_BLOCK_FORMATS,
         **NF4_FORMATS,
     }
@@ -202,6 +246,16 @@ def valid_fp8_row_scale_word(word: int) -> bool:
     return math.isfinite(value)
 
 
+def valid_signed_fp32_word(word: int) -> bool:
+    """Accept all finite IEEE binary32 words, including both signs of zero."""
+
+    return (
+        type(word) is int
+        and 0 <= word <= 0xFFFFFFFF
+        and (word & 0x7F800000) != 0x7F800000
+    )
+
+
 def valid_positive_fp32_word(word: int) -> bool:
     """Return whether an IEEE binary32 word represents a finite positive value."""
 
@@ -231,7 +285,12 @@ __all__ = [
     "NVFP4",
     "NVFP4_MUL",
     "MXFP8",
+    "FP4_E2M1_G256_FP32",
+    "EXL3_FORMATS",
+    "Exl3Format",
     "FP8_E4M3FN_ROW_BF16",
+    "INT8_ROW_FP32",
+    "INT4_ROW_FP32",
     "FP8_E4M3FN_BLOCK128X128_BF16",
     "FP8_E4M3FN_BLOCK128X128_FP32",
     "NF4_G16_E4M3FN",
@@ -243,14 +302,18 @@ __all__ = [
     "QUANT_FORMATS",
     "NVFP4_FORMATS",
     "MXFP8_FORMATS",
+    "FP4_G256_FORMATS",
     "FP8_ROW_FORMATS",
+    "INT_ROW_FORMATS",
     "FP8_BLOCK_FORMATS",
     "NUMERIC_FORMATS",
     "DirectFormat",
     "QuantFormat",
     "Nvfp4Format",
     "Mxfp8Format",
+    "Fp4G256Format",
     "Fp8RowFormat",
+    "IntRowFormat",
     "Fp8BlockFormat",
     "NumericFormat",
     "get_format",
@@ -260,4 +323,5 @@ __all__ = [
     "valid_fp8_weight_word",
     "valid_nvfp4_scale_word",
     "valid_positive_fp32_word",
+    "valid_signed_fp32_word",
 ]

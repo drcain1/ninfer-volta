@@ -1,0 +1,453 @@
+#include "qwen3_5/program/internal.h"
+
+#include "ninfer/core/transfer.h"
+#include "ninfer/ops/indexing.h"
+#include "ninfer/ops/sampling.h"
+#include "ninfer/ops/sequence.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace ninfer::models::qwen3_5 {
+
+StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
+                                                    const EnvelopeSyncInfo& si) {
+    const auto& cmd          = ctx.command;
+    const auto& exec         = ctx.compute_stream;
+    auto& ws                 = ctx.workspace;
+    const std::int32_t H     = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
+    const std::int32_t S_all = static_cast<std::int32_t>(cmd.work.size());
+    if (S_all <= 0) { return StepSubmitStatus::Completed; }
+
+    auto work_token_len = [](const model::SequenceStepWork& w) -> std::int32_t {
+        if (w.kind == model::SequenceWorkKind::Prefill) {
+            return static_cast<std::int32_t>(w.input_tokens.size());
+        }
+        return 1;
+    };
+
+    // P1-1: Reuse pre-allocated host scratch vectors (0 heap allocations per steady-state step).
+    auto& rs             = ragged_scratch;
+    auto& active_indices = rs.active_indices;
+    active_indices.resize(cmd.work.size());
+    for (std::size_t idx = 0; idx < cmd.work.size(); ++idx) { active_indices[idx] = idx; }
+    const std::int32_t S = static_cast<std::int32_t>(active_indices.size());
+
+    auto& h_tokens          = rs.h_tokens;
+    auto& h_pos_1d          = rs.h_pos_1d;
+    auto& h_cu              = rs.h_cu;
+    auto& h_rows            = rs.h_rows;
+    auto& h_src_st          = rs.h_src_st;
+    auto& h_dst_st          = rs.h_dst_st;
+    auto& h_sample_cols     = rs.h_sample_cols;
+    auto& h_sample_rows     = rs.h_sample_rows;
+    h_tokens.clear();
+    h_pos_1d.clear();
+    h_cu.assign(static_cast<std::size_t>(S + 1), 0);
+    h_rows.assign(static_cast<std::size_t>(S), 0);
+    h_src_st.assign(static_cast<std::size_t>(S),
+                    static_cast<std::int64_t>(context::kInvalidByteOffset));
+    h_dst_st.assign(static_cast<std::size_t>(S),
+                    static_cast<std::int64_t>(context::kInvalidByteOffset));
+    h_sample_cols.clear();
+    h_sample_rows.clear();
+
+    const bool any_mrope = std::ranges::any_of(cmd.work, [](const auto& w) {
+        return w.mrope.enabled || w.mrope.host_positions_handle || !w.multimodal_slices.empty();
+    });
+    for (std::int32_t s = 0; s < S; ++s) {
+        const std::size_t widx = active_indices[static_cast<std::size_t>(s)];
+        const auto& w          = cmd.work[widx];
+        const std::int32_t n = work_token_len(w);
+        h_cu[static_cast<std::size_t>(s + 1)] = h_cu[static_cast<std::size_t>(s)] + n;
+        h_rows[static_cast<std::size_t>(s)]   = static_cast<std::int32_t>(w.table_row);
+        h_src_st[static_cast<std::size_t>(s)] =
+            w.zero_init_state ? static_cast<std::int64_t>(context::kInvalidByteOffset)
+                              : static_cast<std::int64_t>(w.src_state_offset);
+        h_dst_st[static_cast<std::size_t>(s)] = static_cast<std::int64_t>(w.dst_state_offset);
+
+        // Logical KV-cache slot index MUST always be monotonic w.token_offset + i
+        // (never shifted by negative M-RoPE t_delta, which belongs strictly to h_pos_3d).
+        for (std::int32_t i = 0; i < n; ++i) {
+            const std::int32_t tok_i =
+                (static_cast<std::size_t>(i) < w.input_tokens.size())
+                    ? w.input_tokens[static_cast<std::size_t>(i)]
+                    : 0;
+            h_tokens.push_back(tok_i);
+            h_pos_1d.push_back(static_cast<std::int32_t>(w.token_offset) + i);
+        }
+        if (w.sample && n > 0) {
+            h_sample_cols.push_back(h_cu[static_cast<std::size_t>(s + 1)] - 1);
+            h_sample_rows.push_back(static_cast<std::int32_t>(w.table_row));
+        }
+    }
+    const std::int32_t N = static_cast<std::int32_t>(h_tokens.size());
+    if (N <= 0) { return StepSubmitStatus::Completed; }
+
+    std::int32_t max_seqlen = 0;
+    for (std::int32_t s = 0; s < S; ++s) {
+        max_seqlen = std::max(max_seqlen, h_cu[static_cast<std::size_t>(s + 1)] -
+                                              h_cu[static_cast<std::size_t>(s)]);
+    }
+
+    auto vis_art       = prepare_vision_and_mrope(ctx, active_indices, h_cu, S, N, H, any_mrope);
+    auto& h_pos_3d     = vis_art.h_pos_3d;
+    Tensor vis_feats_t = vis_art.vis_feats_t;
+    auto& h_vis_cols   = vis_art.h_vis_cols;
+
+    // Precompute all host metadata arrays (MTP + sampling) so EVERYTHING uploads in ONE async H2D.
+    auto& h_skip_first  = rs.h_skip_first;
+    auto& h_prev_active = rs.h_prev_active;
+    auto& h_pair_cu     = rs.h_pair_cu;
+    h_skip_first.assign(static_cast<std::size_t>(S), 1);
+    h_prev_active.assign(static_cast<std::size_t>(S), 0);
+    h_pair_cu.assign(static_cast<std::size_t>(S + 1), 0);
+    std::int32_t n_pairs         = 0;
+    std::int32_t pair_max_seqlen = 0;
+    const bool has_mtp_local     = (st.weights.owns_lm_head && st.mtp_exec != nullptr);
+    const bool has_mtp_kv = (has_mtp_local && st.ctx_layout.mtp_kv_track_id != UINT32_MAX);
+    if (has_mtp_local) {
+        for (std::int32_t s = 0; s < S; ++s) {
+            if (cmd.work[active_indices[static_cast<std::size_t>(s)]].token_offset > 0U) {
+                h_skip_first[static_cast<std::size_t>(s)]  = 0;
+                h_prev_active[static_cast<std::size_t>(s)] = 1;
+            }
+        }
+        if (has_mtp_kv) {
+            for (std::int32_t s = 0; s < S; ++s) {
+                const std::int32_t len = h_cu[static_cast<std::size_t>(s + 1)] -
+                                         h_cu[static_cast<std::size_t>(s)];
+                const std::int32_t cnt =
+                    std::max(0, len - h_skip_first[static_cast<std::size_t>(s)]);
+                n_pairs += cnt;
+                pair_max_seqlen                           = std::max(pair_max_seqlen, cnt);
+                h_pair_cu[static_cast<std::size_t>(s + 1)] = n_pairs;
+            }
+        }
+    }
+    auto& h_mtp_ones = rs.h_mtp_ones;
+    h_mtp_ones.clear();
+    if (n_pairs > 0) { h_mtp_ones.assign(static_cast<std::size_t>(n_pairs), 1); }
+
+    const std::int32_t B_samp = static_cast<std::int32_t>(h_sample_cols.size());
+    const std::int32_t B_samp_eff =
+        (si.coupled && vtp_replicas > 1U) ? std::max(B_samp, si.max_samp) : B_samp;
+
+    if (st.weights.owns_lm_head && B_samp_eff > B_samp) {
+        h_sample_cols.resize(static_cast<std::size_t>(B_samp_eff), -1);
+        h_sample_rows.resize(static_cast<std::size_t>(B_samp_eff), 0);
+    }
+
+    // Pack compact ragged dynamic metadata into pinned slot -> single async H2D!
+    auto* pbase     = static_cast<std::byte*>(st.slot_ragged_meta_pinned[cmd.flight_slot].data());
+    std::size_t cur = 0U;
+    auto pack       = [&](const void* src, std::size_t bytes) -> std::size_t {
+        cur             = align_up(cur, 64U);
+        std::size_t off = cur;
+        if (off > st.ragged_meta_dev.size() || bytes > st.ragged_meta_dev.size() - off) {
+            throw std::length_error("Qwen35: ragged step metadata exceeds planned capacity");
+        }
+        if (bytes > 0U) { std::memcpy(pbase + off, src, bytes); }
+        cur += bytes;
+        return off;
+    };
+    auto rdev = [&](std::size_t off, DType dt, std::initializer_list<std::int32_t> dims) {
+        return Tensor(st.ragged_meta_dev.span().subspan(off, st.ragged_meta_dev.size() - off), dt,
+                      dims);
+    };
+
+    std::size_t tok_off = 0U, p1d_off = 0U, p3d_off = 0U, cu_off = 0U, row_off = 0U;
+    std::size_t sst_off = 0U, dst_off = 0U, vcol_off = 0U;
+    std::size_t mtp_act_off = 0U, mtp_skip_off = 0U, mtp_pcu_off = 0U, mtp_ones_off = 0U;
+    std::size_t srows_off = 0U, scols_off = 0U;
+
+    std::size_t all_pos_off = 0, previous_off = 0;
+    if (any_mrope) {
+        all_pos_off  = pack(h_pos_3d.data(), h_pos_3d.size() * sizeof(std::int32_t));
+        p3d_off      = all_pos_off;
+        previous_off = p3d_off + 3U * N * sizeof(std::int32_t);
+    }
+    auto& mtp_vision = rs.mtp_vision;
+    mtp_vision.clear();
+    tok_off = pack(h_tokens.data(), h_tokens.size() * sizeof(std::int32_t));
+    p1d_off = pack(h_pos_1d.data(), h_pos_1d.size() * sizeof(std::int32_t));
+    cu_off  = pack(h_cu.data(), h_cu.size() * sizeof(std::int32_t));
+    row_off = pack(h_rows.data(), h_rows.size() * sizeof(std::int32_t));
+    sst_off = pack(h_src_st.data(), h_src_st.size() * sizeof(std::int64_t));
+    dst_off = pack(h_dst_st.data(), h_dst_st.size() * sizeof(std::int64_t));
+    if (!h_vis_cols.empty()) {
+        vcol_off = pack(h_vis_cols.data(), h_vis_cols.size() * sizeof(std::int32_t));
+        if (n_pairs > 0) {
+            // Split the encoder view only at unpaired fresh-row starts. Resumed
+            // rows keep column zero and pair it with the prior conditioning state.
+            std::size_t row  = 0;
+            const auto count = static_cast<std::int32_t>(h_vis_cols.size());
+            for (auto& col : h_vis_cols) {
+                while (col >= h_cu[row + 1]) ++row;
+                const auto local = col - h_cu[row] - h_skip_first[row];
+                col              = local < 0 ? -1 : h_pair_cu[row] + local;
+            }
+            const auto off = pack(h_vis_cols.data(), h_vis_cols.size() * sizeof(std::int32_t));
+            std::int32_t begin = 0;
+            const auto add_run = [&](std::int32_t end) {
+                if (end == begin) return;
+                mtp_vision.push_back(
+                    {vis_feats_t.slice(1, begin, end - begin),
+                     rdev(off + begin * sizeof(std::int32_t), DType::I32, {end - begin})});
+            };
+            for (std::int32_t i = 0; i < count; ++i) {
+                if (h_vis_cols[i] >= 0) continue;
+                add_run(i);
+                begin = i + 1;
+            }
+            add_run(count);
+        }
+    }
+    if (has_mtp_local) {
+        mtp_act_off = pack(h_prev_active.data(), h_prev_active.size() * sizeof(std::int32_t));
+        if (n_pairs > 0) {
+            mtp_skip_off = pack(h_skip_first.data(), h_skip_first.size() * sizeof(std::int32_t));
+            mtp_pcu_off  = pack(h_pair_cu.data(), h_pair_cu.size() * sizeof(std::int32_t));
+            mtp_ones_off = pack(h_mtp_ones.data(), h_mtp_ones.size() * sizeof(std::int32_t));
+        }
+    }
+    if (st.weights.owns_lm_head && B_samp_eff > 0) {
+        srows_off = pack(h_sample_rows.data(),
+                         static_cast<std::size_t>(B_samp_eff) * sizeof(std::int32_t));
+        scols_off = pack(h_sample_cols.data(),
+                         static_cast<std::size_t>(B_samp_eff) * sizeof(std::int32_t));
+    }
+    if (cur > 0U) {
+        copy_bytes_async(st.ragged_meta_dev.span().subspan(0U, cur),
+                         st.slot_ragged_meta_pinned[cmd.flight_slot].span().subspan(0U, cur), exec);
+    }
+
+    Tensor previous_rope{};
+    if (any_mrope) {
+        if (S > 0) { previous_rope = rdev(previous_off, DType::I32, {3, S}); }
+        if (st.weights.owns_embedding) {
+            auto broadcast = [&](Tensor t) {
+                group_broadcast(st.comm_bindings.tp_group, t, 0U, exec);
+                group_broadcast(st.comm_bindings.pcp_group, t, 0U, exec);
+            };
+            broadcast(rdev(all_pos_off, DType::I32, {static_cast<int>(h_pos_3d.size())}));
+        }
+    }
+
+    Tensor norm_h{};
+    Tensor raw_h{};
+    Tensor dflash_cap_act{};
+    ops::StateImageBatchView state_view_act{};
+    ops::RaggedBatchView batch_act{};
+
+    // Unified communication slot widths: under coupled DP (cross-replica EP/VTP),
+    // every replica uses the domain maximum so ZeroSource and active ranks
+    // submit identical collective counts.
+    const std::int32_t text_slot = si.coupled ? std::max(N, si.max_tokens) : N;
+    const std::int32_t mtp_slot  = si.coupled ? std::max(n_pairs, si.max_mtp_pairs) : n_pairs;
+
+    const auto moe_regime =
+        si.coupled ? (si.domain_any_ragged ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode)
+                   : comm::MoeRegime::Prefill;
+
+    state_view_act.arena_base  = arena_span(ctx.device_arena);
+    state_view_act.src_offsets = rdev(sst_off, DType::I64, {S});
+    state_view_act.dst_offsets = rdev(dst_off, DType::I64, {S});
+    state_view_act.image_bytes = st.ctx_layout.compiled.device_state_bytes;
+    state_view_act.num_seqs    = S;
+
+    Tensor tok_act_t       = rdev(tok_off, DType::I32, {N});
+    batch_act.cu_seqlens   = rdev(cu_off, DType::I32, {S + 1});
+    batch_act.table_rows   = rdev(row_off, DType::I32, {S});
+    batch_act.positions    = rdev(p1d_off, DType::I32, {N});
+    batch_act.num_seqs     = S;
+    batch_act.total_tokens = N;
+    batch_act.max_seqlen   = max_seqlen;
+
+    Tensor vis_cols_t{};
+    if (!h_vis_cols.empty()) {
+        vis_cols_t = rdev(vcol_off, DType::I32, {static_cast<std::int32_t>(h_vis_cols.size())});
+    }
+
+    // Capture previous chunk's continuation_hidden BEFORE forward_ragged overwrites it
+    Tensor mtp_prev_h{};
+    if (has_mtp_local) {
+        mtp_prev_h   = Tensor(st.ragged_mtp_previous_hidden.span(), DType::BF16, {H, S});
+        Tensor act_t = rdev(mtp_act_off, DType::I32, {S});
+        ops::gather_state_field(state_view_act,
+                                st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx), 0,
+                                act_t, mtp_prev_h, exec);
+    }
+
+    auto main_kv = st.ctx_layout.bind_paged_track(
+        st.ctx_layout.main_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool, local_cp_rank,
+        local_cp_size);
+
+    Tensor pos_t =
+        any_mrope ? rdev(p3d_off, DType::I32, {N, 3}) : rdev(p1d_off, DType::I32, {N});
+    RaggedTextStepInput rin{};
+    rin.token_ids       = tok_act_t;
+    rin.positions       = pos_t;
+    rin.previous_rope   = previous_rope;
+    rin.batch           = batch_act;
+    rin.main_kv         = main_kv;
+    rin.state           = state_view_act;
+    rin.vision_features = vis_feats_t;
+    rin.vision_dst_cols = vis_cols_t;
+    rin.microbatch_id   = cmd.microbatch_id;
+    rin.slot_tokens     = text_slot;
+    rin.moe_regime      = moe_regime;
+
+    const auto relay_win =
+        common::dflash::plan_dflash_ragged_relay_window(st.dflash_relay, h_cu, max_seqlen);
+    const auto relay_dev_win = common::dflash::bind_dflash_ragged_relay_device_window(
+        relay_win, batch_act, st.weights.owns_lm_head, ws, exec);
+    Tensor dflash_relay_buf{};
+    if (st.dflash_relay.needs_relay_buffer()) {
+        dflash_relay_buf = ws.alloc_tensor(
+            DType::BF16,
+            {H, relay_win.total_tokens, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)});
+    }
+
+    const auto outputs = PrefillOutputs::allocate(
+        ws, H, N, st.weights.owns_lm_head && B_samp > 0, st.mtp_exec != nullptr,
+        st.dflash_exec ? static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size()) : 0,
+        st.dflash_relay.active ? relay_win.total_tokens : N);
+    norm_h                  = outputs.norm;
+    raw_h                   = outputs.raw;
+    dflash_cap_act          = outputs.captures;
+    rin.dflash_captures     = dflash_cap_act;
+    rin.dflash_relay_buf    = dflash_relay_buf;
+    rin.dflash_relay_window = relay_dev_win.clipped ? &relay_dev_win : nullptr;
+
+    st.text_exec->forward_ragged(rin, norm_h, raw_h.data != nullptr ? &raw_h : nullptr, ws, exec);
+
+    if (!st.weights.owns_lm_head) {
+        slot_had_output[cmd.flight_slot]    = false;
+        slot_output_layout[cmd.flight_slot] = OutputStagingLayout{};
+        return StepSubmitStatus::Completed;
+    }
+
+    // MTP ragged history population via Wave 1 prepare_causal_pairs!
+    if (has_mtp_kv) {
+        if (n_pairs > 0) {
+            auto msc      = ws.scope();
+            Tensor skip_t = rdev(mtp_skip_off, DType::I32, {S});
+            Tensor pcu_t  = rdev(mtp_pcu_off, DType::I32, {S + 1});
+            Tensor pen_t  = rdev(mtp_ones_off, DType::I32, {n_pairs});
+            Tensor phid_t = ws.alloc_tensor(DType::BF16, {H, n_pairs});
+            Tensor pids_t = ws.alloc_tensor(DType::I32, {n_pairs});
+            Tensor ppos_t = ws.alloc_tensor(DType::I32, {n_pairs});
+
+            ops::RaggedCausalPairInputs cpin{};
+            cpin.ragged          = batch_act;
+            cpin.hidden          = raw_h;
+            cpin.previous_hidden = mtp_prev_h;
+            cpin.ids             = tok_act_t;
+            cpin.positions       = batch_act.positions;
+            cpin.skip_first      = skip_t;
+            if (any_mrope) {
+                cpin.rope          = rdev(p3d_off, DType::I32, {N, 3});
+                cpin.previous_rope = previous_rope;
+            }
+
+            ops::RaggedCausalPairOutputs cpout{};
+            cpout.ragged.cu_seqlens   = pcu_t;
+            cpout.ragged.table_rows   = batch_act.table_rows;
+            cpout.ragged.positions    = ppos_t;
+            cpout.ragged.num_seqs     = S;
+            cpout.ragged.total_tokens = n_pairs;
+            cpout.ragged.max_seqlen   = pair_max_seqlen;
+            cpout.hidden              = phid_t;
+            cpout.ids                 = pids_t;
+            cpout.positions           = ppos_t;
+            if (any_mrope) { cpout.rope = ws.alloc_tensor(DType::I32, {n_pairs, 3}); }
+            ops::prepare_causal_pairs(cpin, cpout, exec);
+
+            auto mtp_kv = st.ctx_layout.bind_paged_track(
+                st.ctx_layout.mtp_kv_track_id, arena_span(ctx.device_arena), ctx.aux_pool,
+                local_cp_rank, local_cp_size);
+            st.mtp_exec->forward_ragged_history(pids_t, phid_t, pen_t, cpout.rope, cpout.ragged,
+                                                mtp_kv, ws, exec, mtp_slot, false, moe_regime,
+                                                mtp_vision);
+        } else if (mtp_slot > 0 && si.coupled) {
+            ops::RaggedBatchView empty_rb{};
+            ops::PagedKvTrackView empty_kv{};
+            st.mtp_exec->forward_ragged_history(Tensor{}, Tensor{}, Tensor{}, Tensor{}, empty_rb,
+                                                empty_kv, ws, exec, mtp_slot, true, moe_regime);
+        }
+    }
+
+    if (st.dflash_exec != nullptr && dflash_cap_act.data != nullptr) {
+        ops::PagedKvTrackView df_full{};
+        const ops::PagedKvTrackView* df_full_ptr = nullptr;
+        if (st.ctx_layout.dflash_full_kv_track_id != UINT32_MAX) {
+            df_full     = st.ctx_layout.bind_paged_track(st.ctx_layout.dflash_full_kv_track_id,
+                                                         arena_span(ctx.device_arena), ctx.aux_pool,
+                                                         local_cp_rank, local_cp_size);
+            df_full_ptr = &df_full;
+        }
+        const ops::RaggedBatchView& df_batch =
+            relay_dev_win.clipped ? relay_dev_win.clipped_batch : batch_act;
+        const std::span<const std::int32_t> df_cu =
+            relay_dev_win.clipped ? std::span<const std::int32_t>(relay_win.clipped_cu)
+                                  : std::span<const std::int32_t>(h_cu);
+        st.dflash_exec->materialize_ragged(dflash_cap_act, df_batch, state_view_act, df_full_ptr,
+                                           ws, exec, df_cu);
+    }
+
+    auto sample_and_stage = [&](const Tensor& samp_h, const Tensor& srows_t, int B_out, int B_eff) {
+        const auto sampling    = stage_prefill_sampling(ctx, B_eff);
+        Tensor sout_t = ws.alloc_tensor(DType::I32, {B_eff});
+        const bool any_lp      = sampling.any_logprobs;
+        const int eff_top_lp_k = sampling.max_top_logprobs;
+        const auto lp = make_batched_logprob_outputs(B_eff, 1, any_lp, eff_top_lp_k);
+        st.vocab_exec->sample_step(samp_h, st.weights.output_head.weight, sampling.batch,
+                                   ops::SamplePurpose::Prefill, sout_t, {}, ws, exec, &lp);
+        Tensor last(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
+        st.vocab_exec->commit_and_sync_penalties(sout_t, {}, srows_t, sampling.batch,
+                                                 st.vtp_peers.is_replica_token_authority, last, {},
+                                                 {}, ws, exec);
+        if (B_out > 0) {
+            const auto sl = OutputStagingLayout::compute(B_out, 1, false, any_lp, eff_top_lp_k);
+            slot_output_layout[cmd.flight_slot] = sl;
+            copy_bytes_async(ctx.output_staging.subspan(sl.tok_off, sl.tok_bytes),
+                             sout_t.const_memory_span().subspan(0, sl.tok_bytes), exec);
+            if (sl.has_logprobs) {
+                copy_bytes_async(ctx.output_staging.subspan(sl.slp_off, sl.slp_bytes),
+                                 g_sampled_logprobs.const_memory_span().subspan(0, sl.slp_bytes),
+                                 exec);
+                if (sl.tid_bytes > 0U) {
+                    copy_bytes_async(ctx.output_staging.subspan(sl.tid_off, sl.tid_bytes),
+                                     g_top_token_ids.const_memory_span().subspan(0, sl.tid_bytes),
+                                     exec);
+                    copy_bytes_async(ctx.output_staging.subspan(sl.tlp_off, sl.tlp_bytes),
+                                     g_top_logprobs.const_memory_span().subspan(0, sl.tlp_bytes),
+                                     exec);
+                }
+            }
+        }
+    };
+
+    // Sample tokens for rows with w.sample == true (Prefill final chunks + MixedPacked Decode rows)
+    // P1-2: Single batched GPU gather_batch_rows replaces O(B) host copy_bytes_async loops!
+    slot_had_output[cmd.flight_slot] = (B_samp > 0);
+    if (B_samp <= 0) { slot_output_layout[cmd.flight_slot] = OutputStagingLayout{}; }
+    if (B_samp_eff > 0) {
+        auto ssc       = ws.scope();
+        Tensor samp_h  = ws.alloc_tensor(DType::BF16, {H, B_samp_eff});
+        Tensor srows_t = rdev(srows_off, DType::I32, {B_samp_eff});
+        if (B_samp > 0) {
+            Tensor norm_3d(norm_h.memory_span(), DType::BF16, {H, 1, N});
+            Tensor sh_3d(samp_h.memory_span(), DType::BF16, {H, 1, B_samp_eff});
+            Tensor scols_t = rdev(scols_off, DType::I32, {B_samp_eff});
+            ops::gather_batch_rows(norm_3d, scols_t, sh_3d, exec);
+        } else {
+            zero_device_bytes_kernel_async(samp_h.memory_span(), exec);
+        }
+        sample_and_stage(samp_h, srows_t, B_samp, B_samp_eff);
+    }
+    return StepSubmitStatus::Completed;
+}
+
+} // namespace ninfer::models::qwen3_5

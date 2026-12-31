@@ -1,57 +1,56 @@
 #pragma once
 
-#include "core/device.h"
-#include "core/tensor.h"
+#include "ninfer/core/tensor.h"
+#include "ninfer/types.h"
+
+#include <array>
+#include <cstdint>
+
+namespace ninfer {
+class ExecutionView;
+} // namespace ninfer
 
 namespace ninfer::ops {
 
-/**
- * Applies split-half NeoX RoPE in place. For pair i in [0,rotary_dim/2), angle phi(i,t), and
- * each head:
- *
- *   y[i]     = x[i] * cos(phi) - x[i+R/2] * sin(phi)
- *   y[i+R/2] = x[i+R/2] * cos(phi) + x[i] * sin(phi), R = rotary_dim.
- *
- * Dimensions [rotary_dim,head_dim) are unchanged. Supported modes are:
- *
- * - Text 1-D: positions I32 [T], either head_dim=256 with even 0<rotary_dim<=256, or the
- *   head_dim=rotary_dim=128; phi=positions[t]*theta^(-2*i/rotary_dim).
- * - Text MRoPE: positions I32 [T,3], head_dim=256, rotary_dim=64; pair i uses axis i%3 with
- *   the same frequency as Text 1-D.
- * - Vision 2-D: positions I32 [T,2], head_dim=rotary_dim=D in {64,72}; the first D/4
- *   pairs use axis 0 and the remaining pairs use axis 1, with local frequency
- *   theta^(-2*(i%(D/4))/(D/2)). Positions are stored as two contiguous coordinate axes.
- *
- * positions is contiguous and theta is positive and finite. Q/K tensors are BF16
- * [head_dim,heads,T] with positive head counts, contiguous head features and heads, and an optional
- * padded token stride. q and k must not overlap one another or positions. The Op mutates only
- * dimensions [0,rotary_dim); unrotated dimensions and token padding remain bit-exact. Empty token
- * extents perform no device work. The Op uses no workspace or persistent state. `execution`
- * supplies the stream and the selected device's positive physical SM count.
- */
-void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& q, Tensor& k,
-          CudaExecutionView execution);
+enum class RopeLayout : std::uint8_t {
+    SplitHalf   = 0, // NeoX: pair i rotates (x[i], x[i + R/2])
+    Interleaved = 1, // Adjacent-pair / MLA / Vision-2D-interleaved: pair i rotates (x[2i], x[2i+1])
+};
 
-// Single-tensor form with the same formula and storage contract. The head count comes directly
-// from x; Q versus K role does not change the transformation.
-void rope(const Tensor& positions, int rotary_dim, float theta, Tensor& x,
-          CudaExecutionView execution);
+struct RopeSpec {
+    RopeLayout layout                         = RopeLayout::SplitHalf;
+    std::int32_t rotary_dim                   = 0;       // 0 = full head_dim; else even in (0, head_dim]
+    float theta                               = 10000.0F;
+    float attention_scale                     = 1.0F;    // YaRN mscale multiplier applied to cos/sin
+    const Tensor* inv_freq                    = nullptr; // Optional Device FP32 [rotary_dim / 2] (YaRN / LongRoPE)
+    std::array<std::int32_t, 3> mrope_sections = {0, 0, 0}; // 3D M-RoPE [T,3]: {0,0,0}=unbounded interleaved (i%3), else sections
+    bool mrope_interleaved                    = false;   // 3D M-RoPE with non-zero sections: false=contiguous, true=bounded interleaved
+    bool vision_2d_swap_axes                  = false;   // 2D [T,2]: false => first half axis 0, second half axis 1; true => axis 1 then axis 0
+    std::int32_t rotary_offset                = 0;       // Feature offset in [0, head_dim - rotary_dim] (e.g. 448 for tail-64 of 512)
+    bool inverse                              = false;   // true => conjugate rotation (sin -> -sin) for post-attention inverse RoPE
+};
 
-/**
- * Applies full-head pairwise-interleaved Vision 2-D RoPE in place. Device I32 positions [N,2]
- * stores contiguous height and width axes. Adjacent feature pairs p=0..15 use width and
- * p=16..31 use height, with angle coordinate * theta^(-(p % 16)/16). The transform is
- * (even*cos - odd*sin, odd*cos + even*sin) in FP32, rounded once to BF16.
- *
- * Each operand is Device BF16 [64,H,N] with positive H, strides 2 and 128 bytes across
- * features and heads, and an even token stride of at least 128*H bytes. Operands and positions
- * must occupy disjoint storage, including inter-token padding. Positions, padding, and (0,0)
- * tokens are bit-exact. Theta must be positive and finite. Empty extents submit no device work.
- * The Op uses no workspace or persistent state and supports CUDA Graph replay.
- */
-void rope_2d_interleaved(const Tensor& positions, float theta, Tensor& q, Tensor& k,
-                         CudaExecutionView execution);
-void rope_2d_interleaved(const Tensor& positions, float theta, Tensor& x,
-                         CudaExecutionView execution);
+// In-place RoPE on Q and K (or single tensor X).
+// q, k, x: Device BF16 [head_dim, heads, T] (or [head_dim, heads, W, B]), contiguous features & heads,
+// optional padded token stride. Supports arbitrary head_dim (including head_dim = 512), non-zero
+// rotary_offset (untouched features outside [rotary_offset, rotary_offset + rotary_dim)), and inverse.
+// positions: contiguous Device I32:
+//   - 1D: [T] or [W, B] (product == total_tokens)
+//   - 2D vision: [T, 2]
+//   - 3D M-RoPE: [T, 3]
+void rope(const Tensor& positions, const RopeSpec& spec, Tensor& q, Tensor& k,
+          const ExecutionView& exec);
+void rope(const Tensor& positions, const RopeSpec& spec, Tensor& x, const ExecutionView& exec);
+
+// Fused per-head RMSNorm + RoPE in FP32 with a single BF16 writeback (no intermediate BF16 norm).
+// q_norm_weight, k_norm_weight, norm_weight: contiguous Device BF16 or FP32 [head_dim].
+// Supports arbitrary head_dim, head counts, 1D/2D/3D positions, SplitHalf/Interleaved, and unit_offset.
+void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight,
+                  const Tensor& k_norm_weight, float epsilon, const RopeSpec& spec, Tensor& q,
+                  Tensor& k, const ExecutionView& exec, bool unit_offset = false);
+
+void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, float epsilon,
+                  const RopeSpec& spec, Tensor& x, const ExecutionView& exec,
+                  bool unit_offset = false);
 
 } // namespace ninfer::ops

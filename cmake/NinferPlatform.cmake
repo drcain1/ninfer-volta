@@ -1,62 +1,80 @@
-set(NINFER_TARGET rtx5090 CACHE STRING "NInfer execution target")
-set_property(CACHE NINFER_TARGET PROPERTY STRINGS rtx5090 dgx_spark v100)
+# Discover available hardware target plugins from cmake/targets/*.cmake.
+file(GLOB _ninfer_target_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/targets/*.cmake")
+set(ninfer_valid_targets "")
+foreach(_f IN LISTS _ninfer_target_files)
+  get_filename_component(_stem "${_f}" NAME_WE)
+  list(APPEND ninfer_valid_targets "${_stem}")
+endforeach()
+list(SORT ninfer_valid_targets)
+set_property(CACHE NINFER_TARGET PROPERTY STRINGS ${ninfer_valid_targets})
+
+set(_ninfer_target_file "${CMAKE_CURRENT_LIST_DIR}/targets/${NINFER_TARGET}.cmake")
+if(NOT EXISTS "${_ninfer_target_file}")
+  list(JOIN ninfer_valid_targets ", " ninfer_target_choices)
+  message(FATAL_ERROR
+    "Unknown NINFER_TARGET '${NINFER_TARGET}'. Discovered targets in cmake/targets/: ${ninfer_target_choices}")
+endif()
 
 if(DEFINED NINFER_CONFIGURED_TARGET AND
    NOT NINFER_CONFIGURED_TARGET STREQUAL NINFER_TARGET)
   message(FATAL_ERROR
-    "This build directory belongs to ${NINFER_CONFIGURED_TARGET}; "
-    "use a separate directory for ${NINFER_TARGET}")
+    "This build directory belongs to '${NINFER_CONFIGURED_TARGET}'; "
+    "use a separate build directory for '${NINFER_TARGET}'")
 endif()
 
-set(NINFER_TARGET_RTX5090 0)
-set(NINFER_TARGET_SPARK 0)
-set(NINFER_TARGET_V100 0)
-if(NINFER_TARGET STREQUAL "rtx5090")
-  set(NINFER_TARGET_RTX5090 1)
-  set(NINFER_CUDA_ARCHITECTURE 120a)
-  set(NINFER_PROCESSOR_PATTERN "^(x86_64|amd64|AMD64)$")
-elseif(NINFER_TARGET STREQUAL "dgx_spark")
-  set(NINFER_TARGET_SPARK 1)
-  set(NINFER_CUDA_ARCHITECTURE 121a)
-  set(NINFER_PROCESSOR_PATTERN "^(aarch64|arm64|ARM64)$")
-elseif(NINFER_TARGET STREQUAL "v100")
-  set(NINFER_TARGET_V100 1)
-  set(NINFER_CUDA_ARCHITECTURE 70)
-  set(NINFER_PROCESSOR_PATTERN "^(x86_64|amd64|AMD64)$")
-else()
-  message(FATAL_ERROR "Unknown NINFER_TARGET '${NINFER_TARGET}'")
-endif()
+set(NINFER_HAS_GPU 0)
+set(NINFER_GPU_BACKEND "NONE")
+set(NINFER_GPU_ARCHITECTURE "")
+set(NINFER_PROCESSOR_PATTERN "")
+set(NINFER_TARGET_PRIVATE_MACRO "")
+set(NINFER_HAS_PDL 0)
+set(NINFER_HAS_MEMCPY_BATCH_ASYNC 0)
+set(NINFER_HAS_GPU_VMM 0)
+set(NINFER_COMM_ENABLE_NCCL_DEVICE_API 1)
 
-# CUDA compiler detection must see the selected architecture, not a host default.
-if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-  set(CMAKE_CUDA_ARCHITECTURES ${NINFER_CUDA_ARCHITECTURE}
-    CACHE STRING "CUDA architectures to build")
-endif()
-function(ninfer_validate_cuda_architecture)
-  if(NOT CMAKE_CUDA_ARCHITECTURES STREQUAL NINFER_CUDA_ARCHITECTURE)
-    message(FATAL_ERROR
-      "${NINFER_TARGET} requires CMAKE_CUDA_ARCHITECTURES=${NINFER_CUDA_ARCHITECTURE}; "
-      "got '${CMAKE_CUDA_ARCHITECTURES}'")
+include("${_ninfer_target_file}")
+
+if(NINFER_HAS_GPU AND NOT NINFER_GPU_BACKEND STREQUAL "NONE")
+  string(TOLOWER "${NINFER_GPU_BACKEND}" _ninfer_backend_lower)
+  set(_ninfer_backend_file "${CMAKE_CURRENT_LIST_DIR}/backends/${_ninfer_backend_lower}.cmake")
+  if(EXISTS "${_ninfer_backend_file}")
+    include("${_ninfer_backend_file}")
   endif()
-endfunction()
-ninfer_validate_cuda_architecture()
+endif()
 
-function(ninfer_validate_platform)
-  # The toolchain file can change CUDA architectures during project() initialization.
-  ninfer_validate_cuda_architecture()
-  if(NINFER_TARGET STREQUAL "v100" AND
-     (CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 12.8 OR
-      NOT CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0))
-    message(FATAL_ERROR
-      "v100 requires CUDA 12.8 or 12.9: Core uses CUDA 12.8 APIs and CUDA 13 removes sm_70")
-  endif()
+if(NINFER_HAS_GPU)
   if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR
-     NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${NINFER_PROCESSOR_PATTERN}")
+     (NOT NINFER_PROCESSOR_PATTERN STREQUAL "" AND
+      NOT CMAKE_SYSTEM_PROCESSOR MATCHES "${NINFER_PROCESSOR_PATTERN}"))
     message(FATAL_ERROR
-      "${NINFER_TARGET} does not support ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
+      "Target '${NINFER_TARGET}' does not support ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}")
   endif()
-  set(NINFER_CONFIGURED_TARGET ${NINFER_TARGET} CACHE INTERNAL "Configured NInfer target")
-  configure_file(${PROJECT_SOURCE_DIR}/src/core/platform.h.in
-    ${PROJECT_BINARY_DIR}/generated/core/platform.h @ONLY)
-  message(STATUS "NInfer target: ${NINFER_TARGET} (${CMAKE_SYSTEM_PROCESSOR}, sm_${NINFER_CUDA_ARCHITECTURE})")
+  if(COMMAND ninfer_target_configure_toolchain)
+    ninfer_target_configure_toolchain()
+  else()
+    message(FATAL_ERROR
+      "GPU target '${NINFER_TARGET}' (backend '${NINFER_GPU_BACKEND}') must define ninfer_target_configure_toolchain()")
+  endif()
+endif()
+
+set(NINFER_CONFIGURED_TARGET "${NINFER_TARGET}" CACHE INTERNAL "Configured NInfer target")
+
+if(NINFER_HAS_GPU)
+  message(STATUS "NInfer target: ${NINFER_TARGET} (${NINFER_GPU_BACKEND}, ${CMAKE_SYSTEM_PROCESSOR}, arch=${NINFER_GPU_ARCHITECTURE})")
+else()
+  message(STATUS "NInfer target: cpu-only (${CMAKE_SYSTEM_PROCESSOR})")
+endif()
+
+# Inject target-private compile definitions strictly PRIVATE on L1 hardware targets only.
+function(ninfer_apply_target_private_defines target)
+  if(NINFER_TARGET_PRIVATE_MACRO)
+    target_compile_definitions("${target}" PRIVATE "${NINFER_TARGET_PRIVATE_MACRO}=1")
+  endif()
+  if(NINFER_HAS_GPU)
+    target_compile_definitions("${target}" PRIVATE
+      "NINFER_HAS_PDL=${NINFER_HAS_PDL}"
+      "NINFER_HAS_MEMCPY_BATCH_ASYNC=${NINFER_HAS_MEMCPY_BATCH_ASYNC}"
+      "NINFER_HAS_GPU_VMM=${NINFER_HAS_GPU_VMM}"
+      "NINFER_COMM_ENABLE_NCCL_DEVICE_API=${NINFER_COMM_ENABLE_NCCL_DEVICE_API}")
+  endif()
 endfunction()

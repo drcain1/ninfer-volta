@@ -6,13 +6,16 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from math import prod
-from typing import Sequence
+from typing import Mapping, Sequence
+
+import torch
 
 from tools.artifact.layouts import BATCHED_BLOCK_SCALE_K16_M128X4_V1, encoded_size
 from tools.artifact.formats import (
     DirectFormat,
     Fp8BlockFormat,
     Fp8RowFormat,
+    IntRowFormat,
     Nvfp4Format,
     Nf4Format,
     get_format,
@@ -26,10 +29,8 @@ from .methods import (
     PreparedMethod,
     METHODS,
     cast_direct,
-    grouped_mse,
-    fp8_block_maxabs,
-    fp8_row_maxabs,
     import_encoded,
+    quantize_stored_scale,
 )
 from .model import Model
 from .sources.logical import LogicalSource, select_rows
@@ -73,17 +74,19 @@ class PreparedRecipe:
     auxiliaries: tuple[tuple[TensorSpec, bytes], ...]
 
 
-def default_layout(format: str) -> str:
-    if format == "mxfp8":
+def default_layout(format: str, shape: tuple[int, ...] = ()) -> str:
+    if format in ("mxfp8", "fp4_e2m1_g256_fp32"):
         return "row_group_scale_v1"
     kind = get_format(format)
     if isinstance(kind, DirectFormat):
         return "contiguous_le_v1"
-    if isinstance(kind, Fp8RowFormat):
+    if isinstance(kind, (Fp8RowFormat, IntRowFormat)):
         return "row_scale_v1"
     if isinstance(kind, Fp8BlockFormat):
         return "block_scale_m128_k128_v1"
     if isinstance(kind, Nvfp4Format):
+        if len(shape) == 3:
+            return BATCHED_BLOCK_SCALE_K16_M128X4_V1.name
         return "block_scale_k16_m128x4_v1"
     if isinstance(kind, Nf4Format):
         return "row_paged_g16_4k_v1"
@@ -106,6 +109,20 @@ def _slice_source(source: LogicalSource, begin: int, end: int) -> LogicalSource:
         encoded_format=source.encoded_format,
         matrix_sources=source.matrix_sources[begin // width : end // width],
     )
+
+
+def _normalize_parameters(parameters: Mapping[str, object] | None) -> dict:
+    if not parameters:
+        return {}
+    normalized = {}
+    for key, value in parameters.items():
+        if isinstance(value, torch.Tensor):
+            normalized[key] = value.detach().cpu().float().tolist()
+        elif isinstance(value, tuple):
+            normalized[key] = list(value)
+        else:
+            normalized[key] = deepcopy(value)
+    return normalized
 
 
 class Recipe:
@@ -237,7 +254,7 @@ class Recipe:
                             changes[key] = (
                                 None
                                 if key == "layout" and value == "auto"
-                                else deepcopy(value) if key == "parameters" else value
+                                else _normalize_parameters(value) if key == "parameters" else value
                             )
                     updated.append(replace(previous, **changes))
                     if high < previous.end:
@@ -337,7 +354,7 @@ class Recipe:
                     layout,
                     method,
                     source,
-                    dict(parameters or {}),
+                    _normalize_parameters(parameters),
                     begin,
                 )
             )
@@ -379,6 +396,7 @@ class Recipe:
         rows_per_chunk=None,
         source_cache_bytes=SOURCE_CACHE_BYTES,
         reader=None,
+        writer=None,
     ) -> PreparedRecipe:
         weights = []
         fragments = {name: [] for name in self.selections}
@@ -421,7 +439,10 @@ class Recipe:
             selection = items[0][1]
             direct = isinstance(get_format(selection.format), DirectFormat)
             if len(sources) == 1:
-                batched = selection.layout == BATCHED_BLOCK_SCALE_K16_M128X4_V1.name
+                batched = selection.layout == BATCHED_BLOCK_SCALE_K16_M128X4_V1.name or (
+                    selection.layout is None and len(first) == 3
+                    and isinstance(get_format(selection.format), Nvfp4Format)
+                )
                 if direct or len(first) == 2 or batched:
                     return first, sources
                 return (prod(first[:-1]), first[-1]) if first else (1, 1), sources
@@ -448,10 +469,20 @@ class Recipe:
             dims, sources = parent_shape(items, chosen)
             selection = items[0][1]
             native = [source.native_planes for source in sources]
+            inherit_native = (
+                selection.method is import_encoded
+                and native[0] is not None
+                and all(
+                    plane is not None
+                    and plane.layout == native[0].layout
+                    and source.encoding() == selection.format
+                    for plane, source in zip(native, sources)
+                )
+            )
             layout = selection.layout or (
                 native[0].layout
-                if native[0] is not None
-                else default_layout(selection.format)
+                if inherit_native
+                else default_layout(selection.format, dims)
             )
             layout_parameters = None
             if layout == "csf_32x2_v1":
@@ -490,6 +521,7 @@ class Recipe:
                 auxiliary_overrides=self.auxiliary_overrides,
                 source_cache_bytes=source_cache_bytes,
                 reader=reader,
+                writer=writer,
             )
             try:
                 prepared = selection.method(request)
@@ -569,13 +601,9 @@ class Recipe:
                 )
             emit([(name, self.selections[name][0]) for name in names], chosen)
             used.update(names)
-        standard = (
-            cast_direct,
-            grouped_mse,
-            fp8_row_maxabs,
-            fp8_block_maxabs,
-            import_encoded,
-        )
+        # Stored-scale quantization chooses a scalar per matrix. Combining
+        # independent weights would change both the search grid and the result.
+        standard = tuple(method for method in METHODS.values() if method is not quantize_stored_scale)
         for names in self.model.packing_groups:
             if any(
                 name in used or name in self.aliases or name in self.separate_parameters

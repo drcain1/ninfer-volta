@@ -1,8 +1,8 @@
 .agent-tmp
-.git
 .cache
 .claude
 .codex
+.git
 .idea
 .pytest_cache
 .vscode
@@ -10,13 +10,12 @@
 build
 build-*
 cmake-build-*
-dashboard
 eval/runs
 eval/server-logs
-out
-profiles
 logs
 models
+out
+profiles
 
 **/__pycache__
 **/.venv
@@ -24,6 +23,7 @@ models
 
 *.bin
 *.gguf
+*.local.toml
 *.log
 *.ncu-rep
 *.ninfer

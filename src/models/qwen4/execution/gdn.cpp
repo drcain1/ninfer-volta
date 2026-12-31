@@ -1,132 +1,173 @@
-#include "models/qwen4/execution/gdn.h"
-#include "models/qwen4/execution/workspace.h"
-#include "ninfer/ops/causal_conv1d_silu.h"
-#include "ninfer/ops/gdn_control.h"
-#include "ninfer/ops/gdn_input_conv.h"
-#include "ninfer/ops/gated_delta_net.h"
-#include "ninfer/ops/gated_rmsnorm_linear.h"
-#include "ninfer/ops/linear_split.h"
+#include "qwen4/execution/gdn.h"
 
-#include <cmath>
+#include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear_attention/causal_conv.h"
+#include "ninfer/ops/linear_attention/gdn.h"
+#include "ninfer/ops/normalization.h"
 
-namespace ninfer::models::qwen4::execution {
+#include <algorithm>
+#include <array>
 
-void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const BatchView& batch,
-         const LinearAttentionStateView& states, std::uint32_t layer, const StateUpdate& update,
-         float epsilon, Tensor& output, MemoryArena& arena, CudaExecutionView cuda) {
-    const auto kd = dimension(c.key_dim), vd = dimension(c.value_dim);
-    const auto kh = dimension(c.key_heads), vh = dimension(c.value_heads);
-    const auto kw = dimension(c.key_width()), vw = dimension(c.value_width());
-    const float scale    = static_cast<float>(1.0 / std::sqrt(double(c.key_dim)));
-    auto scope           = arena.scope();
-    const auto m         = batch.tokens * batch.batch;
-    const auto* sequence = std::get_if<SequenceState>(&update);
-    const auto* packed   = std::get_if<PackedPrefillState>(&update);
-    Tensor z_buf, recurrent_buf;
-    if (sequence || packed) {
-        z_buf         = arena.alloc(DType::BF16, {vw, m});
-        recurrent_buf = arena.alloc(DType::BF16, {vw, m});
-        {
-            auto inner = arena.scope();
-            auto g     = arena.alloc(DType::FP32, {vh, m});
-            auto beta  = arena.alloc(DType::FP32, {vh, m});
-            {
-                auto scratch = arena.scope();
-                ops::gdn_control_proj(input, p.control, p.a_log, p.dt_bias, {g, beta}, arena, cuda);
-            }
-            auto query = arena.alloc(DType::BF16, {kd, kh, m});
-            auto key   = arena.alloc(DType::BF16, {kd, kh, m});
-            auto value = arena.alloc(DType::BF16, {vd, vh, m});
-            auto q     = query.view({kw, m});
-            auto k     = key.view({kw, m});
-            auto v     = value.view({vw, m});
-            {
-                auto conv_scope = arena.scope();
-                auto qkv        = arena.alloc(DType::BF16, {dimension(c.conv_channels()), m});
-                {
-                    auto scratch = arena.scope();
-                    const std::array outputs{qkv, z_buf};
-                    ops::linear_split(input, p.input, outputs, arena, cuda);
-                }
-                if (packed) {
-                    const auto before = states.layer_view(layer, batch.source_offsets);
-                    const auto after  = states.layer_view(layer, batch.destination_offsets);
-                    ops::causal_conv1d_silu_split(qkv, p.convolution, packed->ragged, before.conv,
-                                                  after.conv, q, k, v, cuda);
-                } else {
-                    auto before = states.conv_tensor(layer, sequence->source);
-                    auto after  = states.conv_tensor(layer, sequence->destination);
-                    ops::causal_conv1d_silu_split(qkv, p.convolution, before, after, q, k, v, cuda);
-                }
-            }
-            auto recurrent = recurrent_buf.view({vd, vh, m});
-            auto scratch   = arena.scope();
-            if (packed) {
-                const auto before = states.layer_view(layer, batch.source_offsets);
-                const auto after  = states.layer_view(layer, batch.destination_offsets);
-                ops::gated_delta_net(query, key, value, g, beta, scale, true, packed->ragged, arena,
-                                     before.recurrent, after.recurrent, recurrent, cuda);
-            } else {
-                auto initial = states.recurrent_tensor(layer, sequence->source);
-                auto final   = states.recurrent_tensor(layer, sequence->destination);
-                ops::gated_delta_net(query, key, value, g, beta, scale, true, arena, initial, final,
-                                     recurrent, cuda);
-            }
-        }
-    } else if (const auto* record = std::get_if<VerifyRecords>(&update)) {
-        auto b             = workspace::gdn(arena, c, m, false);
-        z_buf              = b.z;
-        recurrent_buf      = b.recurrent;
-        auto state         = states.layer_view(layer, batch.source_offsets);
-        const auto records = record->gdn.layer(layer, batch.batch);
-        const auto t       = batch.tokens;
-        auto q             = b.query.view({kd, kh, t, batch.batch});
-        auto k             = b.key.view({kd, kh, t, batch.batch});
-        auto v             = b.value.view({vd, vh, t, batch.batch});
-        auto z             = b.z.view({vw, t, batch.batch});
-        {
-            auto scratch = arena.scope();
-            ops::gdn_input_proj_conv_control(
-                input.view({input.ne[0], t, batch.batch}), p.input, p.convolution, state.conv,
-                records.conv, batch.valid_columns,
-                {q.view({kw, t, batch.batch}), k.view({kw, t, batch.batch}),
-                 v.view({vw, t, batch.batch}), z},
-                {p.control, p.a_log, p.dt_bias, {b.g, b.beta}}, arena, cuda);
-        }
-        auto recurrent = b.recurrent.view({vd, vh, t, batch.batch});
-        ops::gated_delta_net_replay_record(
-            q, k, v, b.g.view({vh, t, batch.batch}), b.beta.view({vh, t, batch.batch}), scale,
-            state.recurrent, batch.valid_columns, records.recurrence, recurrent, cuda);
-    } else {
-        auto b        = workspace::gdn(arena, c, m, false);
-        z_buf         = b.z;
-        recurrent_buf = b.recurrent;
-        auto before   = states.layer_view(layer, batch.source_offsets);
-        auto after    = states.layer_view(layer, batch.destination_offsets);
-        auto q        = b.query.view({kd, kh, 1, batch.batch});
-        auto k        = b.key.view({kd, kh, 1, batch.batch});
-        auto v        = b.value.view({vd, vh, 1, batch.batch});
-        auto z        = b.z.view({vw, 1, batch.batch});
-        {
-            auto scratch = arena.scope();
-            ops::gdn_input_proj_conv_control(
-                input.view({input.ne[0], 1, batch.batch}), p.input, p.convolution, before.conv,
-                after.conv, batch.valid_columns,
-                {q.view({kw, 1, batch.batch}), k.view({kw, 1, batch.batch}),
-                 v.view({vw, 1, batch.batch}), z},
-                {p.control, p.a_log, p.dt_bias, {b.g, b.beta}}, arena, cuda);
-        }
-        auto recurrent = b.recurrent.view({vd, vh, 1, batch.batch});
-        ops::gated_delta_net_batch_update(
-            q, k, v, b.g.view({vh, 1, batch.batch}), b.beta.view({vh, 1, batch.batch}), scale, true,
-            before.recurrent, after.recurrent, batch.valid_columns, recurrent, cuda);
-    }
-    const auto gate_type = c.output_gate_type == GdnOutputGate::Sigmoid
-                               ? ops::GatedRmsNormGate::Sigmoid
-                               : ops::GatedRmsNormGate::SiLU;
-    ops::gated_rmsnorm_linear(recurrent_buf.view({vd, vh, m}), p.norm, z_buf.view({vd, vh, m}),
-                              epsilon, gate_type, p.output.weight, output, p.output.policy, arena,
-                              cuda);
+namespace ninfer::models::qwen4 {
+
+ops::LinearAttentionGeometry gdn_geometry(const TextConfig& cfg, const Qwen4ContextLayout& ctx) {
+    return {int(cfg.gdn.key_dim), int(cfg.gdn.value_dim), int(ctx.local_gdn_key_heads),
+            int(ctx.local_gdn_value_heads)};
 }
 
-} // namespace ninfer::models::qwen4::execution
+namespace {
+struct GdnBuffers {
+    Tensor qkv, z, q, k, v, recurrent, gated;
+    ops::GdnControlOutputs control;
+};
+
+template <class Arena>
+GdnBuffers buffers(Arena& a, ops::LinearAttentionGeometry geo, int m) {
+    const int kw = geo.key_dim * geo.qk_heads, vw = geo.value_dim * geo.value_heads;
+    auto bf      = [&](int rows) { return a.alloc_tensor(DType::BF16, {rows, m}); };
+    auto control = [&] { return a.alloc_tensor(DType::FP32, {geo.value_heads, m}); };
+    return {bf(2 * kw + vw), bf(vw), bf(kw), bf(kw),
+            bf(vw),          bf(vw), bf(vw), {control(), control()}};
+}
+} // namespace
+
+std::size_t gdn_workspace_bytes(const TextConfig& cfg, const Qwen4ContextLayout& ctx,
+                                const GdnLayerWeights& w, int m, int batch) {
+    SizingArena a;
+    const auto geo   = gdn_geometry(cfg, ctx);
+    const auto b     = buffers(a, geo, m);
+    const auto dtype = ctx.state_field(ctx.gdn_recurrent_field_idx).dtype;
+    const auto& out  = w.output.weight;
+    auto split       = [&](const ProjWeight& p, std::initializer_list<int> rows) {
+        return ops::linear_split_workspace_capacity_bytes(p.weight.qtype, p.weight.layout, rows,
+                                                                p.weight.k, p.policy, 1, m);
+    };
+    const int vw    = b.z.ne[0];
+    const auto proj = w.single_parent
+                          ? split(w.proj0, {b.qkv.ne[0], vw})
+                          : std::max(split(w.proj0, {2 * b.q.ne[0]}), split(w.proj1, {vw, vw}));
+    std::size_t out_proj_bytes =
+        ops::linear_workspace_capacity_bytes(out.qtype, out.layout, out.n, out.k, w.output.policy,
+                                             1, m);
+    if (geo.value_dim == 64 || geo.value_dim == 128 || geo.value_dim == 256) {
+        const std::array<ops::ActivationConsumerDesc, 1> cons{{
+            {out.qtype, out.layout, w.output.policy, out.k, out.input_scale, out.n},
+        }};
+        const auto pkt_plan = ops::plan_activation_packet(cons, 1, m);
+        if (pkt_plan.packet_bytes > 0) {
+            SizingArena pkt_a;
+            (void)pkt_a.alloc_bytes(pkt_plan.packet_bytes, 256);
+            (void)pkt_a.alloc_bytes(out_proj_bytes, 256);
+            out_proj_bytes = std::max(out_proj_bytes, pkt_a.peak_bytes());
+        }
+    }
+    (void)a.alloc_bytes(std::max(
+        {proj, ops::gdn_control_proj_workspace_capacity_bytes(geo.value_heads, out.n, 1, m),
+         ops::gdn_ragged_workspace_capacity_bytes(geo, 1, m, 1, batch, dtype),
+         ops::gdn_workspace_capacity_bytes(geo, 1, m, dtype), out_proj_bytes}));
+    return a.peak_bytes();
+}
+
+void run_gdn(const TextConfig& cfg, const Qwen4ContextLayout& ctx, const GdnLayerWeights& w,
+             const Tensor& input, const TextBatch& step, const ops::StateImageBatchView& state,
+             std::uint32_t layer, const ops::LinearReplayRecordView* records,
+             comm::CollectiveGroup* group, Tensor output, WorkspaceArena& ws,
+             const ExecutionView& exec) {
+    auto scope     = ws.scope();
+    const auto geo = gdn_geometry(cfg, ctx);
+    const int t = step.width, batch = step.batch;
+    auto b = buffers(ws, geo, step.tokens());
+    {
+        auto scratch = ws.scope();
+        if (w.ab_combined) {
+            ops::gdn_control_proj(input, w.a_proj, w.a_log, w.dt_bias, b.control, ws, exec);
+        } else {
+            ops::gdn_control_proj(input, w.a_proj, w.b_proj, w.a_log, w.dt_bias, b.control, ws,
+                                  exec);
+        }
+    }
+    auto split = [&](const ProjWeight& p, std::initializer_list<ops::SplitOutputSlice> dst) {
+        auto scratch = ws.scope();
+        ops::linear_split(input, p.weight, dst, p.policy, ws, exec);
+    };
+    if (w.single_parent) {
+        split(w.proj0, {{b.qkv}, {b.z}});
+    } else {
+        const int qk = 2 * b.q.ne[0];
+        split(w.proj0, {{b.qkv, 0, qk}});
+        split(w.proj1, {{b.qkv, qk, b.v.ne[0]}, {b.z}});
+    }
+
+    const ops::LinearStateView conv{state, ctx.state_field(ctx.gdn_conv_field_idx), layer};
+    const ops::LinearStateView rec{state, ctx.state_field(ctx.gdn_recurrent_field_idx), layer};
+    auto columns = [&](const Tensor& x) { return x.view({x.ne[0], t, batch}); };
+    const ops::CausalConvSplitOutputs dst{columns(b.q), columns(b.k), columns(b.v)};
+    const auto q = b.q.view({geo.key_dim, geo.qk_heads, t, batch});
+    const auto k = b.k.view({geo.key_dim, geo.qk_heads, t, batch});
+    auto heads   = [&](const Tensor& x) {
+        return x.view({geo.value_dim, geo.value_heads, t, batch});
+    };
+    const auto v = heads(b.v);
+    auto out     = heads(b.recurrent);
+    const auto g = columns(b.control.g), beta = columns(b.control.beta);
+    const ops::CausalConvOptions opts{.width = int(cfg.gdn.conv_width)};
+    {
+        auto scratch = ws.scope();
+        if (step.ragged) {
+            ops::causal_conv1d_silu(b.qkv, w.convolution, *step.ragged, conv, dst, exec, opts);
+            ops::gated_delta_net(q, k, v, g, beta, *step.ragged, geo, rec, ws, out, exec);
+        } else if (records) {
+            auto row = records->layer(int(layer), batch);
+            ops::causal_conv1d_silu_record(columns(b.qkv), w.convolution, conv, step.valid_columns,
+                                           row.conv, dst, exec, opts);
+            ops::gated_delta_net_replay_record(q, k, v, g, beta, step.valid_columns, geo, rec,
+                                               row.recurrence, out, exec);
+        } else {
+            ops::causal_conv1d_silu(columns(b.qkv), w.convolution, conv, step.valid_columns, dst,
+                                    exec, opts);
+            ops::gated_delta_net(q, k, v, g, beta, step.valid_columns, geo, rec, ws, out, exec);
+        }
+    }
+    const auto& out_w = w.output.weight;
+    const int n_tok   = step.tokens();
+    const bool can_pkt =
+        (geo.value_dim == 64 || geo.value_dim == 128 || geo.value_dim == 256);
+    ops::ActivationPacketPlan pkt_plan{};
+    if (can_pkt) {
+        const std::array<ops::ActivationConsumerDesc, 1> cons{{
+            {out_w.qtype, out_w.layout, w.output.policy, out_w.k, out_w.input_scale, out_w.n},
+        }};
+        pkt_plan = ops::plan_activation_packet(cons, n_tok, n_tok);
+    }
+    if (can_pkt && pkt_plan.packet_bytes > 0 && !pkt_plan.requires_bf16) {
+        auto scratch       = ws.scope();
+        const auto out_3d  = b.recurrent.view({geo.value_dim, geo.value_heads, n_tok});
+        const auto z_3d    = b.z.view({geo.value_dim, geo.value_heads, n_tok});
+        ops::ActivationPacket pkt{};
+        pkt.opaque_storage = ws.alloc_bytes(pkt_plan.packet_bytes, 256);
+        pkt.k              = out_w.k;
+        pkt.tokens         = n_tok;
+        ops::gated_rmsnorm_to_packet(out_3d, w.norm, z_3d, cfg.gdn.output_gate_kind, pkt_plan, pkt,
+                                     exec, {.epsilon = cfg.rms_norm_eps});
+        ops::linear(pkt, out_w, output, w.output.policy, ws, exec);
+    } else {
+        auto gated = heads(b.gated);
+        ops::gated_rmsnorm(out, w.norm, heads(b.z), gated, cfg.gdn.output_gate_kind, exec,
+                           {.epsilon = cfg.rms_norm_eps});
+        ops::linear(b.gated, out_w, output, w.output.policy, ws, exec);
+    }
+    group_all_reduce_sum(group, output, exec);
+}
+
+void fold_gdn(const Qwen4ContextLayout& ctx, const ops::LinearReplayRecordView& records,
+              const ops::StateImageBatchView& state, const Tensor& commit,
+              const ExecutionView& exec) {
+    ops::gated_delta_net_replay_fold(records,
+                                     {state, ctx.state_field(ctx.gdn_conv_field_idx),
+                                      ctx.state_field(ctx.gdn_recurrent_field_idx)},
+                                     commit, exec);
+}
+
+} // namespace ninfer::models::qwen4

@@ -1,5 +1,6 @@
-#include "media/decode/decode.h"
+#include "ninfer/media/decode.h"
 #include "media/decode/jpeg.h"
+#include "media/decode/png.h"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -50,6 +51,11 @@ void validate_input(std::span<const std::uint8_t> bytes, const Policy& policy) {
 
 bool is_jpeg(std::span<const std::uint8_t> bytes) {
     return bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8;
+}
+
+bool is_png(std::span<const std::uint8_t> bytes) {
+    static constexpr std::array<std::uint8_t, 8> kPngSig{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+    return bytes.size() >= kPngSig.size() && std::memcmp(bytes.data(), kPngSig.data(), kPngSig.size()) == 0;
 }
 
 int exif_orientation(std::span<const std::uint8_t> bytes) {
@@ -582,6 +588,7 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
         }
         return result;
     }
+    if (is_png(bytes)) { return detail::inspect_png(bytes, policy); }
     Decoder decoder(bytes, policy.max_decoded_pixels);
     const int orientation =
         options.apply_exif_orientation ? orientation_from_rotation(rotation_of(decoder.stream())) : 1;
@@ -634,6 +641,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy,
         const int orient    = options.apply_exif_orientation ? exif_orientation(view) : 1;
         return apply_orientation(detail::decode_jpeg(view, policy), orient);
     }
+    if (is_png(bytes)) { return detail::decode_png(bytes, policy, options.alpha); }
     Decoder decoder(bytes, policy.max_decoded_pixels);
     const int orientation =
         options.apply_exif_orientation ? orientation_from_rotation(rotation_of(decoder.stream())) : 1;
@@ -650,25 +658,19 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy,
     return result;
 }
 
-Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy,
-                   const VideoSelection& plan) {
+void decode_video_frames(std::span<const std::uint8_t> bytes, const Policy& policy,
+                         const VideoInfo& video, std::size_t begin, std::size_t end,
+                         const std::function<void(Image)>& consume) {
     validate_input(bytes, policy);
-    if (policy.checkpoint) policy.checkpoint();
-    Video out;
-    out.total_frames = plan.source.total_frames;
-    out.fps          = plan.source.fps;
-    out.duration     = plan.source.duration > 0.0
-                           ? plan.source.duration
-                           : static_cast<double>(plan.source.total_frames) / plan.source.fps;
-    out.frames.reserve(plan.indices.size());
-    const VideoScan scan = scan_video(
-        bytes, policy, plan, [&](Decoder& decoder, const AVFrame* frame, int orientation) {
-            out.frames.push_back(decoder.rgb(frame, orientation, AlphaComposite::White));
-        });
-    out.width  = scan.first_frame.width;
-    out.height = scan.first_frame.height;
-    out.indices.assign(plan.indices.begin(), plan.indices.begin() + out.frames.size());
-    return out;
+    if (begin >= end || end > video.indices.size())
+        throw std::invalid_argument("invalid video sample interval");
+    VideoSelection plan;
+    plan.source.total_frames = video.total_frames;
+    plan.indices.assign(video.indices.begin() + begin, video.indices.begin() + end);
+    plan.minimum_frames = static_cast<int>(plan.indices.size());
+    scan_video(bytes, policy, plan, [&](Decoder& decoder, const AVFrame* frame, int orientation) {
+        consume(decoder.rgb(frame, orientation, AlphaComposite::White));
+    });
 }
 
 } // namespace ninfer::media::decode

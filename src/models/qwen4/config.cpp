@@ -1,244 +1,411 @@
-#include "models/qwen4/config.h"
+#include "qwen4/config.h"
 
-#include "artifact/schema.h"
-#include "models/registry.h"
+#include "ninfer/artifact/schema.h"
+#include "ninfer/json/json.h"
 
 #include <cmath>
-#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <string_view>
 
 namespace ninfer::models::qwen4 {
 namespace {
+
 using artifact::ArtifactError;
-using artifact::Json;
 
-std::uint32_t integer(const Json& value, std::string_view name) {
-    const auto n = artifact::require_u64(value, name, true);
-    if (n > UINT32_MAX) throw ArtifactError(std::string(name) + ": dimension exceeds uint32");
-    return static_cast<std::uint32_t>(n);
-}
-
-std::uint32_t dimension(const Json& value, const char* name) {
-    return integer(value.at(name), name);
-}
-
-float positive(const Json& value, const char* name) {
-    if (!value.at(name).is_number()) throw ArtifactError(std::string(name) + ": expected number");
-    const float result = value.at(name).get<float>();
-    if (!(result > 0) || !std::isfinite(result))
-        throw ArtifactError(std::string(name) + ": expected positive finite value");
-    return result;
-}
-
-void expect(const Json& value, const char* key, const Json& expected) {
-    if (value.at(key) != expected)
-        throw ArtifactError(std::string("Qwen4 ") + key + ": unsupported value");
-}
-
-const Json& companion(const artifact::Directory& directory, const char* name) {
-    const auto& component = directory.component(name);
-    if (component.target != "text")
-        throw ArtifactError(std::string(name) + ": target must be text");
-    return component.config;
-}
-
-TextConfig text_config(const Json& c) {
-    const bool dense = c.at("model_type") == "qwen4_text" || c.at("model_type") == "qwen4";
-    expect(c, "hidden_act", "silu");
-    expect(c, "tie_word_embeddings", false);
-    expect(c, "attention_bias", false);
-    expect(c, "mamba_ssm_dtype", "float32");
-
-    TextConfig out{};
-    out.hidden       = dimension(c, "hidden_size");
-    out.vocabulary   = dimension(c, "vocab_size");
-    out.max_context  = dimension(c, "max_position_embeddings");
-    out.norm_epsilon = positive(c, "rms_norm_eps");
-    out.hc           = {dimension(c, "hc_count"), dimension(c, "hc_lowrank")};
-    out.gdn = {dimension(c, "linear_num_key_heads"), dimension(c, "linear_num_value_heads"),
-               dimension(c, "linear_key_head_dim"), dimension(c, "linear_value_head_dim"),
-               dimension(c, "linear_conv_kernel_dim")};
-    const auto& gate = c.contains("output_gate_type") && !c.at("output_gate_type").is_null()
-                           ? c.at("output_gate_type")
-                           : c.at("hidden_act");
-    if (gate == "sigmoid")
-        out.gdn.output_gate_type = GdnOutputGate::Sigmoid;
-    else if (gate == "silu")
-        out.gdn.output_gate_type = GdnOutputGate::Silu;
-    else
-        throw ArtifactError("unsupported Qwen4 GDN output_gate_type");
-    const auto& rope = c.at("rope_parameters");
-    expect(rope, "rope_type", "default");
-    const auto compression = dimension(c, "indexer_compress_ratio");
-    const auto budget      = dimension(c, "indexer_budget");
-    if (budget % compression)
-        throw ArtifactError("QSA token budget must contain whole compressed blocks");
-    out.qsa = {dimension(c, "num_attention_heads"),
-               dimension(c, "num_key_value_heads"),
-               dimension(c, "head_dim"),
-               dimension(c, "indexer_n_heads"),
-               dimension(c, "indexer_head_dim"),
-               compression,
-               budget / compression,
-               positive(rope, "rope_theta")};
-    if (dense)
-        out.ffn = DenseFfnConfig{dimension(c, "intermediate_size")};
-    else {
-        expect(c, "norm_topk_prob", true);
-        out.ffn = MoeConfig{dimension(c, "num_experts"), dimension(c, "num_experts_per_tok"),
-                            dimension(c, "moe_intermediate_size"),
-                            dimension(c, "shared_expert_intermediate_size")};
-        if (out.moe_ffn().top_k > out.moe_ffn().experts)
-            throw ArtifactError("selected experts exceed expert count");
+std::uint32_t req_u32(json::Val obj, std::string_view key, std::string_view label,
+                      bool positive = true) {
+    const auto v = artifact::require_u64(obj.at(key), std::string(label) + "." + std::string(key),
+                                         positive);
+    if (v > std::numeric_limits<std::uint32_t>::max()) {
+        throw ArtifactError(std::string(label) + "." + std::string(key) + ": exceeds uint32");
     }
-    if (out.gdn.value_heads % out.gdn.key_heads || out.qsa.query_heads % out.qsa.kv_heads)
-        throw ArtifactError("attention head counts must be divisible");
-    auto& q          = out.qsa;
-    q.index_kv_heads = dimension(c, "indexer_kv_heads");
-    if (q.index_heads % q.index_kv_heads)
-        throw ArtifactError("index query heads must be divisible by key heads");
-    const auto fraction = positive(rope, "partial_rotary_factor");
-    if (fraction > 1) throw ArtifactError("partial_rotary_factor exceeds one");
-    q.rotary_dim = static_cast<std::uint32_t>(double(q.head_dim) * fraction);
-    if (!q.rotary_dim || q.rotary_dim % 2 || q.rotary_dim > q.index_dim)
-        throw ArtifactError("rotary dimension must be even and fit both attention and index heads");
-    if (!rope.at("mrope_interleaved").is_boolean())
-        throw ArtifactError("mrope_interleaved must be boolean");
-    q.rope_interleaved   = rope.at("mrope_interleaved").get<bool>();
-    const auto& sections = rope.at("mrope_section");
-    if (!sections.is_array() || sections.size() != q.rope_sections.size())
-        throw ArtifactError("MRoPE requires three sections");
-    std::uint64_t sum = 0;
-    for (std::size_t i = 0; i < q.rope_sections.size(); ++i) {
-        const auto n = artifact::require_u64(sections[i], "MRoPE section", false);
-        if (n > UINT32_MAX) throw ArtifactError("MRoPE section exceeds uint32");
-        q.rope_sections[i] = static_cast<std::uint32_t>(n);
-        sum += n;
-    }
-    if (sum != q.rotary_dim / 2) throw ArtifactError("MRoPE sections differ from the rotary width");
-    const auto layers = dimension(c, "num_hidden_layers");
-    const auto& kinds = c.at("layer_types");
-    if (!kinds.is_array() || kinds.size() != layers)
-        throw ArtifactError("Qwen4 layer_types must cover every layer");
-    for (const auto& kind : kinds) {
-        if (kind == "linear_attention")
-            out.layers.push_back({MixerKind::Gdn, out.gdn_layers++});
-        else if (kind == "indexed_attention" || kind == "full_attention")
-            out.layers.push_back({MixerKind::Qsa, out.qsa_layers++});
-        else
-            throw ArtifactError("unknown Qwen4 mixer");
-    }
-    const auto positions = c.contains("ple_layer_ids") && !c.at("ple_layer_ids").is_null()
-                               ? c.at("ple_layer_ids")
-                               : Json::array();
-    const auto eos_field = c.find("eos_token_id");
-    if (eos_field != c.end() && !eos_field->is_null() &&
-        !(eos_field->is_array() && eos_field->empty())) {
-        const auto eos = artifact::require_u64(
-            eos_field->is_array() ? eos_field->at(0) : *eos_field, "EOS", false);
-        if (eos >= out.vocabulary || eos > INT32_MAX)
-            throw ArtifactError("EOS is outside vocabulary");
-        out.eos = static_cast<std::int32_t>(eos);
-    } else if (!positions.empty())
-        throw ArtifactError("PLE requires eos_token_id");
-    if (positions.is_array() && positions.empty()) return out;
-    if (!positions.is_array() || positions.size() != 1)
-        throw ArtifactError("Qwen4 supports at most one PLE layer");
-    const auto layer  = artifact::require_u64(positions[0], "PLE layer", false);
-    const auto& shard = c.at("ple_shard_shape");
-    if (layer >= layers || !shard.is_array() || shard.size() != 2)
-        throw ArtifactError("invalid Qwen4 PLE geometry");
-    out.ple         = {static_cast<std::uint32_t>(layer),   dimension(c, "split_ngram_parts"),
-                       integer(shard[0], "PLE shard rows"), dimension(c, "ple_embed_dim"),
-                       dimension(c, "ngram_size"),          dimension(c, "heads_per_ngram"),
-                       integer(shard[1], "PLE row width"),  dimension(c, "ple_conv_kernel_size"),
-                       dimension(c, "ple_conv_dilation")};
-    const auto& ple = *out.ple;
-    if (ple.ngram_size < 2 ||
-        (ple.embedding % ple.row_width ||
-         std::uint64_t(ple.ngram_size - 1) * ple.heads_per_ngram != ple.embedding / ple.row_width))
-        throw ArtifactError("PLE head geometry differs from its embedding width");
-    return out;
+    return static_cast<std::uint32_t>(v);
 }
 
-qwen::VisionConfig vision_config(const Json& c, std::uint32_t hidden) {
-    const auto& kind = c.at("model_type");
-    if (kind != "qwen4_vision" && kind != "qwen4" && kind != "qwen4_moe" &&
-        kind != "qwen4_moe_vision" && kind != "qwen4_exp_vision")
-        throw ArtifactError("Qwen4 model_type: unsupported vision value");
-    expect(c, "hidden_act", "gelu_pytorch_tanh");
-    expect(c, "in_channels", 3);
-    expect(c, "out_hidden_size", hidden);
-    expect(c, "deepstack_visual_indexes", Json::array());
-    qwen::VisionConfig out{dimension(c, "depth"),
-                           dimension(c, "hidden_size"),
-                           dimension(c, "intermediate_size"),
-                           dimension(c, "num_heads"),
-                           dimension(c, "patch_size"),
-                           dimension(c, "temporal_patch_size"),
-                           dimension(c, "spatial_merge_size"),
-                           dimension(c, "num_position_embeddings")};
-    out.position_grid_side = static_cast<std::uint32_t>(std::sqrt(out.num_position_embeddings));
-    if (out.hidden_size % out.num_heads || (out.hidden_size / out.num_heads) % 4 ||
-        std::uint64_t(out.position_grid_side) * out.position_grid_side !=
-            out.num_position_embeddings)
-        throw ArtifactError("invalid Vision head or square position geometry");
-    return out;
+float req_pos_f32(json::Val obj, std::string_view key, std::string_view label) {
+    const auto v = obj.at(key);
+    if (!v.is_number()) {
+        throw ArtifactError(std::string(label) + "." + std::string(key) + ": expected number");
+    }
+    const float f = static_cast<float>(v.as_f64());
+    if (!(f > 0.0F) || !std::isfinite(f)) {
+        throw ArtifactError(std::string(label) + "." + std::string(key) +
+                            ": expected positive finite number");
+    }
+    return f;
 }
+
+void expect_string(json::Val obj, std::string_view key, std::string_view expected,
+                   std::string_view label) {
+    const auto v = obj.at(key);
+    if (!v.is_string() || v.as_string() != expected) {
+        throw ArtifactError(std::string(label) + "." + std::string(key) + ": expected \"" +
+                            std::string(expected) + "\"");
+    }
+}
+
+void expect_bool(json::Val obj, std::string_view key, bool expected, std::string_view label) {
+    const auto v = obj.at(key);
+    if (!v.is_bool() || v.as_bool() != expected) {
+        throw ArtifactError(std::string(label) + "." + std::string(key) + ": unsupported boolean");
+    }
+}
+
+std::vector<TokenId> parse_eos_from_generation_config(const artifact::Reader& reader) {
+    std::vector<TokenId> eos;
+    const auto& dir = reader.directory();
+    auto cit        = dir.components.find("text");
+    if (cit == dir.components.end()) { return eos; }
+    auto rit = cit->second.resources.find("generation_config.json");
+    if (rit == cit->second.resources.end()) { return eos; }
+    const auto bytes = reader.read_object(rit->second);
+    std::string_view sv(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    auto doc = artifact::parse_json(sv, "generation_config.json");
+    if (auto ev = doc.root().find("eos_token_id"); ev.valid()) {
+        if (ev.is_int()) {
+            eos.push_back(static_cast<TokenId>(ev.as_i64()));
+        } else if (ev.is_array()) {
+            for (const auto item : ev.array()) {
+                if (item.is_int()) { eos.push_back(static_cast<TokenId>(item.as_i64())); }
+            }
+        }
+    }
+    return eos;
+}
+
 } // namespace
 
-std::uint64_t GdnConfig::conv_channels() const {
-    return artifact::checked_add(artifact::checked_mul(2, key_width(), "GDN Q/K width"),
-                                 value_width(), "GDN convolution channels");
+model::ArtifactMatcher qwen4_artifact_matcher() noexcept {
+    static constexpr std::string_view types[] = {"qwen4_text", "qwen4",          "qwen4_moe_text",
+                                                 "qwen4_moe",  "qwen4_exp_text", "qwen4_exp"};
+    static constexpr std::string_view architectures[] = {
+        "Qwen4ForCausalLM",    "Qwen4ForConditionalGeneration",
+        "Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration",
+        "Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"};
+    return {types, architectures};
 }
 
-Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
-    if (options.speculative != SpeculativeBackend::None && !options.mtp() && !options.dflash2())
-        throw ArtifactError("Qwen4 supports MTP and DFlash2 speculation");
+bool is_qwen4_artifact(const artifact::Reader& reader) noexcept {
     try {
-        if (resolve_architecture(directory) != Architecture::Qwen4)
-            throw ArtifactError("expected Qwen4 text architecture");
-    } catch (const std::invalid_argument& e) { throw ArtifactError(e.what()); }
-    Config out{text_config(directory.component("text").config), {}, options.mtp()};
-    if (options.vision) out.vision = vision_config(companion(directory, "vision"), out.text.hidden);
-    if (options.dflash2()) {
-        out.draft = dflash::parse_config(directory.component("dflash2"),
-                                         {out.text.hidden, out.text.vocabulary,
-                                          static_cast<std::uint32_t>(out.text.layers.size())},
-                                         true);
-        if (!out.draft->dflash2 || out.draft->full_layer_count() || !out.draft->sliding_window)
-            throw ArtifactError("Qwen4 DFlash2 requires only sliding-window layers");
-        for (const auto layer : out.draft->target_layer_ids)
-            if (layer + 1 >= out.text.layers.size())
-                throw ArtifactError(
-                    "Qwen4 DFlash2 feature capture requires a following attention_hc boundary");
+        const auto& dir = reader.directory();
+        auto it         = dir.components.find("text");
+        if (it == dir.components.end()) { return false; }
+        return qwen4_artifact_matcher().match_priority(it->second.config).has_value();
+    } catch (...) {
     }
-    if (out.mtp) {
-        const auto& m     = companion(directory, "mtp");
-        const auto type   = directory.component("text").config.at("model_type");
-        const bool legacy = type == "qwen4_exp_text" || type == "qwen4_exp";
-        const auto family = out.text.is_moe() ? (legacy ? "Qwen4Exp" : "Qwen4Moe") : "Qwen4";
-        const auto kind   = out.text.is_moe() ? (legacy ? "qwen4_exp" : "qwen4_moe") : "qwen4";
-        expect(m, "architectures", Json::array({std::string(family) + "MTP"}));
-        expect(m, "model_type", std::string(kind) + "_mtp");
-        constexpr const char* mtp_counts[]{"num_mtp_layers", "mtp_num_hidden_layers",
-                                           "num_hidden_layers"};
-        const auto count =
-            std::find_if(std::begin(mtp_counts), std::end(mtp_counts), [&](const char* field) {
-                return m.contains(field) && !m.at(field).is_null();
-            });
-        if (count == std::end(mtp_counts)) throw ArtifactError("MTP requires a layer count");
-        expect(m, *count, 1);
-        if (m.contains("hybrid")) expect(m, "hybrid", true);
-        const auto kinds = m.contains("mtp_layer_types") && !m.at("mtp_layer_types").is_null()
-                               ? m.at("mtp_layer_types")
-                               : m.value("layer_types", Json::array({"indexed_attention"}));
-        if (kinds != Json::array({"indexed_attention"}) && kinds != Json::array({"full_attention"}))
-            throw ArtifactError("MTP requires one indexed attention layer");
-        if (m.contains("mtp_use_hidden_state_from_layer"))
-            expect(m, "mtp_use_hidden_state_from_layer", nullptr);
-        if (m.contains("rope_theta") && positive(m, "rope_theta") != out.text.qsa.rope_theta)
-            throw ArtifactError("MTP RoPE differs from Main");
+    return false;
+}
+
+Qwen4Config parse_config(const artifact::Reader& reader) {
+    if (!is_qwen4_artifact(reader)) {
+        throw ArtifactError("qwen4: artifact is not a Qwen4 / Qwen4Moe / Qwen4Exp model");
+    }
+
+    const auto& dir   = reader.directory();
+    const auto& tcomp = dir.component("text");
+    const json::Val tc = tcomp.config;
+
+    Qwen4Config out{};
+    auto& t = out.text;
+    if (auto mt = tc.find("model_type"); mt.valid() && mt.is_string()) {
+        t.model_type = std::string(mt.as_string());
+    }
+    if (auto archs = tc.find("architectures"); archs.valid() && archs.is_array() && !archs.empty()) {
+        t.architecture = std::string(archs.at(0).as_string());
+    }
+
+    const bool is_dense = (t.model_type == "qwen4_text" || t.model_type == "qwen4" ||
+                           t.architecture == "Qwen4ForCausalLM" ||
+                           t.architecture == "Qwen4ForConditionalGeneration");
+    t.is_moe            = !is_dense;
+    t.is_exp_family     = (t.model_type == "qwen4_exp_text" || t.model_type == "qwen4_exp" ||
+                           t.architecture == "Qwen4ExpForCausalLM" ||
+                           t.architecture == "Qwen4ExpForConditionalGeneration");
+
+    expect_string(tc, "hidden_act", "silu", "qwen4.text");
+    expect_bool(tc, "tie_word_embeddings", false, "qwen4.text");
+    expect_bool(tc, "attention_bias", false, "qwen4.text");
+    expect_string(tc, "mamba_ssm_dtype", "float32", "qwen4.text");
+
+    t.hidden_size             = req_u32(tc, "hidden_size", "qwen4.text");
+    t.vocab_size              = req_u32(tc, "vocab_size", "qwen4.text");
+    t.num_hidden_layers       = req_u32(tc, "num_hidden_layers", "qwen4.text");
+    t.max_position_embeddings = req_u32(tc, "max_position_embeddings", "qwen4.text");
+    t.rms_norm_eps            = req_pos_f32(tc, "rms_norm_eps", "qwen4.text");
+    t.tie_word_embeddings     = false;
+
+    t.hc.streams = req_u32(tc, "hc_count", "qwen4.text");
+    t.hc.lowrank = req_u32(tc, "hc_lowrank", "qwen4.text");
+    if (t.hc.streams != 4U) {
+        throw ArtifactError("qwen4.text: only hc_count == 4 is supported");
+    }
+
+    t.gdn.key_heads   = req_u32(tc, "linear_num_key_heads", "qwen4.text");
+    t.gdn.value_heads = req_u32(tc, "linear_num_value_heads", "qwen4.text");
+    t.gdn.key_dim     = req_u32(tc, "linear_key_head_dim", "qwen4.text");
+    t.gdn.value_dim   = req_u32(tc, "linear_value_head_dim", "qwen4.text");
+    t.gdn.conv_width  = req_u32(tc, "linear_conv_kernel_dim", "qwen4.text");
+    if (t.gdn.value_heads % t.gdn.key_heads != 0U) {
+        throw ArtifactError("qwen4.text: linear_num_value_heads must be divisible by key heads");
+    }
+
+    const auto gate_v = [&]() -> json::Val {
+        if (auto og = tc.find("output_gate_type"); og.valid() && !og.is_null()) { return og; }
+        return tc.at("hidden_act");
+    }();
+    if (!gate_v.is_string()) {
+        throw ArtifactError("qwen4.text: output_gate_type must be a string");
+    }
+    if (gate_v.as_string() == "sigmoid") {
+        t.gdn.output_gate_kind = ops::NormGateKind::Sigmoid;
+    } else if (gate_v.as_string() == "silu") {
+        t.gdn.output_gate_kind = ops::NormGateKind::SiLU;
+    } else {
+        throw ArtifactError("qwen4.text: unsupported output_gate_type: " +
+                            std::string(gate_v.as_string()));
+    }
+
+    // QSA geometry & M-RoPE
+    const auto rope        = tc.at("rope_parameters");
+    expect_string(rope, "rope_type", "default", "qwen4.rope");
+    const auto compression = req_u32(tc, "indexer_compress_ratio", "qwen4.text");
+    const auto budget      = req_u32(tc, "indexer_budget", "qwen4.text");
+    if (budget % compression != 0U) {
+        throw ArtifactError("qwen4.text: indexer_budget must be divisible by indexer_compress_ratio");
+    }
+    t.qsa.query_heads    = req_u32(tc, "num_attention_heads", "qwen4.text");
+    t.qsa.kv_heads       = req_u32(tc, "num_key_value_heads", "qwen4.text");
+    t.qsa.head_dim       = req_u32(tc, "head_dim", "qwen4.text");
+    t.qsa.index_heads    = req_u32(tc, "indexer_n_heads", "qwen4.text");
+    t.qsa.index_kv_heads = req_u32(tc, "indexer_kv_heads", "qwen4.text");
+    t.qsa.index_dim      = req_u32(tc, "indexer_head_dim", "qwen4.text");
+    t.qsa.compression    = compression;
+    t.qsa.block_budget   = budget / compression;
+    t.qsa.rope_theta     = req_pos_f32(rope, "rope_theta", "qwen4.rope");
+    if (t.qsa.query_heads % t.qsa.kv_heads != 0U ||
+        t.qsa.index_heads % t.qsa.index_kv_heads != 0U) {
+        throw ArtifactError("qwen4.text: QSA query/index heads must be divisible by KV heads");
+    }
+
+    t.qsa.partial_rotary_factor = req_pos_f32(rope, "partial_rotary_factor", "qwen4.rope");
+    if (t.qsa.partial_rotary_factor > 1.0F) {
+        throw ArtifactError("qwen4.rope: partial_rotary_factor exceeds 1.0");
+    }
+    t.qsa.rotary_dim = static_cast<std::uint32_t>(
+        static_cast<double>(t.qsa.head_dim) * static_cast<double>(t.qsa.partial_rotary_factor));
+    if (t.qsa.rotary_dim == 0U || (t.qsa.rotary_dim & 1U) != 0U ||
+        t.qsa.rotary_dim > t.qsa.index_dim) {
+        throw ArtifactError("qwen4.rope: rotary_dim must be even and <= index_dim");
+    }
+    const auto mi = rope.at("mrope_interleaved");
+    if (!mi.is_bool()) { throw ArtifactError("qwen4.rope: mrope_interleaved must be boolean"); }
+    t.qsa.rope_interleaved = mi.as_bool();
+    const auto ms          = rope.at("mrope_section");
+    if (!ms.is_array() || ms.size() != 3U) {
+        throw ArtifactError("qwen4.rope: mrope_section requires 3 entries");
+    }
+    std::uint64_t sec_sum = 0;
+    for (std::size_t i = 0; i < 3U; ++i) {
+        const auto s = artifact::require_u64(ms.at(i), "qwen4.rope.mrope_section", false);
+        if (s > std::numeric_limits<std::uint32_t>::max()) {
+            throw ArtifactError("qwen4.rope: mrope_section exceeds uint32");
+        }
+        t.qsa.rope_sections[i] = static_cast<std::uint32_t>(s);
+        sec_sum += s;
+    }
+    if (sec_sum != t.qsa.rotary_dim / 2U) {
+        throw ArtifactError("qwen4.rope: sum(mrope_section) != rotary_dim / 2");
+    }
+
+    // FFN geometry
+    if (t.is_moe) {
+        expect_bool(tc, "norm_topk_prob", true, "qwen4.text");
+        t.num_experts                     = req_u32(tc, "num_experts", "qwen4.text");
+        t.num_experts_per_tok             = req_u32(tc, "num_experts_per_tok", "qwen4.text");
+        t.moe_intermediate_size           = req_u32(tc, "moe_intermediate_size", "qwen4.text");
+        t.shared_expert_intermediate_size = req_u32(tc, "shared_expert_intermediate_size", "qwen4.text");
+        if (t.num_experts_per_tok > t.num_experts) {
+            throw ArtifactError("qwen4.text: num_experts_per_tok exceeds num_experts");
+        }
+    } else {
+        t.intermediate_size = req_u32(tc, "intermediate_size", "qwen4.text");
+    }
+
+    // Layer types
+    const auto lt = tc.at("layer_types");
+    if (!lt.is_array() || lt.size() != t.num_hidden_layers) {
+        throw ArtifactError("qwen4.text: layer_types length must equal num_hidden_layers");
+    }
+    t.layer_types.reserve(t.num_hidden_layers);
+    t.gdn_layer_index.assign(t.num_hidden_layers, UINT32_MAX);
+    t.qsa_layer_index.assign(t.num_hidden_layers, UINT32_MAX);
+    for (std::uint32_t l = 0; l < t.num_hidden_layers; ++l) {
+        const auto s = lt.at(l).as_string();
+        if (s == "linear_attention") {
+            t.layer_types.push_back(MixerKind::Gdn);
+            t.gdn_layer_index[l] = t.num_gdn_layers++;
+        } else if (s == "indexed_attention" || s == "full_attention") {
+            t.layer_types.push_back(MixerKind::Qsa);
+            t.qsa_layer_index[l] = t.num_qsa_layers++;
+        } else {
+            throw ArtifactError("qwen4.text: unknown layer_type: " + std::string(s));
+        }
+    }
+
+    // EOS & optional PLE geometry
+    bool has_ple_pos = false;
+    std::uint32_t ple_layer_idx = 0;
+    if (auto pv = tc.find("ple_layer_ids"); pv.valid() && !pv.is_null()) {
+        if (!pv.is_array()) { throw ArtifactError("qwen4.text: ple_layer_ids must be an array"); }
+        if (pv.size() > 1U) {
+            throw ArtifactError("qwen4.text: at most one PLE layer is supported");
+        }
+        if (pv.size() == 1U) {
+            const auto lid = artifact::require_u64(pv.at(0), "qwen4.text.ple_layer_ids", false);
+            if (lid >= t.num_hidden_layers) {
+                throw ArtifactError("qwen4.text: ple_layer_ids out of layer range");
+            }
+            ple_layer_idx = static_cast<std::uint32_t>(lid);
+            has_ple_pos   = true;
+        }
+    }
+
+    if (auto ev = tc.find("eos_token_id");
+        ev.valid() && !ev.is_null() && !(ev.is_array() && ev.empty())) {
+        const auto eos =
+            artifact::require_u64(ev.is_array() ? ev.at(0) : ev, "qwen4.text.eos_token_id", false);
+        if (eos >= t.vocab_size || eos > std::numeric_limits<TokenId>::max()) {
+            throw ArtifactError("qwen4.text: eos_token_id out of vocab range");
+        }
+        t.config_eos_token_id = static_cast<TokenId>(eos);
+    }
+    if (has_ple_pos) {
+        if (!t.config_eos_token_id) {
+            throw ArtifactError("qwen4.text: PLE requires eos_token_id");
+        }
+        const auto shard = tc.at("ple_shard_shape");
+        if (!shard.is_array() || shard.size() != 2U) {
+            throw ArtifactError("qwen4.text: invalid ple_shard_shape");
+        }
+        PleConfig ple{};
+        ple.eos_token_id    = *t.config_eos_token_id;
+        ple.layer           = ple_layer_idx;
+        ple.shards          = req_u32(tc, "split_ngram_parts", "qwen4.text");
+        ple.rows_per_shard  = static_cast<std::uint32_t>(
+            artifact::require_u64(shard.at(0), "qwen4.text.ple_shard_shape[0]", true));
+        ple.embedding       = req_u32(tc, "ple_embed_dim", "qwen4.text");
+        ple.ngram_size      = req_u32(tc, "ngram_size", "qwen4.text");
+        ple.heads_per_ngram = req_u32(tc, "heads_per_ngram", "qwen4.text");
+        ple.row_width       = static_cast<std::uint32_t>(
+            artifact::require_u64(shard.at(1), "qwen4.text.ple_shard_shape[1]", true));
+        ple.conv_width      = req_u32(tc, "ple_conv_kernel_size", "qwen4.text");
+        ple.dilation        = req_u32(tc, "ple_conv_dilation", "qwen4.text");
+        if (ple.ngram_size < 2U || (ple.embedding % ple.row_width) != 0U ||
+            static_cast<std::uint64_t>(ple.ngram_size - 1U) * ple.heads_per_ngram !=
+                ple.embedding / ple.row_width) {
+            throw ArtifactError("qwen4.text: PLE head geometry inconsistent with ple_embed_dim");
+        }
+        t.ple = ple;
+    }
+
+    // Proposal head (Qwen4 requires explicit v3 text.proposal descriptor; full-vocab only)
+    if (tcomp.proposal.has_value()) {
+        if (tcomp.proposal->indexed) {
+            throw ArtifactError("qwen4.text: indexed proposal head is unsupported (requires full-vocab)");
+        }
+        if (!dir.bindings.contains("proposal/head")) {
+            throw ArtifactError("qwen4.text: proposal descriptor declared but proposal/head binding is missing");
+        }
+        t.has_proposal_head = true;
+        t.proposal_indexed  = false;
+    }
+
+    // Optional Vision component
+    if (dir.components.contains("vision")) {
+        out.vision              = qwen::vision::parse_vision_config(reader, t.hidden_size);
+        out.vision_preprocessor = qwen::vision::parse_vision_preprocessor_options(reader);
+    }
+
+    // Optional MTP component
+    if (dir.components.contains("mtp")) {
+        const auto& mcomp = dir.component("mtp");
+        if (mcomp.target.has_value() && *mcomp.target != "text") {
+            throw ArtifactError("qwen4.mtp: component target must be text");
+        }
+        const json::Val mc = mcomp.config;
+        std::uint32_t mtp_layers = 0;
+        for (const char* k : {"num_mtp_layers", "mtp_num_hidden_layers", "num_hidden_layers"}) {
+            if (auto v = mc.find(k); v.valid() && !v.is_null()) {
+                mtp_layers = static_cast<std::uint32_t>(
+                    artifact::require_u64(v, std::string("qwen4.mtp.") + k, true));
+                break;
+            }
+        }
+        if (mtp_layers != 1U) {
+            throw ArtifactError("qwen4.mtp: requires exactly 1 MTP layer");
+        }
+        if (auto hyb = mc.find("hybrid"); hyb.valid() && !hyb.is_null()) {
+            expect_bool(mc, "hybrid", true, "qwen4.mtp");
+        }
+        auto check_mtp_layer_types = [&](std::string_view key) {
+            if (auto lt_v = mc.find(key); lt_v.valid() && !lt_v.is_null()) {
+                if (!lt_v.is_array() || lt_v.size() != 1U || !lt_v.at(0).is_string()) {
+                    throw ArtifactError("qwen4.mtp: " + std::string(key) + " must be a 1-element string array");
+                }
+                const auto kind = lt_v.at(0).as_string();
+                if (kind != "indexed_attention" && kind != "full_attention") {
+                    throw ArtifactError("qwen4.mtp: requires an indexed_attention/full_attention layer, got " +
+                                        std::string(kind));
+                }
+            }
+        };
+        check_mtp_layer_types("mtp_layer_types");
+        check_mtp_layer_types("layer_types");
+        if (auto src_l = mc.find("mtp_use_hidden_state_from_layer");
+            src_l.valid() && !src_l.is_null()) {
+            throw ArtifactError(
+                "qwen4.mtp: mtp_use_hidden_state_from_layer must be null (final pre-collapse residual)");
+        }
+        if (auto rt = mc.find("rope_theta"); rt.valid() && !rt.is_null()) {
+            if (req_pos_f32(mc, "rope_theta", "qwen4.mtp") != t.qsa.rope_theta) {
+                throw ArtifactError("qwen4.mtp: rope_theta differs from main QSA");
+            }
+        }
+        out.mtp.present = true;
+        out.mtp.is_moe  = t.is_moe;
+    }
+
+    // Optional DFlash2 component (causal, SWA-only, target_layer_ids + 1 < num_hidden_layers)
+    out.dflash = common::dflash::parse_dflash_config(reader, t.num_hidden_layers, t.vocab_size);
+    if (out.dflash.present) {
+        if (!out.dflash.is_v2 || out.dflash.num_full_layers() > 0U ||
+            out.dflash.sliding_window == 0U) {
+            throw ArtifactError("qwen4.dflash2: requires DFlash2 with sliding-window layers only");
+        }
+        if (!out.dflash.is_causal || t.hidden_size % out.dflash.conv_group_size != 0U) {
+            throw ArtifactError("qwen4.dflash2: requires causal attention and a convolution group "
+                                "dividing hidden size");
+        }
+        for (const std::uint32_t lid : out.dflash.target_layer_ids) {
+            if (lid + 1U >= t.num_hidden_layers) {
+                throw ArtifactError(
+                    "qwen4.dflash2: target_layer_ids requires a following attention_hc boundary");
+            }
+        }
+    }
+
+    // EOS tokens for generation termination
+    out.eos_token_ids = parse_eos_from_generation_config(reader);
+    if (out.eos_token_ids.empty()) {
+        if (t.config_eos_token_id) {
+            out.eos_token_ids.push_back(*t.config_eos_token_id);
+        } else {
+            out.eos_token_ids = {248046, 248044};
+        }
     }
     return out;
 }
+
 } // namespace ninfer::models::qwen4

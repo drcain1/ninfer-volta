@@ -1,76 +1,71 @@
 #pragma once
-#include "models/glm5next/execution/batch.h"
-#include "models/glm5next/execution/parameters.h"
-#include "models/glm5next/execution/workspace.h"
 
-#include <functional>
+#include "glm5next/config.h"
+#include "glm5next/execution/comm_bindings.h"
+#include "glm5next/weights.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/tensor.h"
+#include "ninfer/model/topology.h"
+#include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/attention/indexer.h"
+#include "ninfer/ops/attention/kpool_mla.h"
 
-namespace ninfer::models::glm5next::execution {
-struct MlaSelection {
-    ops::KpoolBlockSelection value;
-    bool reuse = false;
+#include <cstddef>
+#include <cstdint>
+
+namespace ninfer {
+class ExecutionView;
+} // namespace ninfer
+
+namespace ninfer::models::glm5next {
+
+struct MlaCache {
+    ops::PagedKvTrackView latent{};
+    ops::PagedKvTrackView index{};
+    ops::KpoolTailStateView before_tail{};
+    ops::KpoolTailStateView after_tail{};
+    std::uint32_t layer_idx = 0;
 };
 
-// Borrowed, fully bound readout. Its scratch starts at the same cursor for direct execution
-// and independently captured Indexer/MLA nodes; the backing owner outlives all consumers.
-struct MlaReadout {
-    Tensor query, index_query, coefficients, output, selection_rows;
-    ops::KpoolMlaFactors factors;
-    ops::KpoolMlaCacheView cache;
-    ops::KpoolMlaBatchView batch;
-    ops::KpoolBlockSelection selection;
-    MemorySpan scratch;
-    float scale;
-    ops::ContextBucket bucket;
-    bool index;
-
-    [[nodiscard]] ops::OpGraphProfile index_profile(ops::ContextBucket, int sms) const;
-    [[nodiscard]] ops::OpGraphProfile attention_profile(ops::ContextBucket, int sms) const;
-    [[nodiscard]] std::size_t scratch_bytes(ops::ContextBucketRange, int sms) const;
-    void indexer(ops::ContextBucket, CudaExecutionView) const;
-    void attention(ops::ContextBucket, CudaExecutionView) const;
+struct MlaSelectionReuse {
+    // Non-null to either capture (reuse == false) or consume (reuse == true)
+    // a shared SparseBlockSelection across MTP draft steps.
+    // When capturing, caller supplies pre-allocated block_ids, block_counts,
+    // and optional selection_end in *selection.
+    // When reusing, Prepare skips IndexWeight, query projection skips index_query,
+    // and sparse_block_indexer (+ kv_cp selection merge) is skipped completely.
+    ops::SparseBlockSelection* selection = nullptr;
+    bool reuse                           = false;
+    Tensor selection_rows{}; // optional I32 [T, B] or [N]; empty => identity
 };
 
-using MlaSubmit = std::function<void(const MlaReadout&)>;
+[[nodiscard]] ops::KpoolMlaGeometry mla_geometry(const TextConfig& cfg,
+                                                 const model::RankIdentity& rank);
 
-class MlaRun {
-public:
-    MlaRun(const Tensor&, const TextConfig&, const MlaParameters&, ops::KpoolMlaBatchView,
-           ops::ConstKpoolTailStateView, std::optional<ops::KpoolTailStateView>,
-           ops::KpoolMlaCacheView, ops::KpoolRawRecordWriteView, const Tensor& selection_rows,
-           ops::ContextBucket bucket, Tensor output, MemoryArena&, CudaExecutionView,
-           std::optional<MlaSelection> = {});
-    void prepare();
-    [[nodiscard]] MlaReadout readout(ops::ContextBucketRange);
-    void execute(const MlaSubmit& = {});
-    void finish();
-private:
-    const TextConfig& config_;
-    const MlaParameters& parameters_;
-    Tensor input_, output_, selection_rows_;
-    ops::KpoolMlaBatchView batch_;
-    ops::ConstKpoolTailStateView before_;
-    std::optional<ops::KpoolTailStateView> after_;
-    ops::KpoolMlaCacheView cache_;
-    ops::KpoolRawRecordWriteView records_;
-    ops::ContextBucket bucket_;
-    MemoryArena& arena_;
-    CudaExecutionView cuda_;
-    MemoryArena::Scope scope_;
-    workspace::MlaBuffers buffers_;
-    ops::KpoolBlockSelection selection_;
-    bool reuse_;
-};
+[[nodiscard]] ops::SparseBlockIndexerGeometry
+mla_indexer_geometry(const TextConfig& cfg, const ops::KpoolMlaKvFormat& kv_format);
 
-void mla_history(const Tensor&, const MlaParameters&, const ops::KpoolMlaBatchView&,
-                 ops::ConstKpoolTailStateView, ops::KpoolTailStateView, ops::KpoolMlaCacheView,
-                 MemoryArena&, CudaExecutionView);
-void mla_history(const Tensor&, const MlaParameters&, const ops::KpoolMlaRaggedBatchView&,
-                 ops::ConstKpoolTailStateView, ops::KpoolTailStateView, ops::KpoolMlaCacheView,
-                 MemoryArena&, CudaExecutionView);
+[[nodiscard]] std::size_t mla_workspace_bytes(const TextConfig& cfg, const MlaLayerWeights& w,
+                                              const ops::KpoolMlaKvFormat& kv_format,
+                                              const model::RankIdentity& rank,
+                                              std::int32_t max_tokens, std::int32_t max_batch);
 
-void mla_prefill(const Tensor&, const TextConfig&, const MlaParameters&,
-                 const ops::KpoolMlaRaggedBatchView&, ops::ConstKpoolTailStateView,
-                 ops::KpoolTailStateView, ops::KpoolMlaCacheView, const Tensor& selection_rows,
-                 ops::ContextBucket, Tensor&, MemoryArena&, CudaExecutionView);
-} // namespace ninfer::models::glm5next::execution
+// Executes KPool Sparse MLA with full orthogonal TP x PCP x DCP support.
+// - When pcp_split == false: input is [H, M], output is [H, M] (partial TP sum; caller reduces).
+// - When pcp_split == true:  ragged only (pcp > 1 && N >= pcp); input is [H, n_loc],
+//   output is [H, n_loc] (partial TP sum when tp > 1; caller reduces).
+void run_mla(const TextConfig& cfg, const MlaLayerWeights& w,
+             const ops::KpoolMlaKvFormat& kv_format, const model::RankIdentity& rank,
+             const ParallelCommBindings& comm, const Tensor& input, const TextBatch& step,
+             const MlaCache& cache, ops::KpoolRawRecordWriteView records, bool pcp_split,
+             MlaSelectionReuse reuse_sel, Tensor output, WorkspaceArena& ws,
+             const ExecutionView& exec, const ops::ActivationPacket* input_packet = nullptr);
+
+// History-only KPool MLA prepare (MlaPrepareMode::History) for MTP KV/tail materialization.
+void run_mla_history(const TextConfig& cfg, const MlaLayerWeights& w,
+                     const ops::KpoolMlaKvFormat& kv_format, const Tensor& input,
+                     const TextBatch& step, const MlaCache& cache,
+                     ops::KpoolRawRecordWriteView records, WorkspaceArena& ws,
+                     const ExecutionView& exec);
+
+} // namespace ninfer::models::glm5next

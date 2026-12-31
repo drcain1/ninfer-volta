@@ -1,7 +1,6 @@
-#include "artifact/csf_selection.h"
-
-#include "artifact/framing.h"
-#include "artifact/reader.h"
+#include "ninfer/artifact/csf_selection.h"
+#include "ninfer/artifact/framing.h"
+#include "ninfer/artifact/reader.h"
 
 #include <algorithm>
 #include <array>
@@ -11,12 +10,13 @@ namespace ninfer::artifact {
 namespace {
 
 std::uint16_t read_u16(const std::byte* p) {
-    return std::to_integer<std::uint16_t>(p[0]) | (std::to_integer<std::uint16_t>(p[1]) << 8);
+    return static_cast<std::uint16_t>(std::to_integer<std::uint16_t>(p[0]) |
+                                      (std::to_integer<std::uint16_t>(p[1]) << 8));
 }
 
 void put_u16(std::byte* p, std::uint16_t n) {
-    p[0] = std::byte(n);
-    p[1] = std::byte(n >> 8);
+    p[0] = static_cast<std::byte>(n & 0xffu);
+    p[1] = static_cast<std::byte>((n >> 8) & 0xffu);
 }
 
 std::uint64_t matrix_rows(const WeightGeometry& g) { return g.shape[g.shape.size() - 2]; }
@@ -31,10 +31,12 @@ public:
             if (offset < begin_ || offset >= begin_ + size_) {
                 begin_ = offset / data_.size() * data_.size();
                 size_  = std::min<std::uint64_t>(data_.size(), plane_bytes - begin_);
-                reader.read_into(plane + begin_, std::span(data_).first(size_));
+                reader.read_into(plane + begin_,
+                                 std::span(data_).first(static_cast<std::size_t>(size_)));
             }
-            const auto count = std::min<std::uint64_t>(output.size(), begin_ + size_ - offset);
-            std::memcpy(output.data(), data_.data() + offset - begin_, count);
+            const auto count =
+                static_cast<std::size_t>(std::min<std::uint64_t>(output.size(), begin_ + size_ - offset));
+            std::memcpy(output.data(), data_.data() + (offset - begin_), count);
             offset += count;
             output = output.subspan(count);
         }
@@ -42,10 +44,10 @@ public:
 
 private:
     std::array<std::byte, 64 * 1024> data_{};
-    std::uint64_t begin_ = 0, size_ = 0;
+    std::uint64_t begin_ = 0;
+    std::uint64_t size_  = 0;
 };
 
-// A source page is bounded by 32 tiles: 256 blocks, 8192 nibble bytes, 32768 exception bytes.
 class SourcePage {
 public:
     explicit SourcePage(const Reader& reader) : reader_(reader) {}
@@ -53,8 +55,9 @@ public:
     void load(ObjectHandle object, const WeightGeometry& g, std::uint64_t matrix,
               const Csf32Block& block, bool payload) {
         if (object == object_ && matrix == matrix_ && block.page == page_ &&
-            (!payload || loaded_payload_))
+            (!payload || loaded_payload_)) {
             return;
+        }
         if (object != object_ || matrix != matrix_) {
             offsets_cache_.reset();
             page_bases_cache_.reset();
@@ -70,7 +73,8 @@ public:
         const auto object_offset = reader_.directory().tensor(object).offset;
         offsets_cache_.read(
             reader_, object_offset + c.offsets_offset + matrix * c.offsets_per_matrix * 2,
-            c.offsets_per_matrix * 2, offset_begin_ * 2, std::span(offsets_).first(words * 2));
+            c.offsets_per_matrix * 2, offset_begin_ * 2,
+            std::span(offsets_).first(static_cast<std::size_t>(words * 2)));
         std::array<std::byte, 4> base{};
         page_bases_cache_.read(
             reader_, object_offset + c.page_bases_offset + matrix * c.pages_per_matrix * 4,
@@ -78,36 +82,41 @@ public:
         const auto begin = read_u32_le(base.data());
         const auto last  = read_u16(offsets_.data() + (words - 1) * 2);
         if (begin % 2 || read_u16(offsets_.data()) || last > exceptions_.size() / 2 ||
-            begin / 2 > c.exception_count || last > c.exception_count - begin / 2)
+            begin / 2 > c.exception_count || last > c.exception_count - begin / 2) {
             throw ArtifactError("CSF source page exceeds its exception arena");
-        if (!payload) return;
+        }
+        if (!payload) { return; }
         const auto first = csf32_block(g, page.block_begin);
         const auto tail  = csf32_block(g, page.block_end - 1);
         nibble_begin_    = first.nibble_offset;
         const auto bytes = tail.nibble_offset + tail.columns * 16 - nibble_begin_;
         read(c.nibbles_offset + matrix * c.nibble_bytes_per_matrix + nibble_begin_,
-             std::span(nibbles_).first(bytes));
-        read(c.exceptions_offset + begin, std::span(exceptions_).first(last * 2));
+             std::span(nibbles_).first(static_cast<std::size_t>(bytes)));
+        read(c.exceptions_offset + begin,
+             std::span(exceptions_).first(static_cast<std::size_t>(last) * 2));
         loaded_payload_ = true;
     }
 
     std::uint64_t count(const Csf32Block& first, std::uint64_t end_ordinal) const {
         const auto begin = read_u16(offsets_.data() + (first.offset_index - offset_begin_) * 2);
-        const auto end = read_u16(offsets_.data() + (end_ordinal + first.page - offset_begin_) * 2);
-        if (end < begin || end > 16384) throw ArtifactError("invalid CSF page exception offsets");
+        const auto end   = read_u16(offsets_.data() + (end_ordinal + first.page - offset_begin_) * 2);
+        if (end < begin || end > 16384) {
+            throw ArtifactError("invalid CSF page exception offsets");
+        }
         return end - begin;
     }
 
     std::span<const std::byte> nibbles(const Csf32Block& first, const Csf32Block& last) const {
-        return std::span(nibbles_).subspan(first.nibble_offset - nibble_begin_,
-                                           last.nibble_offset + last.columns * 16 -
-                                               first.nibble_offset);
+        return std::span(nibbles_).subspan(
+            static_cast<std::size_t>(first.nibble_offset - nibble_begin_),
+            static_cast<std::size_t>(last.nibble_offset + last.columns * 16 - first.nibble_offset));
     }
 
     std::span<const std::byte> exceptions(const Csf32Block& first, std::uint64_t count) const {
         const auto begin = read_u16(offsets_.data() + (first.offset_index - offset_begin_) * 2);
-        return std::span(exceptions_)
-            .subspan(begin * 2, this->count(first, first.ordinal + count) * 2);
+        return std::span(exceptions_).subspan(
+            static_cast<std::size_t>(begin) * 2,
+            static_cast<std::size_t>(this->count(first, first.ordinal + count) * 2));
     }
 
     std::uint16_t append_offsets(const Csf32Block& first, std::uint64_t count,
@@ -117,12 +126,13 @@ public:
         auto previous     = begin;
         for (std::uint64_t i = 1; i <= count; ++i) {
             const auto value = read_u16(input + i * 2);
-            if (value < previous || value - previous > 64 || value > 16384)
+            if (value < previous || value - previous > 64 || value > 16384) {
                 throw ArtifactError("invalid CSF block exception offsets");
-            put_u16(destination + (i - 1) * 2, prefix + value - begin);
+            }
+            put_u16(destination + (i - 1) * 2, static_cast<std::uint16_t>(prefix + value - begin));
             previous = value;
         }
-        return prefix + previous - begin;
+        return static_cast<std::uint16_t>(prefix + previous - begin);
     }
 
 private:
@@ -132,9 +142,13 @@ private:
 
     const Reader& reader_;
     ObjectHandle object_;
-    std::uint64_t matrix_ = UINT64_MAX, page_ = UINT64_MAX, offset_begin_ = 0, nibble_begin_ = 0;
-    bool loaded_payload_ = false;
-    MetadataWindow offsets_cache_, page_bases_cache_;
+    std::uint64_t matrix_       = UINT64_MAX;
+    std::uint64_t page_         = UINT64_MAX;
+    std::uint64_t offset_begin_ = 0;
+    std::uint64_t nibble_begin_ = 0;
+    bool loaded_payload_        = false;
+    MetadataWindow offsets_cache_;
+    MetadataWindow page_bases_cache_;
     std::array<std::byte, 514> offsets_{};
     std::array<std::byte, 8192> nibbles_{};
     std::array<std::byte, 32768> exceptions_{};
@@ -153,17 +167,21 @@ SourceRun source_run(const Reader& reader, const EncodedTensor& tensor, std::uin
     const auto row = matrix * matrix_rows(tensor.geometry) + block.row;
     auto it        = std::upper_bound(tensor.csf_slices.begin(), tensor.csf_slices.end(), row,
                                       [](auto r, const MatrixSlice& s) { return r < s.destination_row; });
-    if (it == tensor.csf_slices.begin()) throw ArtifactError("CSF destination row has no source");
+    if (it == tensor.csf_slices.begin()) {
+        throw ArtifactError("CSF destination row has no source");
+    }
     const auto& slice = *--it;
-    if (row + 32 > slice.destination_row + slice.rows)
+    if (row + 32 > slice.destination_row + slice.rows) {
         throw ArtifactError("CSF selection splits a compressed row block");
+    }
     const auto& g         = reader.geometry(slice.object);
     const auto source_row = slice.row + row - slice.destination_row;
     const auto rows       = matrix_rows(g);
     const auto ordinal = csf32_block_index(g, source_row % rows, slice.column / 16 + block.column);
     const auto source  = csf32_block(g, ordinal);
-    if (source.columns != block.columns)
+    if (source.columns != block.columns) {
         throw ArtifactError("CSF selection changes a compressed column block");
+    }
     const auto destination_rows  = matrix_rows(tensor.geometry);
     const auto tile_begin        = block.row / 128 * 128;
     const auto tile_rows         = std::min<std::uint64_t>(128, destination_rows - tile_begin);
@@ -196,12 +214,12 @@ public:
             std::memcpy(data_.data() + used_, data.data(), count);
             used_ += count;
             data = data.subspan(count);
-            if (used_ == data_.size()) flush();
+            if (used_ == data_.size()) { flush(); }
         }
     }
 
     void flush() {
-        if (!used_) return;
+        if (!used_) { return; }
         write_(offset_, std::span(data_).first(used_));
         offset_ += used_;
         used_ = 0;
@@ -220,10 +238,9 @@ EncodedTensor select_csf_tensor(const Reader& reader, std::span<const std::uint6
                                 std::span<const MatrixSlice> slices) {
     const auto read_begin = reader.payload_read_bytes();
     const auto& source    = reader.geometry(slices.front().object);
-    EncodedTensor out{weight_geometry(source.format, QuantLayout::Csf32, shape, {0}),
-                      {},
-                      {},
-                      {slices.begin(), slices.end()}};
+    EncodedTensor out;
+    out.geometry   = weight_geometry(source.format, QuantLayout::Csf32, shape, {0});
+    out.csf_slices = {slices.begin(), slices.end()};
     std::sort(out.csf_slices.begin(), out.csf_slices.end(),
               [](const auto& a, const auto& b) { return a.destination_row < b.destination_row; });
     const auto& d              = out.geometry;
@@ -239,31 +256,37 @@ EncodedTensor select_csf_tensor(const Reader& reader, std::span<const std::uint6
             s.rows > rows - s.row || s.column > sk || s.columns > sk - s.column ||
             s.destination_row != covered_rows || s.destination_column || s.columns != dk ||
             s.row % 32 || s.rows % 32 || s.column % 32 ||
-            (s.columns % 32 && s.column + s.columns != sk))
+            (s.columns % 32 && s.column + s.columns != sk)) {
             throw ArtifactError(
                 "CSF selection requires complete destination rows and scale blocks");
+        }
         covered_rows = checked_add(covered_rows, s.rows, "CSF selected rows");
-        if (covered_rows > d.elements / dk)
+        if (covered_rows > d.elements / dk) {
             throw ArtifactError("CSF selection exceeds destination");
+        }
         out.copies.push_back({s.object, s.row * sk / 2 + s.column / 2, s.destination_row * dk / 2,
                               dk / 2, s.rows, sk / 2, dk / 2});
-        out.copies.push_back(
-            {s.object, g.csf.bases_offset + s.row, d.csf.bases_offset + s.destination_row, s.rows});
+        out.copies.push_back({s.object, g.csf.bases_offset + s.row,
+                              d.csf.bases_offset + s.destination_row, s.rows, 1, 0, 0});
         for (std::uint64_t offset = 0; offset < s.rows;) {
-            const auto sr = s.row + offset, dr = s.destination_row + offset;
-            const auto sm = sr / matrix_rows(g), dm = dr / matrix_rows(d);
+            const auto sr     = s.row + offset;
+            const auto dr     = s.destination_row + offset;
+            const auto sm     = sr / matrix_rows(g);
+            const auto dm     = dr / matrix_rows(d);
             const auto origin = std::pair{s.object, sm};
-            if (scalars.at(dm) && *scalars[dm] != origin)
+            if (scalars.at(dm) && *scalars[dm] != origin) {
                 throw ArtifactError("CSF assembly mixes matrix scale domains");
-            if (!scalars[dm])
-                out.copies.push_back(
-                    {s.object, g.matrix_scale_offset + sm * 4, d.matrix_scale_offset + dm * 4, 4});
+            }
+            if (!scalars[dm]) {
+                out.copies.push_back({s.object, g.matrix_scale_offset + sm * 4,
+                                      d.matrix_scale_offset + dm * 4, 4, 1, 0, 0});
+            }
             scalars[dm] = origin;
             offset += std::min({s.rows - offset, matrix_rows(g) - sr % matrix_rows(g),
                                 matrix_rows(d) - dr % matrix_rows(d)});
         }
     }
-    if (covered_rows != d.elements / dk) throw ArtifactError("CSF selection is incomplete");
+    if (covered_rows != d.elements / dk) { throw ArtifactError("CSF selection is incomplete"); }
     SourcePage page(reader);
     std::uint64_t exceptions = 0;
     for (const auto& s : out.csf_slices) {
@@ -281,7 +304,8 @@ EncodedTensor select_csf_tensor(const Reader& reader, std::span<const std::uint6
             }
         };
         for (auto row = s.row; row < s.row + s.rows;) {
-            const auto matrix = row / rows, local = row % rows;
+            const auto matrix       = row / rows;
+            const auto local        = row % rows;
             const auto tile_begin   = local / 128 * 128;
             const auto tile_end     = std::min(rows, tile_begin + 128);
             const auto end          = std::min(s.row + s.rows - matrix * rows, tile_end);
@@ -291,9 +315,10 @@ EncodedTensor select_csf_tensor(const Reader& reader, std::span<const std::uint6
                 count_blocks(matrix, csf32_block_index(g, local, first_column),
                              csf32_block_index(g, end - 32, last_column) + 1);
             } else {
-                for (auto column = first_column; column <= last_column; column += 2)
+                for (auto column = first_column; column <= last_column; column += 2) {
                     count_blocks(matrix, csf32_block_index(g, local, column),
                                  csf32_block_index(g, end - 32, column) + 1);
+                }
             }
             row += end - local;
         }
@@ -314,16 +339,22 @@ void repack_csf_scales(
     const Reader& reader, const EncodedTensor& tensor,
     const std::function<void(std::uint64_t, std::span<const std::byte>)>& write) {
     const auto& g = tensor.geometry;
-    PlaneWriter nibbles(g.csf.nibbles_offset, write), offsets(g.csf.offsets_offset, write),
-        pages(g.csf.page_bases_offset, write), exceptions(g.csf.exceptions_offset, write);
+    PlaneWriter nibbles(g.csf.nibbles_offset, write);
+    PlaneWriter offsets(g.csf.offsets_offset, write);
+    PlaneWriter pages(g.csf.page_bases_offset, write);
+    PlaneWriter exceptions(g.csf.exceptions_offset, write);
     SourcePage source_page(reader);
     std::uint64_t total_exceptions = 0;
     for (std::uint64_t matrix = 0; matrix < g.matrix_scale_count; ++matrix) {
         for (std::uint64_t page = 0; page < g.csf.pages_per_matrix; ++page) {
             const auto range = csf32_page(g, page);
             const auto base  = static_cast<std::uint32_t>(total_exceptions * 2);
-            const std::array base_bytes{std::byte(base), std::byte(base >> 8),
-                                        std::byte(base >> 16), std::byte(base >> 24)};
+            const std::array base_bytes{
+                static_cast<std::byte>(base & 0xffu),
+                static_cast<std::byte>((base >> 8) & 0xffu),
+                static_cast<std::byte>((base >> 16) & 0xffu),
+                static_cast<std::byte>((base >> 24) & 0xffu),
+            };
             pages.append(base_bytes);
             std::array<std::byte, 514> page_offsets{};
             std::uint16_t relative = 0;
@@ -341,13 +372,14 @@ void repack_csf_scales(
                     page_offsets.data() + (ordinal - range.block_begin + 1) * 2, relative);
                 ordinal += source.count;
             }
-            offsets.append(
-                std::span(page_offsets).first((range.block_end - range.block_begin + 1) * 2));
+            offsets.append(std::span(page_offsets)
+                               .first(static_cast<std::size_t>((range.block_end - range.block_begin + 1) * 2)));
             total_exceptions += relative;
         }
     }
-    if (total_exceptions != g.csf.exception_count)
+    if (total_exceptions != g.csf.exception_count) {
         throw ArtifactError("CSF exception count changed after selection planning");
+    }
     nibbles.flush();
     offsets.flush();
     pages.flush();

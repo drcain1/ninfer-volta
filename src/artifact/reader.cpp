@@ -1,8 +1,7 @@
-#include "artifact/reader.h"
-
-#include "artifact/formats.h"
-#include "artifact/layouts.h"
-#include "core/buffer.h"
+#include "ninfer/artifact/reader.h"
+#include "ninfer/artifact/formats.h"
+#include "ninfer/artifact/layouts.h"
+#include "ninfer/core/buffer.h"
 
 #include <algorithm>
 #include <array>
@@ -27,13 +26,6 @@ struct Reader::Impl {
         auto& header = entry_header;
         file->read_exact(0, header);
         if (!std::equal(kEntryMagic.begin(), kEntryMagic.end(), header.begin())) {
-            if (std::equal(kEntryMagic.begin(), kEntryMagic.end() - 1, header.begin()) &&
-                header[kEntryMagic.size() - 1] == std::byte{2}) {
-                throw ArtifactError(
-                    entry.string() +
-                    ": NInfer v2 artifact is not supported. Upgrade to v3 with: "
-                    "python3 tools/upgrade_ninfer_v2_to_v3.py INPUT.ninfer OUTPUT.ninfer");
-            }
             throw ArtifactError(entry.string() + ": expected NInfer v3 entry magic");
         }
         const auto json_bytes = read_u64_le(header.data() + 8);
@@ -44,8 +36,8 @@ struct Reader::Impl {
         std::copy_n(header.begin() + 16, id.size(), id.begin());
         std::string text(static_cast<std::size_t>(json_bytes), '\0');
         file->read_exact(kHeaderBytes, std::as_writable_bytes(std::span(text.data(), text.size())));
-        directory =
-            parse_directory(parse_json(text, "artifact directory"), entry.filename().string());
+        auto doc  = std::make_shared<json::Doc>(parse_json(text, "artifact directory"));
+        directory = parse_directory(std::move(doc), entry.filename().string());
         entry_payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
                                        kPayloadAlignment, "entry payload start");
         const auto expected =
@@ -68,8 +60,9 @@ struct Reader::Impl {
         const auto& record = directory.files[index];
         io::ReadOnlyFile input(index ? entry.parent_path() / *record.path : entry, mode);
         const auto prefix = index ? kPayloadAlignment : entry_payload_start;
-        if (input.bytes() != checked_add(prefix, record.payload_bytes, "file length"))
+        if (input.bytes() != checked_add(prefix, record.payload_bytes, "file length")) {
             throw ArtifactError("file length differs from directory");
+        }
         std::array<std::byte, kHeaderBytes> header{};
         if (mode == io::ReadMode::Buffered) {
             input.read_exact(0, header);
@@ -77,11 +70,10 @@ struct Reader::Impl {
             const auto window = io::direct_read_window(input.view(), 0, header.size());
             HostBuffer buffer(window.bytes,
                               std::max<std::size_t>(256, input.view().memory_alignment));
-            if (input.read_direct(window.offset, {static_cast<std::byte*>(buffer.data()),
-                                                  window.bytes}) < window.required)
+            if (input.read_direct(window.offset, {buffer.data(), window.bytes}) < window.required) {
                 throw ArtifactError("short direct file header");
-            std::copy_n(static_cast<const std::byte*>(buffer.data()), header.size(),
-                        header.begin());
+            }
+            std::copy_n(buffer.data(), header.size(), header.begin());
         }
         if (index) {
             if (!std::equal(kPartMagic.begin(), kPartMagic.end(), header.begin()) ||
@@ -98,9 +90,10 @@ struct Reader::Impl {
 
     io::ReadOnlyFile& file(std::size_t index) const {
         if (index >= files.size()) { throw ArtifactError("invalid continuation index"); }
-        if (!files[index])
+        if (!files[index]) {
             files[index] =
                 std::make_unique<io::ReadOnlyFile>(open_file(index, io::ReadMode::Buffered));
+        }
         return *files[index];
     }
 };
@@ -108,7 +101,9 @@ struct Reader::Impl {
 Reader::Reader(const std::filesystem::path& path) {
     try {
         impl_ = std::make_unique<Impl>(path);
-    } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
+    } catch (const std::system_error& e) {
+        throw ArtifactError(e.what());
+    }
 }
 
 Reader::~Reader()                            = default;
@@ -116,11 +111,8 @@ Reader::Reader(Reader&&) noexcept            = default;
 Reader& Reader::operator=(Reader&&) noexcept = default;
 
 const Directory& Reader::directory() const noexcept { return impl_->directory; }
-
 const ArtifactId& Reader::artifact_id() const noexcept { return impl_->id; }
-
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
-
 std::uint64_t Reader::payload_read_bytes() const noexcept { return impl_->payload_read_bytes; }
 
 ObjectHandle Reader::find(std::string_view id) const {
@@ -154,10 +146,9 @@ std::vector<ReadSegment> Reader::segments(std::uint64_t offset, std::uint64_t by
     }
     std::vector<ReadSegment> result;
     if (!bytes) { return result; }
-    const auto found     = std::upper_bound(data.files.begin(), data.files.end(), offset,
-                                            [](std::uint64_t position, const FileRecord& file) {
-                                            return position < file.logical_begin;
-                                        });
+    const auto found = std::upper_bound(
+        data.files.begin(), data.files.end(), offset,
+        [](std::uint64_t position, const FileRecord& file) { return position < file.logical_begin; });
     std::size_t index    = static_cast<std::size_t>(found - data.files.begin() - 1);
     std::uint64_t copied = 0;
     while (copied < bytes) {
@@ -182,7 +173,9 @@ void Reader::read_into(std::uint64_t offset, std::span<std::byte> destination) c
                                         static_cast<std::size_t>(segment.bytes)));
             impl_->payload_read_bytes += segment.bytes;
         }
-    } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
+    } catch (const std::system_error& e) {
+        throw ArtifactError(e.what());
+    }
 }
 
 std::vector<std::byte> Reader::read_range(std::uint64_t offset, std::uint64_t bytes) const {
@@ -204,7 +197,9 @@ std::vector<std::byte> Reader::read_object(ObjectHandle handle) const {
 io::ReadOnlyFile Reader::open_file(std::size_t file_index, io::ReadMode mode) const {
     try {
         return impl_->open_file(file_index, mode);
-    } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
+    } catch (const std::system_error& e) {
+        throw ArtifactError(e.what());
+    }
 }
 
 } // namespace ninfer::artifact

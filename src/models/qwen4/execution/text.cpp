@@ -1,262 +1,636 @@
-#include "models/qwen4/execution/text.h"
-#include "models/qwen4/execution/ffn.h"
-#include "models/qwen4/execution/gdn.h"
-#include "models/qwen4/execution/qsa.h"
-#include "models/qwen4/execution/ple.h"
-#include "core/transfer.h"
-#include "core/nvtx.h"
+#include "qwen4/execution/text.h"
+
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/indexing.h"
+#include "ninfer/ops/linear_attention/gdn.h"
+#include "qwen4/execution/ffn.h"
+#include "qwen4/execution/gdn.h"
+#include "qwen4/execution/ple.h"
+#include "qwen4/execution/qsa.h"
 
-namespace ninfer::models::qwen4::execution {
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <type_traits>
 
-TextRun::TextRun(const Parameters& p, TextExecution execution, BatchView batch, StateUpdate update,
-                 CudaExecutionView cuda)
-    : parameters_(p), execution_(execution), batch_(batch), update_(update), cuda_(cuda),
-      partition_(sequence_update(update) ? sequence_parallel_policy(p.profile->local.size)
-                                               .partition(batch.tokens, p.profile->local.rank)
-                                         : TokenPartition(batch.tokens * batch.batch)),
-      scope_(execution.workspace.scope()),
-      roots_(workspace::roots(execution.workspace, p.profile->config.text,
-                              batch.tokens * batch.batch, partition_.padded)),
-      expert_activity_(execution.experts ? execution.experts->begin(batch.tokens * batch.batch,
-                                                                    batch.active_tokens)
-                                         : std::nullopt) {
-    if (batch.tokens <= 0 || batch.batch < 1 || (sequence_update(update) && batch.batch != 1) ||
-        (std::holds_alternative<StepUpdate>(update) && batch.tokens != 1) ||
-        (std::holds_alternative<VerifyRecords>(update) && batch.tokens < 2))
-        throw std::invalid_argument("invalid Qwen4 sequence/step window");
-    if (partition_.split() && !execution_.parallel)
-        throw std::invalid_argument("Qwen4 sequence partition requires its parallel group");
-    partition_.clear_padding(roots_.exchange_input, 1, cuda_);
-    partition_.clear_padding(roots_.exchange_output, 1, cuda_);
+namespace ninfer::models::qwen4 {
+namespace {
+
+template <class Arena>
+ResidualContinuation allocate_frame(Arena& a, int h, int m) {
+    constexpr int s = ops::kHcStreams;
+    return {a.alloc_tensor(DType::BF16, {h, s, m}), a.alloc_tensor(DType::BF16, {h, m}),
+            a.alloc_tensor(DType::FP32, {s, m}), a.alloc_tensor(DType::BF16, {h, s, m})};
 }
 
-bool TextRun::needs_attention_mix(std::uint32_t i) const {
-    const auto& config = parameters_.profile->config.text;
-    return i == 0 || (config.ple && i == config.ple->layer);
+ops::QsaTailStateView qsa_tail(const Qwen4ContextLayout& ctx, const ops::StateImageBatchView& state,
+                               std::uint32_t layer) {
+    return {state, ctx.state_field(ctx.main_qsa_raw_keys_field_idx),
+            ctx.state_field(ctx.main_qsa_first_rope_field_idx), layer};
 }
 
-void TextRun::mix(const HcParameters& p, Tensor& injection) {
-    auto input = partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
-    {
-        auto scratch = execution_.workspace.scope();
-        ops::hc_mix(roots_.normalized, p.mix, execution_.workspace, input, injection, cuda_);
+void capture(Tensor features, std::uint32_t slot, const Tensor& x, const ExecutionView& exec) {
+    if (!features.data || slot == UINT32_MAX) return;
+    const std::size_t width = std::size_t(x.ne[0]) * sizeof(std::uint16_t);
+    const auto offset       = slot * width;
+    if (features.dtype != DType::BF16 || std::size_t(features.ne[0]) * 2 < offset + width)
+        throw std::invalid_argument("Qwen4 invalid DFlash feature slot");
+    copy_rows_async(features.memory_span().subspan(offset, features.bytes() - offset),
+                    std::size_t(features.nb[1]), x.const_memory_span(), width, width,
+                    std::size_t(x.ne[1]), exec);
+}
+
+TextBatch batch_metadata(const BatchedTextStepInput& in, WorkspaceArena& ws,
+                         const ExecutionView& exec) {
+    const int t = in.token_ids.ne[0], b = in.token_ids.ne[1];
+    const auto* records = in.replay_records;
+    if (t < 1 || b < 1 || t > INT_MAX / b || in.state.num_seqs != b ||
+        (records && (records->token_ids.ne[0] != t || records->token_ids.ne[1] != b)))
+        throw std::invalid_argument("Qwen4 batch/record extents mismatch");
+    TextBatch step{};
+    step.width          = t;
+    step.batch          = b;
+    step.table_rows     = in.table_rows;
+    step.positions      = in.positions.view({t, b});
+    step.rope_positions = in.rope_positions.data ? in.rope_positions : in.positions;
+    if (step.rope_positions.numel() == t * b)
+        step.rope_positions = step.rope_positions.view({t, 1, b});
+    step.offsets = records ? records->offsets : ws.alloc_tensor(DType::I32, {b});
+    zero_device_bytes_kernel_async(step.offsets.memory_span(), exec);
+    step.valid_columns = records ? records->valid_columns : in.valid_columns;
+    if (!in.valid_columns.data) {
+        if (!records) step.valid_columns = ws.alloc_tensor(DType::I32, {b});
+        auto scalar = ws.alloc_tensor(DType::I32, {1});
+        ops::set_i32_scalar(scalar, t, exec);
+        ops::offset_i32_positions(step.offsets, scalar, step.valid_columns, exec);
+    } else if (records && in.valid_columns.data != step.valid_columns.data) {
+        copy_bytes_async(step.valid_columns.memory_span(), in.valid_columns.const_memory_span(),
+                         exec);
     }
-    if (partitioned_) {
-        const auto local = partition_.exchange(roots_.exchange_input, 1);
-        execution_.parallel->gather(local, roots_.exchange_input, cuda_);
-    }
+    step.base_positions = records ? records->base_positions : ws.alloc_tensor(DType::I32, {b});
+    if (!records && t == 1)
+        step.base_positions = in.positions.view({b});
+    else
+        copy_rows_async(step.base_positions.memory_span(), sizeof(int),
+                        in.positions.const_memory_span(), sizeof(int) * t, sizeof(int), b, exec);
+    if (records && in.token_ids.data != records->token_ids.data)
+        copy_bytes_async(records->token_ids.memory_span(), in.token_ids.const_memory_span(), exec);
+    return step;
 }
 
-void TextRun::combine_mix(const Tensor& output, const Tensor& previous_injection,
-                          const HcParameters& next, Tensor& next_injection) {
-    auto input = partitioned_ ? partition_.local(roots_.exchange_input, 1) : roots_.input;
-    {
-        auto scratch = execution_.workspace.scope();
-        ops::hc_combine_norm_mix(roots_.residual, output, previous_injection, next.norm,
-                                 parameters_.profile->config.text.norm_epsilon, next.mix,
-                                 execution_.workspace, roots_.residual, input, next_injection,
-                                 cuda_);
+// HC and its injections stay local between mixes. Exchange only the H-wide
+// input to each sub-block. PLE needs all rows, so partitioning begins after it.
+struct HcPartition {
+    comm::CollectiveGroup* group = nullptr;
+    int begin = 0, count = 0, segment = 0, padded = 0;
+
+    HcPartition(int m, comm::CollectiveGroup* g) : group(g) {
+        const int n = g ? int(g->size()) : 1;
+        segment     = 1 + (m - 1) / n;
+        begin       = g ? int(g->rank()) * segment : 0;
+        count       = std::clamp(m - begin, 0, segment);
+        padded      = segment * n;
     }
-    if (partitioned_) {
-        const auto local = partition_.exchange(roots_.exchange_input, 1);
-        execution_.parallel->gather(local, roots_.exchange_input, cuda_);
+
+    Tensor local(Tensor x, int axis = 1) const { return group ? x.slice(axis, begin, count) : x; }
+
+    template <class Fn>
+    void gather(Tensor dst, WorkspaceArena& ws, const ExecutionView& exec, Fn compute) const {
+        auto scope = ws.scope();
+        if (!group) {
+            compute(dst);
+            return;
+        }
+        auto part = ws.alloc_tensor(DType::BF16, {dst.ne[0], segment});
+        // Padding follows the last live column and is cropped after the gather.
+        if (count) {
+            auto tmp = ws.scope();
+            compute(part.slice(1, 0, count));
+        }
+        auto all = padded == dst.ne[1] ? dst : ws.alloc_tensor(DType::BF16, {dst.ne[0], padded});
+        common::TokenPartition::all_gather_uniform(part, all, *group, exec);
+        if (all.data != dst.data)
+            copy_bytes_async(dst.memory_span(), all.const_memory_span().subspan(0, dst.bytes()),
+                             exec);
     }
+
+    void publish_residual(Tensor residual, Tensor dst, WorkspaceArena& ws,
+                          const ExecutionView& exec) const {
+        if (!group) {
+            if (residual.data != dst.data)
+                copy_bytes_async(dst.memory_span(), residual.const_memory_span(), exec);
+            return;
+        }
+        gather(dst, ws, exec, [&](Tensor part) {
+            copy_bytes_async(part.memory_span(), local(residual, 2).const_memory_span(), exec);
+        });
+    }
+};
+
+} // namespace
+
+std::size_t ResidualContinuation::bytes(int hidden, int tokens) {
+    SizingArena a;
+    (void)allocate_frame(a, hidden, tokens);
+    return a.peak_bytes();
 }
 
-Tensor TextRun::reduce_output() {
-    if (partitioned_) {
-        auto local = partition_.exchange(roots_.exchange_output, 1);
-        execution_.parallel->sum_scatter(roots_.exchange_output, local, cuda_);
-        return partition_.local(roots_.exchange_output, 1);
+ResidualContinuation ResidualContinuation::allocate(WorkspaceArena& a, int hidden, int tokens) {
+    return allocate_frame(a, hidden, tokens);
+}
+
+Qwen4ReplayLayout plan_qwen4_replay_records(const TextConfig& c, const Qwen4ContextLayout& ctx,
+                                            int width, int batch) {
+    Qwen4ReplayLayout p{};
+    LayoutBuilder a;
+    if (ctx.local_gdn_layers) {
+        p.gdn         = ops::plan_linear_replay_records({ops::LinearReplayKind::Gdn,
+                                                         int(ctx.local_gdn_layers), batch, width,
+                                                         int(ctx.local_gdn_conv_ch), gdn_geometry(c, ctx)});
+        p.gdn_storage = a.add(p.gdn.total_bytes, 256, "GDN transitions");
     }
-    if (execution_.parallel) execution_.parallel->sum(roots_.output, cuda_);
-    return roots_.output;
+    const int n = int(ctx.local_qsa_layers);
+    if (n) {
+        p.raw_keys =
+            a.add_tensor(DType::BF16, {int(c.qsa.index_dim), width, batch, n}, 256, "QSA keys");
+        p.rope_positions = a.add_tensor(DType::I32, {3, width, batch, n}, 256, "QSA positions");
+    }
+    if (ctx.local_owns_ple_layer) {
+        p.ple_values =
+            a.add_tensor(DType::BF16, {int(c.residual_width()), width, batch}, 256, "PLE history");
+    }
+    p.base_positions = a.add_tensor(DType::I32, {batch}, 256, "row positions");
+    p.valid_columns  = a.add_tensor(DType::I32, {batch}, 256, "row lengths");
+    p.token_ids      = a.add_tensor(DType::I32, {width, batch}, 256, "verify IDs");
+    p.offsets        = a.add_tensor(DType::I32, {batch}, 256, "record offsets");
+    p.total_bytes    = a.finish(256);
+    return p;
 }
 
-void TextRun::stem(std::optional<models::vision::EmbeddingView> visual) {
-    const auto& p = parameters_.text;
-    ops::embedding(batch_.ids.view({batch_.tokens * batch_.batch}), p.embedding, roots_.input,
-                   cuda_);
-    if (visual)
-        for (const auto& slice : visual->slices)
-            ops::scatter(slice.features, slice.columns, roots_.input, cuda_);
-    ops::hc_expand_norm(roots_.input, p.layers.front().attention_hc.norm,
-                        parameters_.profile->config.text.norm_epsilon, roots_.residual,
-                        roots_.normalized, cuda_);
+Qwen4ReplayRecords Qwen4ReplayLayout::bind(MemorySpan storage, int width, int batch) const {
+    if (width < 1 || batch < 1 || width > token_ids.shape[0] || batch > token_ids.shape[1])
+        throw std::invalid_argument("Qwen4 replay dimensions exceed slot");
+    Qwen4ReplayRecords r{};
+    if (gdn.total_bytes) {
+        r.gdn = ops::bind_linear_replay_records(gdn_storage.bind(storage), gdn.with_width(width));
+    }
+    auto plane = [&](const TensorRegion& t) {
+        return Tensor(t.region.bind(storage), t.dtype, {t.shape[0], width, batch, t.shape[3]});
+    };
+    if (raw_keys.region.bytes) {
+        r.raw_keys       = plane(raw_keys);
+        r.rope_positions = plane(rope_positions);
+    }
+    r.offsets        = offsets.bind(storage).slice(0, 0, batch);
+    r.base_positions = base_positions.bind(storage).slice(0, 0, batch);
+    r.valid_columns  = valid_columns.bind(storage).slice(0, 0, batch);
+    r.token_ids      = Tensor(token_ids.region.bind(storage), DType::I32, {width, batch});
+    if (ple_values.region.bytes) r.ple = {plane(ple_values), r.offsets};
+    return r;
 }
 
-bool TextRun::advance_layer(std::uint32_t i) {
-    const nvtx::ScopedRange range(nvtx::Name::TextLayer, nvtx::Category::Runtime, i);
-    const auto& p = parameters_.text.layers[i];
-    if (waiting_moe_) {
-        if (!execution_.experts->poll()) return false;
-        waiting_moe_ = false;
-    } else {
-        if (execution_.experts &&
-            !execution_.experts->try_before_layer(std::get<moe::Parameters>(p.ffn).bank))
-            return false;
-        mixer(i);
-        if (execution_.experts) {
-            const auto valid = std::holds_alternative<PackedPrefillState>(update_)
-                                   ? Tensor{}
-                                   : batch_.valid_columns;
-            if (!execution_.experts->start(std::get<moe::Parameters>(p.ffn).bank, roots_.input,
-                                           roots_.output, {valid, batch_.tokens},
-                                           execution_.workspace, {})) {
-                waiting_moe_ = true;
-                return false;
+ops::QsaRawRecordWriteView Qwen4ReplayRecords::qsa_layer(std::uint32_t layer) const {
+    return {raw_keys.slice(3, int(layer), 1), rope_positions.slice(3, int(layer), 1), offsets};
+}
+
+void group_all_reduce_sum(comm::CollectiveGroup* group, Tensor& tensor, const ExecutionView& exec) {
+    if (!group || group->size() == 1) return;
+    group->enqueue({comm::Collective::AllReduce, tensor.dtype, std::size_t(tensor.numel()),
+                    comm::Reduction::Sum, 0},
+                   tensor.const_memory_span(), tensor.memory_span(), &exec);
+}
+
+Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextLayout& ctx,
+                                     const Qwen4Weights& w, const model::ExecutionTopology& topo,
+                                     model::RankId rank, ParallelCommBindings comm, int max_tokens,
+                                     int max_batch,
+                                     common::dflash::DFlashPpRelayPlan dflash_relay)
+    : cfg_(cfg), ctx_(ctx), w_(w), rank_(topo.rank(rank)),
+      sharing_(model::compute_ep_input_sharing_unsplit(topo, rank, true, true)), comm_(std::move(comm)),
+      feature_slot_for_layer_(cfg.text.num_hidden_layers, UINT32_MAX),
+      dflash_relay_(std::move(dflash_relay)),
+      moe_workspace_(w.layers.size()) {
+    if (max_tokens < 1 || max_batch < 1 || w.layers.empty() ||
+        w.owns_ple_layer != ctx.local_owns_ple_layer || w.owns_ple_layer != w.ple.loaded)
+        throw std::invalid_argument("Qwen4 invalid stage or capacity");
+    auto require_group = [](model::ParallelCoordinate axis, comm::CollectiveGroup* group,
+                            const char* name) {
+        if (axis.size > 1 && (!group || group->size() != axis.size || group->rank() != axis.rank))
+            throw std::invalid_argument(std::string("Qwen4 missing or mismatched group ") + name);
+    };
+    require_group(rank_.tp, comm_.tp_group, "TP");
+    require_group(rank_.pcp, comm_.pcp_group, "PCP");
+    require_group(rank_.sp, comm_.sp_group, "SP");
+    if (w.owns_ple_layer && comm_.ple_hash) {
+        const auto assignment =
+            ple::compute_device_shard_assignment(cfg.text, topo, rank, cfg.text.ple->shards);
+        require_group({assignment.group_rank, assignment.group_size}, comm_.ple_group, "PLE");
+        if (w.ple.device_shards.size() != assignment.local_shard_count())
+            throw std::invalid_argument("Qwen4 device PLE shard count does not match assignment");
+    }
+    if (!cfg.text.is_moe) require_group(rank_.tp, comm_.tp_group, "TP");
+    for (std::size_t i = 0; i < cfg.dflash.target_layer_ids.size(); ++i) {
+        const auto layer = cfg.dflash.target_layer_ids[i] + 1;
+        if (layer >= feature_slot_for_layer_.size())
+            throw std::invalid_argument("Qwen4 DFlash target requires a following attention HC");
+        feature_slot_for_layer_[layer] = std::uint32_t(i);
+    }
+    if (cfg.text.is_moe) {
+        require_group(rank_.etp, comm_.etp_group, "ETP");
+        for (std::size_t i = 0; i < w.layers.size(); ++i) {
+            for (auto regime : {comm::MoeRegime::Decode, comm::MoeRegime::Prefill}) {
+                auto* backend     = comm_.moe_backend_for_layer(i, regime);
+                moe_workspace_[i] = std::max(
+                    moe_workspace_[i],
+                    moe_backend_workspace_bytes(cfg, w.layers[i].moe, rank_, comm_, backend,
+                                                max_tokens, sharing_.fully_replicated, regime));
             }
-        } else
-            resident_ffn(i);
-    }
-    combine(i);
-    return true;
-}
-
-QsaRun TextRun::local_qsa(std::uint32_t i) {
-    const auto& state = parameters_.profile->config.text.layers[i];
-    const auto& p     = parameters_.text.layers[i];
-    auto& arena       = execution_.workspace;
-    ops::QsaRawRecordWriteView records;
-    if (std::holds_alternative<VerifyRecords>(update_)) {
-        records = {
-            execution_.qsa_raw_records.slice(3, state.state_index, 1).slice(2, 0, batch_.batch),
-            execution_.qsa_coordinate_records.slice(3, state.state_index, 1)
-                .slice(2, 0, batch_.batch),
-            batch_.record_offsets};
-    }
-    const auto after = std::holds_alternative<VerifyRecords>(update_)
-                           ? std::nullopt
-                           : std::optional{execution_.states.main_tail(state.state_index,
-                                                                       batch_.destination_offsets)};
-    return QsaRun(roots_.input, parameters_.profile->local.qsa, std::get<QsaParameters>(p.mixer),
-                  batch_, execution_.states.main_tail(state.state_index, batch_.source_offsets),
-                  after, execution_.cache.layer(state.state_index), records, roots_.output, arena,
-                  cuda_, std::get_if<PackedPrefillState>(&update_));
-}
-
-void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
-    const auto& config = parameters_.profile->config.text;
-    const auto& p      = parameters_.text.layers[i];
-    const auto& state  = config.layers[i];
-    if (needs_attention_mix(i)) mix(p.attention_hc, roots_.attention_injection);
-    if (execution_.features.data) {
-        const auto slot = parameters_.profile->text.feature_slots[i];
-        if (slot >= 0) {
-            const auto width = std::size_t(roots_.input.ne[0]) * sizeof(std::uint16_t);
-            const auto rows  = static_cast<std::size_t>(roots_.input.ne[1]);
-            auto dest        = execution_.features.view({execution_.features.ne[0], roots_.input.ne[1]})
-                            .slice(0, slot * roots_.input.ne[0], roots_.input.ne[0]);
-            const auto pitch      = static_cast<std::size_t>(dest.nb[1]);
-            const auto dest_bytes = (rows - 1) * pitch + width;
-            copy_rows_async({dest.data, dest_bytes, dest.device}, pitch,
-                            {roots_.input.data, roots_.input.bytes(), roots_.input.device},
-                            static_cast<std::size_t>(roots_.input.nb[1]), width, rows, cuda_);
         }
     }
-    if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
-        gdn(roots_.input, parameters_.profile->local.gdn, *g, batch_, execution_.states.gdn(),
-            state.state_index, update_, config.norm_epsilon, roots_.output, execution_.workspace,
-            cuda_);
+}
+
+std::size_t Qwen4TextExecutor::workspace_bytes(int m, int batch) const {
+    const auto& c = cfg_.text;
+    const int h   = int(c.hidden_size);
+    SizingArena a;
+    // Batched offsets, default row lengths, length scalar and first logical positions.
+    (void)a.alloc_tensor(DType::I32, {batch});
+    (void)a.alloc_tensor(DType::I32, {batch});
+    (void)a.alloc_tensor(DType::I32, {1});
+    (void)a.alloc_tensor(DType::I32, {batch});
+    (void)allocate_frame(a, h, m);
+    (void)a.alloc_tensor(DType::BF16, {h, m});
+    (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m});
+    std::size_t peak = 0, hc = 0;
+    if (w_.owns_ple_layer) peak = ple_workspace_bytes(c, w_.ple, m, batch);
+    for (std::size_t i = 0; i < w_.layers.size(); ++i) {
+        const auto& l    = w_.layers[i];
+        const auto& att  = l.attention_hc;
+        const auto& ff   = l.ffn_hc;
+        const bool fresh = i == 0 || (w_.owns_ple_layer && l.global_layer_idx == c.ple->layer);
+        hc               = std::max(
+            {hc,
+             fresh ? ops::hc_mix_workspace_capacity_bytes(att.mix, h, 1, m, {att.policy})
+                                 : ops::hc_combine_mix_workspace_capacity_bytes(att.mix, h, 1, m, {att.policy}),
+                           ops::hc_combine_mix_workspace_capacity_bytes(ff.mix, h, 1, m, {ff.policy})});
+        peak = std::max({peak,
+                         l.kind == MixerKind::Gdn
+                             ? gdn_workspace_bytes(c, ctx_, l.gdn, m, batch)
+                             : qsa_workspace_bytes(c, l.qsa, ctx_.main_kv_format, m, batch),
+                         ffn_workspace_bytes(c, l.dense, l.moe, rank_, m, moe_workspace_[i])});
+    }
+    if (w_.owns_lm_head) {
+        hc = std::max(hc, ops::hc_combine_mix_workspace_capacity_bytes(w_.final_hc.mix, h, 1, m,
+                                                                       {w_.final_hc.policy}));
+    }
+    {
+        auto scope = a.scope();
+        (void)a.alloc_bytes(peak);
+    }
+    const int n = int(std::max(rank_.sp.size, rank_.pcp.size));
+    if (n > 1) {
+        // At most one partial segment per rank. The widest gather is the PP or MTP residual.
+        auto scope = a.scope();
+        (void)a.alloc_tensor(DType::BF16, {int(c.residual_width()), m});
+        (void)a.alloc_tensor(DType::BF16, {int(c.residual_width()), m + n - 1});
+    }
+    if (n > 1) (void)a.alloc_tensor(DType::BF16, {h, m});
+    (void)a.alloc_bytes(hc);
+    return a.peak_bytes();
+}
+
+template <class Step>
+void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* saved,
+                            const Tensor& embedding, Tensor hidden, WorkspaceArena& ws,
+                            const ExecutionView& exec) const {
+    constexpr bool ragged = std::is_same_v<Step, RaggedTextStepInput>;
+    const auto regime     = in.moe_regime;
+    auto outer            = ws.scope();
+    const auto& c         = cfg_.text;
+    const int h = int(c.hidden_size), s = int(c.hc.streams);
+    if (range != Range::Full && !w_.owns_ple_layer)
+        throw std::invalid_argument("Qwen4 split requires a local PLE layer");
+    if (range == Range::Suffix && !embedding.data && !in.zero_source)
+        throw std::invalid_argument("Qwen4 suffix requires the completed PLE embedding");
+    const std::size_t split =
+        w_.owns_ple_layer ? c.ple->layer - w_.stage_layer_begin : w_.layers.size();
+    const std::size_t first = range == Range::Suffix ? split : 0;
+    const std::size_t end   = range == Range::Prefix ? split : w_.layers.size();
+    auto ffn = [&](std::size_t i, Tensor x, Tensor out, ops::TokenValidity valid) {
+        const auto& l = w_.layers[i];
+        const FfnDispatch d{rank_,
+                            comm_,
+                            comm_.moe_backend_for_layer(i, regime),
+                            ExpertBankId{std::uint32_t(i)},
+                            moe_workspace_[i],
+                            in.slot_tokens,
+                            !in.zero_source && sharing_.fully_replicated,
+                            in.graph_capture_mode,
+                            in.zero_source};
+        run_ffn(c, l.dense, l.moe, d, x, valid, out, ws, exec);
+    };
+    if (in.zero_source) {
+        const int slot = std::max(1, in.slot_tokens);
+        auto zero      = ws.alloc_tensor(DType::BF16, {h, slot});
+        auto out       = ws.alloc_tensor(DType::BF16, {h, slot});
+        zero_device_bytes_kernel_async(zero.memory_span(), exec);
+        for (auto i = first; i < end; ++i) ffn(i, zero, out, {});
+        return;
+    }
+    Tensor previous_rope;
+    TextBatch step{};
+    const Qwen4ReplayRecords* replay = nullptr;
+    if constexpr (ragged) {
+        step.width          = in.batch.total_tokens;
+        step.batch          = 1;
+        step.ragged         = &in.batch;
+        previous_rope       = in.previous_rope;
+        step.positions      = in.batch.positions;
+        step.rope_positions = in.positions.data ? in.positions : in.batch.positions;
+        step.table_rows     = in.batch.table_rows;
     } else {
-        local_qsa(i).execute(submit);
+        step   = batch_metadata(in, ws, exec);
+        replay = in.replay_records;
     }
-    if (i == 0 && execution_.first_collective_ready)
-        execution_.first_collective_ready->wait(cuda_.stream());
-    combine_mix(reduce_output(), roots_.attention_injection, p.ffn_hc, roots_.ffn_injection);
-}
-
-void TextRun::resident_ffn(std::uint32_t i) {
-    const auto valid =
-        std::holds_alternative<PackedPrefillState>(update_) ? Tensor{} : batch_.valid_columns;
-    feed_forward(roots_.input, parameters_.text.layers[i], roots_.output, {valid, batch_.tokens},
-                 execution_.workspace, cuda_);
-}
-
-void TextRun::gpu_moe(const moe::GpuCall& call) {
-    auto scratch = execution_.workspace.scope();
-    call(roots_.input, roots_.output, {batch_.valid_columns, batch_.tokens}, execution_.workspace,
-         {});
-}
-
-void TextRun::combine(std::uint32_t i) {
-    const auto output  = reduce_output();
-    const auto& config = parameters_.profile->config.text;
-    if (config.ple && i + 1 == config.ple->layer) {
-        ops::hc_combine(roots_.residual, output, roots_.ffn_injection, roots_.residual, cuda_);
-    } else if (i + 1 < config.layers.size()) {
-        combine_mix(output, roots_.ffn_injection, parameters_.text.layers[i + 1].attention_hc,
-                    roots_.attention_injection);
-    } else {
-        auto dest = roots_.residual;
-        if (execution_.conditioning.data)
-            dest = execution_.conditioning.view({dest.ne[0], dest.ne[1], dest.ne[2]});
-        ops::hc_combine_norm(roots_.residual, output, roots_.ffn_injection,
-                             parameters_.text.final_hc.norm, config.norm_epsilon, dest,
-                             roots_.normalized, cuda_);
+    const int m = step.tokens();
+    if (m <= 0 || (in.slot_tokens && in.slot_tokens < m))
+        throw std::invalid_argument("Qwen4 invalid token count or collective slot");
+    auto frame       = saved ? *saved : ResidualContinuation::allocate(ws, h, m);
+    auto x           = ws.alloc_tensor(DType::BF16, {h, m});
+    auto att_inj     = ws.alloc_tensor(DType::FP32, {s, m});
+    const auto& pipe = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
+    if (range != Range::Suffix) {
+        const auto norm = w_.layers.front().attention_hc.norm.view({h, s});
+        if (w_.owns_embedding) {
+            if constexpr (ragged) {
+                if (in.external_embed_in.data) {
+                    copy_bytes_async(x.memory_span(), in.external_embed_in.const_memory_span(),
+                                     exec);
+                } else {
+                    ops::embedding(in.token_ids.view({m}), w_.token_embedding, x, exec);
+                    if (in.vision_features.data)
+                        ops::scatter(in.vision_features, in.vision_dst_cols, x, exec);
+                }
+            } else {
+                ops::embedding(in.token_ids.view({m}), w_.token_embedding, x, exec);
+            }
+            ops::hc_expand_norm(x, norm, c.rms_norm_eps, frame.residual, frame.next_norm_in, exec);
+        } else {
+            if (in.external_hidden_in.data) {
+                copy_bytes_async(frame.residual.memory_span(),
+                                 in.external_hidden_in.const_memory_span(), exec);
+            } else if (comm_.stage_rt) {
+                std::array<MemorySpan, 4> fields{};
+                std::size_t n_fields = 0U;
+                fields[n_fields++]   = frame.residual.memory_span();
+                if (step.rope_positions.numel() == 3LL * m) {
+                    fields[n_fields++] = step.rope_positions.memory_span();
+                    if (previous_rope.data) { fields[n_fields++] = previous_rope.memory_span(); }
+                }
+                if (dflash_relay_.receives_from_prev()) {
+                    if (!in.dflash_relay_buf.data) {
+                        throw std::invalid_argument("Qwen4 missing DFlash relay buffer");
+                    }
+                    const std::size_t in_bytes = dflash_relay_.incoming_bytes(
+                        static_cast<std::size_t>(in.dflash_relay_buf.ne[1]));
+                    fields[n_fields++] = in.dflash_relay_buf.memory_span().subspan(0U, in_bytes);
+                }
+                if (n_fields == 1U) {
+                    comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, frame.residual, pipe,
+                                                         exec);
+                } else {
+                    comm_.stage_rt->recv_from_prev_stage_multi(
+                        in.microbatch_id, std::span<const MemorySpan>(fields.data(), n_fields),
+                        pipe, exec);
+                }
+            } else
+                throw std::invalid_argument("Qwen4 missing pipeline input");
+            if (split != 0)
+                ops::hc_grouped_rmsnorm(frame.residual, norm, c.rms_norm_eps, frame.next_norm_in,
+                                        exec);
+        }
     }
-}
-
-void TextRun::consume_ple(const Tensor& embedding) {
-    const auto& p    = parameters_.text;
-    const auto start = parameters_.profile->config.text.ple->layer;
-    ops::PleConvRecordWindowView records;
-    if (std::holds_alternative<VerifyRecords>(update_))
-        records = {execution_.ple_records.slice(2, 0, batch_.batch), batch_.record_offsets};
-    const auto after = std::holds_alternative<VerifyRecords>(update_)
-                           ? std::nullopt
-                           : std::optional{execution_.states.ple(batch_.destination_offsets)};
-    ple(embedding, parameters_.profile->config.text, *p.ple, batch_,
-        execution_.states.ple(batch_.source_offsets), after, records, p.layers[start].attention_hc,
-        roots_.residual, roots_.normalized, execution_.workspace, cuda_,
-        std::get_if<PackedPrefillState>(&update_));
-}
-
-void TextRun::enter_sequence_parallel() {
-    if (partition_.split()) {
-        roots_.residual            = partition_.local(roots_.residual, 2);
-        roots_.normalized          = partition_.local(roots_.normalized, 2);
-        roots_.attention_injection = partition_.local(roots_.attention_injection, 1);
-        roots_.ffn_injection       = partition_.local(roots_.ffn_injection, 1);
-        partitioned_               = true;
+    auto* group = rank_.sp.size > 1
+                      ? comm_.sp_group
+                      : (rank_.pcp.size > 1 ? comm_.pcp_group : nullptr);
+    HcPartition part(m, nullptr);
+    Tensor relay_buf  = in.dflash_relay_buf;
+    std::uint32_t gdn = 0, qsa = 0;
+    for (std::size_t i = 0; i < end; ++i) {
+        const auto& l  = w_.layers[i];
+        const auto ord = l.kind == MixerKind::Gdn ? gdn++ : qsa++;
+        if (i < first) continue;
+        if (i == split) {
+            run_ple(c, ctx_, w_.ple, l.attention_hc, step, in.state, in.token_ids, embedding, comm_,
+                    replay ? &replay->ple : nullptr, frame, ws, exec);
+        }
+        if (l.global_layer_idx >= c.sp_start_layer()) part = HcPartition(m, group);
+        auto mix = [&](const HcWeights& hc, bool fresh, Tensor prev, Tensor next) {
+            part.gather(x, ws, exec, [&](Tensor local) {
+                auto inj = part.local(next);
+                if (fresh) {
+                    ops::hc_mix(part.local(frame.next_norm_in, 2), hc.mix, ws, local, inj, exec,
+                                {hc.policy});
+                } else {
+                    auto residual = part.local(frame.residual, 2);
+                    ops::hc_combine_mix(residual, part.local(frame.prev_out), part.local(prev),
+                                        hc.norm.view({h, s}), c.rms_norm_eps, hc.mix, ws, residual,
+                                        local, inj, exec, {hc.policy});
+                }
+            });
+        };
+        mix(l.attention_hc, i == 0 || i == split, frame.prev_inj, att_inj);
+        if (dflash_relay_.active) {
+            if (relay_buf.data && l.global_layer_idx < dflash_relay_.layer_to_relay_slot.size()) {
+                const auto plane = dflash_relay_.layer_to_relay_slot[l.global_layer_idx];
+                if (plane >= 0) {
+                    const common::dflash::DFlashRaggedRelayDeviceWindow* rwin = nullptr;
+                    if constexpr (ragged) { rwin = in.dflash_relay_window; }
+                    common::dflash::capture_dflash_relay_plane(x, relay_buf, plane, rwin, exec);
+                }
+            }
+        } else {
+            capture(in.dflash_features_out, feature_slot_for_layer_[l.global_layer_idx], x, exec);
+        }
+        if (l.kind == MixerKind::Gdn) {
+            run_gdn(c, ctx_, l.gdn, x, step, in.state, ord, replay ? &replay->gdn : nullptr,
+                    rank_.tp.size > 1 ? comm_.tp_group : comm_.pcp_group, frame.prev_out, ws, exec);
+        } else {
+            const QsaCache cache{in.main_kv, in.main_qsa_index, qsa_tail(ctx_, in.state, ord), ord};
+            run_qsa(c, l.qsa, x, step, cache,
+                    replay ? replay->qsa_layer(ord) : ops::QsaRawRecordWriteView{},
+                    comm_.tp_group, frame.prev_out, ws, exec);
+        }
+        mix(l.ffn_hc, false, att_inj, frame.prev_inj);
+        ffn(i, x, frame.prev_out, {step.valid_columns, step.width});
+        // A PLE consumes the unnormalized combined residual, before attention_hc.
+        if (w_.owns_ple_layer && i + 1 == split)
+            ops::hc_combine(frame.residual, frame.prev_out, frame.prev_inj, frame.residual, exec);
     }
-}
-
-void TextRun::finish(Tensor sample, Tensor logits, std::span<const std::int32_t> columns) {
-    const auto& p = parameters_.text;
-    if (!columns.empty()) {
-        for (std::size_t i = 0; i < columns.size(); ++i) {
-            const auto column = columns[i];
-            if (column < 0) continue; // The member resumes at a cached frontier.
-            auto dest = sample.slice(1, i, 1);
-            if (column >= partition_.begin && column < partition_.begin + partition_.count)
-                ops::hc_mix(roots_.normalized.slice(2, column - partition_.begin, 1),
-                            p.final_hc.mix, execution_.workspace, dest, cuda_);
-            if (partitioned_)
-                execution_.parallel->broadcast(dest, column / partition_.segment, cuda_);
+    if (range == Range::Prefix) return;
+    if (!w_.owns_lm_head) {
+        if (part.count) {
+            auto residual = part.local(frame.residual, 2);
+            ops::hc_combine(residual, part.local(frame.prev_out), part.local(frame.prev_inj),
+                            residual, exec);
+        }
+        auto dst = in.external_hidden_out.data ? in.external_hidden_out : frame.residual;
+        part.publish_residual(frame.residual, dst.view({h * s, m}), ws, exec);
+        if (!in.external_hidden_out.data) {
+            if (!comm_.stage_rt) throw std::invalid_argument("Qwen4 missing pipeline output");
+            std::array<ConstMemorySpan, 4> fields{};
+            std::size_t n_fields = 0U;
+            fields[n_fields++]   = dst.const_memory_span();
+            if (step.rope_positions.numel() == 3LL * m) {
+                fields[n_fields++] = step.rope_positions.const_memory_span();
+                if (previous_rope.data) { fields[n_fields++] = previous_rope.const_memory_span(); }
+            }
+            if (dflash_relay_.sends_to_next()) {
+                if (!relay_buf.data) {
+                    throw std::invalid_argument("Qwen4 missing DFlash relay buffer");
+                }
+                const std::size_t out_bytes =
+                    dflash_relay_.outgoing_bytes(static_cast<std::size_t>(relay_buf.ne[1]));
+                fields[n_fields++] = relay_buf.const_memory_span().subspan(0U, out_bytes);
+            }
+            if (n_fields == 1U) {
+                comm_.stage_rt->send_to_next_stage(in.microbatch_id, dst, exec, pipe);
+            } else {
+                comm_.stage_rt->send_to_next_stage_multi(
+                    in.microbatch_id, std::span<const ConstMemorySpan>(fields.data(), n_fields),
+                    exec, pipe);
+            }
         }
         return;
     }
-    sample = sample.view({dimension(parameters_.profile->config.text.hidden), partition_.padded});
-    auto local = partitioned_ ? partition_.local(sample, 1) : sample;
-    ops::hc_mix(roots_.normalized, p.final_hc.mix, execution_.workspace, local, cuda_);
-    if (partitioned_) {
-        partition_.clear_padding(sample, 1, cuda_);
-        execution_.parallel->gather(partition_.exchange(sample, 1), sample, cuda_);
+    if (dflash_relay_.active && relay_buf.data && in.dflash_features_out.data) {
+        Tensor dst_df = in.dflash_features_out;
+        common::dflash::materialize_dflash_relay_features(dflash_relay_, relay_buf, dst_df, exec);
     }
-    sample = sample.slice(1, 0, partition_.columns);
-    if (logits.data) {
-        logits = logits.view({logits.ne[0], batch_.tokens * batch_.batch});
-        project_head(sample, p.head, logits, execution_.workspace, cuda_);
+    const auto& hc = w_.final_hc;
+    auto final     = hidden.view({h, m});
+    part.gather(final, ws, exec, [&](Tensor local) {
+        auto residual = part.local(frame.residual, 2);
+        ops::hc_combine_mix(residual, part.local(frame.prev_out), part.local(frame.prev_inj),
+                            hc.norm.view({h, s}), c.rms_norm_eps, hc.mix, ws, residual, local, exec,
+                            {hc.policy});
+    });
+    auto conditioning = in.mtp_conditioning_out.data ? in.mtp_conditioning_out.view({h * s, m})
+                                                     : frame.residual.view({h * s, m});
+    if (in.mtp_conditioning_out.data || (ragged && ctx_.mtp_conditioning_field_idx != UINT32_MAX))
+        part.publish_residual(frame.residual, conditioning, ws, exec);
+    if constexpr (ragged) {
+        ops::scatter_ragged_last_columns(final, in.batch, in.state,
+                                         ctx_.state_field(ctx_.sample_hidden_field_idx), 0, exec);
+        // When MTP history runs after forward_ragged (mtp_conditioning_out != nullptr), MTP owns
+        // updating mtp_conditioning AFTER reading the previous chunk's vector (avoiding in-place clobber).
+        if (!in.mtp_conditioning_out.data && ctx_.mtp_conditioning_field_idx != UINT32_MAX)
+            ops::scatter_ragged_last_columns(conditioning, in.batch, in.state,
+                                             ctx_.state_field(ctx_.mtp_conditioning_field_idx), 0,
+                                             exec);
     }
 }
 
-void project_head(const Tensor& sample, const LinearParameters& head, Tensor& logits,
-                  MemoryArena& arena, CudaExecutionView cuda) {
-    auto scope = arena.scope();
-    ops::linear(sample, head.weight, logits, head.policy, arena, cuda);
+void Qwen4TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& out,
+                                       WorkspaceArena& ws, const ExecutionView& exec) const {
+    run(in, Range::Full, nullptr, in.ple_embedding, out, ws, exec);
 }
 
-} // namespace ninfer::models::qwen4::execution
+void Qwen4TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor& out,
+                                        WorkspaceArena& ws, const ExecutionView& exec) const {
+    run(in, Range::Full, nullptr, in.ple_embedding, out, ws, exec);
+}
+
+void Qwen4TextExecutor::forward_ragged_prefix(const RaggedTextStepInput& in,
+                                              ResidualContinuation& saved, WorkspaceArena& ws,
+                                              const ExecutionView& exec) const {
+    run(in, Range::Prefix, &saved, {}, {}, ws, exec);
+}
+
+void Qwen4TextExecutor::forward_batched_prefix(const BatchedTextStepInput& in,
+                                               ResidualContinuation& saved, WorkspaceArena& ws,
+                                               const ExecutionView& exec) const {
+    run(in, Range::Prefix, &saved, {}, {}, ws, exec);
+}
+
+void Qwen4TextExecutor::forward_ragged_suffix(const RaggedTextStepInput& in,
+                                              ResidualContinuation& saved, const Tensor& embedding,
+                                              Tensor& out, WorkspaceArena& ws,
+                                              const ExecutionView& exec) const {
+    run(in, Range::Suffix, &saved, embedding, out, ws, exec);
+}
+
+void Qwen4TextExecutor::forward_batched_suffix(const BatchedTextStepInput& in,
+                                               ResidualContinuation& saved, const Tensor& embedding,
+                                               Tensor& out, WorkspaceArena& ws,
+                                               const ExecutionView& exec) const {
+    run(in, Range::Suffix, &saved, embedding, out, ws, exec);
+}
+
+void Qwen4TextExecutor::fold_speculative_state(const Qwen4ReplayRecords& records,
+                                               const ops::StateImageBatchView& state,
+                                               const Tensor& commit,
+                                               const ExecutionView& exec) const {
+    if (records.valid_columns.ne[0] != state.num_seqs)
+        throw std::invalid_argument("Qwen4 replay rows must match state rows");
+    if (ctx_.local_gdn_layers) fold_gdn(ctx_, records.gdn, state, commit, exec);
+    for (std::uint32_t i = 0; i < ctx_.local_qsa_layers; ++i)
+        fold_qsa(qsa_tail(ctx_, state, i), records.qsa_layer(i), records.base_positions,
+                 records.valid_columns, commit, exec);
+    if (ctx_.local_owns_ple_layer) fold_ple(cfg_.text, ctx_, state, records, commit, exec);
+}
+
+void Qwen4TextExecutor::fold_speculative_checkpoint_row(
+    const Qwen4ReplayRecords& records, MemorySpan arena_base, std::size_t state_image_bytes,
+    std::int32_t row, std::int64_t src_state_offset, std::int64_t dst_state_offset,
+    std::int32_t cap_cols, const Tensor& single_src_off, const Tensor& single_dst_off,
+    const Tensor& single_cap_cols, const ExecutionView& exec) const {
+    if (row < 0 || row >= records.valid_columns.ne[0] || cap_cols <= 0) { return; }
+    if (ctx_.local_gdn_layers) {
+        const ops::LinearReplayFoldRow frow{
+            .source_offset      = src_state_offset,
+            .destination_offset = dst_state_offset,
+            .commit_columns     = cap_cols,
+        };
+        ops::gated_delta_net_replay_fold(
+            records.gdn,
+            ops::LinearStateAllLayersView{
+                ops::StateImageBatchView{arena_base, {}, {}, state_image_bytes, 0},
+                ctx_.state_field(ctx_.gdn_conv_field_idx),
+                ctx_.state_field(ctx_.gdn_recurrent_field_idx)},
+            std::span<const ops::LinearReplayFoldRow>(&frow, 1), exec, row);
+    }
+    const ops::StateImageBatchView one_state{arena_base, single_src_off, single_dst_off,
+                                             state_image_bytes, 1};
+    const Tensor valid_row = records.valid_columns.slice(0, row, 1);
+    const Tensor base_row  = records.base_positions.slice(0, row, 1);
+    for (std::uint32_t i = 0; i < ctx_.local_qsa_layers; ++i) {
+        const auto layer_rec = records.qsa_layer(i);
+        const ops::QsaRawRecordReadView read_row{
+            layer_rec.raw_keys.slice(2, row, 1),
+            layer_rec.rope_positions.slice(2, row, 1),
+            base_row,
+            valid_row,
+        };
+        const auto tail = qsa_tail(ctx_, one_state, i);
+        ops::qsa_tail_extract(tail, read_row, single_cap_cols, tail, single_cap_cols, exec);
+    }
+    if (ctx_.local_owns_ple_layer) {
+        const ops::PleConvStateView conv_one{one_state,
+                                             ctx_.state_field(ctx_.ple_conv_history_field_idx)};
+        const ops::PleTokenTailView tail_one{one_state,
+                                             ctx_.state_field(ctx_.ple_raw_tail_field_idx)};
+        const Tensor ple_row = records.ple.values.slice(2, row, 1);
+        const Tensor tok_row = records.token_ids.slice(1, row, 1);
+        ops::ple_state_extract(conv_one, {ple_row, valid_row}, single_cap_cols, conv_one,
+                               single_cap_cols, exec);
+        ops::ple_token_tail_extract(tok_row, single_cap_cols, tail_one, cfg_.text.ple->eos_token_id,
+                                    tail_one, &single_cap_cols, exec);
+    }
+}
+
+} // namespace ninfer::models::qwen4

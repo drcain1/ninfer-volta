@@ -5,8 +5,8 @@
     "moduleResolution": "NodeNext",
     "strict": true,
     "skipLibCheck": true,
-    "esModuleInterop": true,
     "verbatimModuleSyntax": true,
+    "noEmitOnError": true,
     "outDir": "dist",
     "rootDir": ".",
     "types": ["node"]

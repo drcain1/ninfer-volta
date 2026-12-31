@@ -1,58 +1,96 @@
 #pragma once
 
-#include "models/qwen4/execution/qsa.h"
+#include "common/coupled_vocab.h"
+#include "ninfer/comm/moe.h"
+#include "ninfer/ops/attention/qsa.h"
+#include "qwen4/context_schema.h"
+#include "qwen4/weights.h"
 
-#include "models/qwen4/execution/batch.h"
-#include "models/qwen4/execution/parameters.h"
-#include "models/common/parallel_execution.h"
-#include "models/qwen4/execution/workspace.h"
+namespace ninfer::models::qwen4 {
 
-namespace ninfer::models::qwen4::execution {
+struct Qwen4ContextViews;
+struct Qwen4StepView;
+struct VisionEmbeddings;
 
-class MtpRun {
+inline constexpr std::int64_t mtp_history_frontier(std::int64_t frontier) noexcept {
+    return frontier > 0 ? frontier - 1 : 0;
+}
+
+inline constexpr std::size_t mtp_tail_key_bytes =
+    ops::kQsaIndexHeadDim * ops::kQsaTailTokens * sizeof(std::uint16_t);
+inline constexpr std::size_t mtp_tail_rope_bytes = 3 * sizeof(std::int32_t);
+inline constexpr std::size_t mtp_tail_stride     = mtp_tail_key_bytes + mtp_tail_rope_bytes;
+
+struct MtpCommBindings {
+    comm::CollectiveGroup* tp            = nullptr;
+    comm::CollectiveGroup* vocab_tp      = nullptr;
+    comm::CollectiveGroup* ep            = nullptr;
+    comm::CollectiveGroup* etp           = nullptr;
+    ExpertCache* expert_cache            = nullptr;
+    const DeviceContext* device_context  = nullptr;
+    std::atomic<bool>* host_offload_busy = nullptr;
+    ops::CpuExecutionView cpu_exec{};
+    ops::EpWireFormat ep_wire_format = ops::EpWireFormat::Bf16;
+};
+
+struct MtpHistoryInput {
+    Tensor conditioning; // Main BF16 [4*H,N] or [4*H,W,B] before the terminal HC mix
+    const VisionEmbeddings* vision = nullptr; // Features in causal-pair column order
+    Tensor
+        accepted_columns{};  // Batched only, Main count including anchor. Empty uses valid_columns.
+    Tensor commit_columns{}; // Matching zero-based Main selectors, -1 for inactive rows
+};
+
+class Qwen4MtpExecutor {
 public:
-    MtpRun(const TextConfig&, const QsaConfig&, const MtpParameters&, const Tensor& conditioning,
-           BatchView, ops::QsaTailStateView before, ops::QsaTailStateView after, ops::QsaCacheView,
-           MemoryArena&, CudaExecutionView, ParallelExecution* = nullptr);
-    void stem();
-    void mixer(const QsaSubmit& = {});
-    [[nodiscard]] QsaRun local_qsa();
-    void finish(TextOutputs);
+    Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
+                     const Qwen4Weights& weights, const model::ExecutionTopology& topology,
+                     model::RankId rank, MtpCommBindings comm, std::int32_t max_batch,
+                     std::int32_t public_vocab_size = 0);
+
+    // max_tokens bounds the total physical columns of a history step including padding.
+    [[nodiscard]] std::size_t workspace_bytes(std::int32_t max_tokens,
+                                              std::int32_t max_batch) const;
+
+    void materialize_history_ragged(const Qwen4StepView& step, const Qwen4ContextViews& ctx,
+                                    const MtpHistoryInput& input, WorkspaceArena& ws,
+                                    const ExecutionView& exec) const;
+    void materialize_history_batched(const Qwen4StepView& step, const Qwen4ContextViews& ctx,
+                                     const MtpHistoryInput& input, WorkspaceArena& ws,
+                                     const ExecutionView& exec) const;
+
+    // anchors [B] may be resolved on device. drafts [K,B] can feed prepare_verify_ids directly.
+    // Working state is private to this call. Only history materialization advances durable state.
+    void propose_chain(const Qwen4StepView& step, const Qwen4ContextViews& ctx,
+                       const Tensor& anchors, model::ProposalHeadMode proposal_head, Tensor& drafts,
+                       WorkspaceArena& ws, const ExecutionView& exec,
+                       bool graph_capture = false) const;
+    void propose_chain_zero_source(std::int32_t batch, std::int32_t draft_steps,
+                                   model::ProposalHeadMode proposal_head, WorkspaceArena& ws,
+                                   const ExecutionView& exec, bool graph_capture = false) const;
 
 private:
-    const TextConfig& config_;
-    const QsaConfig& qsa_;
-    const MtpParameters& parameters_;
-    Tensor conditioning_;
-    BatchView batch_;
-    ops::QsaTailStateView before_, after_;
-    ops::QsaCacheView cache_;
-    MemoryArena& arena_;
-    CudaExecutionView cuda_;
-    ParallelExecution* parallel_;
-    MemoryArena::Scope scope_;
-    workspace::Roots roots_;
+    void materialize(const Qwen4StepView&, const Qwen4ContextViews&, const MtpHistoryInput&,
+                     WorkspaceArena&, const ExecutionView&) const;
+    void stem(const Tensor& ids, const Tensor& conditioning, const VisionEmbeddings* vision,
+              Tensor& residual, Tensor& input, Tensor& injection,
+              WorkspaceArena& ws, const ExecutionView& exec) const;
+    void feed_forward(const Tensor& hidden, const Tensor& valid, Tensor& output, WorkspaceArena&,
+                      const ExecutionView&, bool graph_capture) const;
+    const TextConfig& text_;
+    const Qwen4Weights& w_;
+    MtpCommBindings comm_;
+    model::RankIdentity rank_;
+    ops::AttentionHeadGeometry geometry_;
+    ops::AttentionKvFormat kv_format_;
+    ops::SparseBlockIndexerGeometry index_;
+    ops::QsaPrepareParameters params_;
+    common::CoupledVocabExecutor full_vocab_, proposal_vocab_;
+    ops::FusedMoeSpec moe_{};
+    std::unique_ptr<comm::MoeBackend> backend_;
+    std::size_t moe_bytes_ = 0;
+    std::int32_t max_batch_;
+    bool replicated_ = false;
 };
 
-// A backend position pairs the preceding Main/draft conditioning with the next input embedding.
-// Cache positions and RoPE coordinates belong to the conditioning position.
-void mtp_forward(const TextConfig&, const QsaConfig&, const MtpParameters&,
-                 const Tensor& conditioning, const BatchView&, const ops::QsaTailStateView& before,
-                 ops::QsaTailStateView after, ops::QsaCacheView, TextOutputs, MemoryArena&,
-                 CudaExecutionView, ParallelExecution* = nullptr);
-
-// Builds target-aligned history without attention readout, MoE or final mixing.
-// Conditioning contains the preceding Main columns for this token partition. Batch/cache
-// metadata still describes the complete sequence consumed by the rank-local QSA heads.
-struct MtpHistoryInput {
-    Tensor conditioning;
-    TokenPartition columns;
-    const ops::RaggedSequenceView* ragged = nullptr;
-};
-
-void mtp_history(const TextConfig&, const QsaConfig&, const MtpParameters&, MtpHistoryInput,
-                 const BatchView&, const ops::QsaTailStateView& before, ops::QsaTailStateView after,
-                 ops::QsaCacheView, std::optional<models::vision::EmbeddingView>, MemoryArena&,
-                 CudaExecutionView, ParallelExecution* = nullptr);
-
-} // namespace ninfer::models::qwen4::execution
+} // namespace ninfer::models::qwen4

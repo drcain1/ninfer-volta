@@ -1,541 +1,829 @@
-#include "distributed/bootstrap.h"
+#include "ninfer/distributed/bootstrap.h"
 
+#include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
-#include <algorithm>
-#include <array>
-#include <deque>
+#include <atomic>
 #include <map>
-#include <random>
-#include <set>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
 
 namespace ninfer::distributed {
 namespace {
 
-std::uint64_t new_epoch() {
-    std::random_device random;
-    const auto value = (std::uint64_t(random()) << 32) | random();
-    return value ? value : 1;
+enum class MsgType : std::uint32_t {
+    Hello             = 1,
+    HelloOk           = 2,
+    ExchangeGroup     = 3,
+    GroupReply        = 4,
+    BarrierReq        = 5,
+    BarrierReply      = 6,
+    Abort             = 7,
+    Error             = 8,
+    RegisterNodeProxy = 9,
+    NodeProxyWelcome  = 10,
+    FetchSpecReq      = 11,
+    FetchSpecReply    = 12,
+};
+
+struct FrameHdr {
+    std::uint32_t type = 0;
+    std::uint32_t len  = 0;
+};
+
+bool write_all_fd(int fd, const void* data, std::size_t n, int timeout_ms) {
+    const auto* p    = static_cast<const std::byte*>(data);
+    const auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (n > 0) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             end_t - std::chrono::steady_clock::now())
+                             .count();
+        if (rem <= 0) { return false; }
+        pollfd pfd{fd, POLLOUT, 0};
+        const int pr = ::poll(&pfd, 1, static_cast<int>(rem));
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) { continue; }
+            return false;
+        }
+        const ssize_t w = ::send(fd, p, n, MSG_NOSIGNAL);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) { continue; }
+            return false;
+        }
+        p += w;
+        n -= static_cast<std::size_t>(w);
+    }
+    return true;
 }
 
-Deadline deadline(std::uint32_t ms) {
-    return std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+bool read_all_fd(int fd, void* data, std::size_t n, int timeout_ms) {
+    auto* p          = static_cast<std::byte*>(data);
+    const auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (n > 0) {
+        const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             end_t - std::chrono::steady_clock::now())
+                             .count();
+        if (rem <= 0) { return false; }
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, static_cast<int>(rem));
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) { continue; }
+            return false;
+        }
+        const ssize_t r = ::recv(fd, p, n, 0);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) { continue; }
+            return false;
+        }
+        p += r;
+        n -= static_cast<std::size_t>(r);
+    }
+    return true;
 }
 
-template <class Sender>
-void send(Sender& transport, std::uint64_t epoch, std::span<const RankId> ranks, wire::Kind kind,
-          wire::Bytes payload = {}) {
-    auto message = std::make_shared<wire::Message>(wire::Message{kind, epoch, std::move(payload)});
-    std::vector<OutgoingMessage> messages;
-    for (auto rank : ranks) messages.push_back({rank, message});
-    if (!transport.try_send(messages, Traffic::Continuation))
-        throw std::runtime_error("control continuation capacity exhausted");
+bool send_frame(int fd, MsgType type, const void* payload, std::size_t len, int timeout_ms = 5000) {
+    FrameHdr h{static_cast<std::uint32_t>(type), static_cast<std::uint32_t>(len)};
+    if (!write_all_fd(fd, &h, sizeof(h), timeout_ms)) { return false; }
+    if (len > 0 && !write_all_fd(fd, payload, len, timeout_ms)) { return false; }
+    return true;
+}
+
+bool recv_frame(int fd, MsgType& out_type, std::vector<std::byte>& out_payload, int timeout_ms) {
+    FrameHdr h{};
+    if (!read_all_fd(fd, &h, sizeof(h), timeout_ms)) { return false; }
+    if (h.len > 64U * 1024U * 1024U) { return false; }
+    out_type = static_cast<MsgType>(h.type);
+    out_payload.resize(h.len);
+    if (h.len > 0 && !read_all_fd(fd, out_payload.data(), h.len, timeout_ms)) { return false; }
+    return true;
+}
+
+void append_u32(std::vector<std::byte>& buf, std::uint32_t v) {
+    const std::size_t pos = buf.size();
+    buf.resize(pos + sizeof(v));
+    std::memcpy(buf.data() + pos, &v, sizeof(v));
+}
+
+void append_u64(std::vector<std::byte>& buf, std::uint64_t v) {
+    const std::size_t pos = buf.size();
+    buf.resize(pos + sizeof(v));
+    std::memcpy(buf.data() + pos, &v, sizeof(v));
+}
+
+void append_str(std::vector<std::byte>& buf, std::string_view s) {
+    append_u32(buf, static_cast<std::uint32_t>(s.size()));
+    if (!s.empty()) {
+        const auto* p = reinterpret_cast<const std::byte*>(s.data());
+        buf.insert(buf.end(), p, p + s.size());
+    }
+}
+
+void append_bytes(std::vector<std::byte>& buf, std::span<const std::byte> b) {
+    append_u32(buf, static_cast<std::uint32_t>(b.size()));
+    if (!b.empty()) { buf.insert(buf.end(), b.begin(), b.end()); }
+}
+
+std::uint32_t read_u32(const std::byte* p, std::size_t& off, std::size_t total) {
+    if (off + sizeof(std::uint32_t) > total) { throw std::runtime_error("bootstrap truncated u32"); }
+    std::uint32_t v = 0;
+    std::memcpy(&v, p + off, sizeof(v));
+    off += sizeof(v);
+    return v;
+}
+
+std::uint64_t read_u64(const std::byte* p, std::size_t& off, std::size_t total) {
+    if (off + sizeof(std::uint64_t) > total) { throw std::runtime_error("bootstrap truncated u64"); }
+    std::uint64_t v = 0;
+    std::memcpy(&v, p + off, sizeof(v));
+    off += sizeof(v);
+    return v;
+}
+
+std::string read_str(const std::byte* p, std::size_t& off, std::size_t total) {
+    const std::uint32_t n = read_u32(p, off, total);
+    if (off + n > total) { throw std::runtime_error("bootstrap truncated string"); }
+    std::string s(reinterpret_cast<const char*>(p + off), n);
+    off += n;
+    return s;
+}
+
+std::vector<std::byte> read_bytes(const std::byte* p, std::size_t& off, std::size_t total) {
+    const std::uint32_t n = read_u32(p, off, total);
+    if (off + n > total) { throw std::runtime_error("bootstrap truncated bytes"); }
+    std::vector<std::byte> out(p + off, p + off + n);
+    off += n;
+    return out;
+}
+
+std::string resolve_peer_ipv4(int fd) {
+    sockaddr_in addr{};
+    socklen_t alen = sizeof(addr);
+    if (::getpeername(fd, reinterpret_cast<sockaddr*>(&addr), &alen) != 0) { return {}; }
+    char ip_buf[INET_ADDRSTRLEN]{};
+    if (::inet_ntop(AF_INET, &addr.sin_addr, ip_buf, sizeof(ip_buf)) == nullptr) { return {}; }
+    return std::string(ip_buf);
+}
+
+int connect_tcp_with_retry(const std::string& host, std::uint16_t port, int timeout_ms,
+                           const char* ctx_label) {
+    const auto end_t = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    const std::string port_s = std::to_string(port);
+    while (true) {
+        addrinfo hints{};
+        hints.ai_family   = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* res     = nullptr;
+        const int gai     = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
+        if (gai != 0 || res == nullptr) {
+            if (std::chrono::steady_clock::now() >= end_t) {
+                throw std::runtime_error(std::string(ctx_label) + ": cannot resolve host '" + host +
+                                         "': " + ::gai_strerror(gai));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            continue;
+        }
+        int fd = -1;
+        for (addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+            fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+            if (fd < 0) { continue; }
+            if (::connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
+                int one = 1;
+                ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                ::freeaddrinfo(res);
+                return fd;
+            }
+            ::close(fd);
+            fd = -1;
+        }
+        ::freeaddrinfo(res);
+        if (std::chrono::steady_clock::now() >= end_t) {
+            throw std::runtime_error(std::string(ctx_label) + ": connect timed out to " + host +
+                                     ":" + port_s);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    }
 }
 
 } // namespace
 
-struct ExecutionGroup::Impl {
-    Impl(DeploymentOptions options, ExecutionTopology topology, StartupObserver observer,
-         WorkerProcess::LogSink sink)
-        : options(std::move(options)), topology(std::move(topology)), observer(std::move(observer)),
-          sink(std::move(sink)), epoch(new_epoch()) {
-        this->topology.validate(this->options);
-        for (const auto& r : this->topology.ranks) ranks.push_back(r.rank);
-    }
+// ============================================================================
+// BootstrapCoordinator
+// ============================================================================
+struct BootstrapCoordinator::Impl {
+    std::string bind_host;
+    std::uint16_t req_port        = 0;
+    std::uint16_t bound_port      = 0;
+    std::uint32_t world_size      = 0;
+    std::uint64_t expected_digest = 0;
 
-    ~Impl() {
-        if (!closed) fail("coordinator execution group released");
-        transport.close();
-        for (auto& process : processes) process.terminate();
-    }
+    int listen_fd = -1;
+    std::thread worker;
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> aborted_flag{false};
+    mutable std::mutex mu;
+    std::string reason;
 
-    struct PeerState {
-        std::array<std::optional<StartupEvent>, kStartupPhaseCount> phases;
-        std::optional<Deadline> failed_at;
-        std::string error;
-        bool joined = false, receive_closed = false, ready = false;
-        std::uint32_t attempt = 0;
+    std::vector<std::byte> runtime_spec_blob;
+    std::unordered_map<std::uint32_t, NodeProxyPlan> node_plans;
+    std::unordered_map<std::uint32_t, std::string> rank_artifacts;
+    std::unordered_map<std::uint32_t, std::string> rank_ngram_artifacts;
+    std::map<std::uint32_t, RegisteredNodeProxy> registered_proxies;
+
+    struct Peer {
+        int fd            = -1;
+        bool registered   = false;
+        bool is_aux_client = false;
+        std::uint32_t rank = UINT32_MAX;
+    };
+    struct GroupGather {
+        std::uint32_t group_size = 0;
+        std::vector<bool> present;
+        std::vector<std::vector<std::byte>> blobs;
+        std::vector<int> member_fds;
+        std::uint32_t arrived = 0;
     };
 
-    std::string context(RankId rank, std::optional<StartupEvent> event = {}) const {
-        std::string result = "rank " + std::to_string(rank) + " (node " +
-                             std::to_string(topology.rank(rank).node) + ")";
-        if (!event) {
-            const auto it = peers.find(rank);
-            if (it != peers.end() && !it->second.ready)
-                for (const auto& phase : it->second.phases)
-                    if (phase && (!event || phase->invocation > event->invocation)) event = phase;
-        }
-        if (event)
-            result += ", " + std::string(startup_phase_name(event->phase)) + ", attempt " +
-                      std::to_string(event->attempt + 1);
-        return result;
-    }
+    std::vector<Peer> peers;
+    std::unordered_map<std::uint32_t, int> rank_to_fd;
+    std::unordered_map<std::uint64_t, GroupGather> groups;
+    std::unordered_map<std::uint64_t, std::vector<int>> barriers;
 
-    void publish(RankId rank, std::span<const std::byte> snapshot) {
-        auto& peer = peers[rank];
-        for (auto event : decode_startup(snapshot)) {
-            if (event.attempt < peer.attempt) continue;
-            if (event.attempt > peer.attempt) {
-                peer.attempt = event.attempt;
-                peer.phases  = {};
+    void trigger_abort(const std::string& msg) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (reason.empty()) { reason = msg; }
+        }
+        aborted_flag.store(true, std::memory_order_release);
+        for (auto& p : peers) {
+            if (p.fd >= 0) {
+                (void)send_frame(p.fd, MsgType::Error, msg.data(), msg.size(), 200);
+                ::shutdown(p.fd, SHUT_RDWR);
+                ::close(p.fd);
+                p.fd = -1;
             }
-            auto& previous = peer.phases[static_cast<std::size_t>(event.phase)];
-            if (previous && !startup_event_follows(event, *previous)) continue;
-            event.origin = StartupOrigin{rank, topology.rank(rank).node};
-            previous     = event;
-            publish_startup_event(observer, event);
+        }
+        peers.clear();
+        rank_to_fd.clear();
+        groups.clear();
+        barriers.clear();
+    }
+
+    void handle_message(Peer& peer, MsgType type, const std::vector<std::byte>& payload) {
+        std::size_t off = 0;
+        const auto* p   = payload.data();
+        const auto sz   = payload.size();
+
+        if (type == MsgType::RegisterNodeProxy) {
+            peer.is_aux_client        = true;
+            const std::uint32_t nid   = read_u32(p, off, sz);
+            std::string adv_host      = read_str(p, off, sz);
+            const std::uint16_t mport = static_cast<std::uint16_t>(read_u32(p, off, sz));
+            (void)read_u32(p, off, sz); // local_device_count
+
+            NodeProxyPlan plan{};
+            std::vector<std::byte> spec_copy;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                const auto it = node_plans.find(nid);
+                if (it == node_plans.end()) {
+                    const std::string err = "bootstrap unknown node_id in RegisterNodeProxy: " +
+                                            std::to_string(nid);
+                    (void)send_frame(peer.fd, MsgType::Error, err.data(), err.size(), 1000);
+                    return;
+                }
+                plan      = it->second;
+                spec_copy = runtime_spec_blob;
+                if (adv_host.empty()) { adv_host = resolve_peer_ipv4(peer.fd); }
+                registered_proxies[nid] = RegisteredNodeProxy{
+                    nid, adv_host, mport, plan.global_ranks, plan.device_ids};
+            }
+
+            std::vector<std::byte> rep;
+            append_u32(rep, plan.node_id);
+            append_u32(rep, static_cast<std::uint32_t>(plan.global_ranks.size()));
+            for (auto r : plan.global_ranks) { append_u32(rep, r); }
+            append_u32(rep, static_cast<std::uint32_t>(plan.device_ids.size()));
+            for (auto d : plan.device_ids) { append_u32(rep, d); }
+            append_str(rep, plan.artifact_override);
+            append_str(rep, plan.ngram_artifact_override);
+            append_bytes(rep, spec_copy);
+            (void)send_frame(peer.fd, MsgType::NodeProxyWelcome, rep.data(), rep.size(), 5000);
+            return;
+        }
+
+        if (type == MsgType::FetchSpecReq) {
+            peer.is_aux_client      = true;
+            const std::uint32_t rk  = read_u32(p, off, sz);
+            std::vector<std::byte> spec_copy;
+            std::string art_ovr;
+            std::string ngram_ovr;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                spec_copy = runtime_spec_blob;
+                if (const auto it = rank_artifacts.find(rk); it != rank_artifacts.end()) {
+                    art_ovr = it->second;
+                }
+                if (const auto it = rank_ngram_artifacts.find(rk);
+                    it != rank_ngram_artifacts.end()) {
+                    ngram_ovr = it->second;
+                }
+            }
+            if (spec_copy.empty()) {
+                const std::string err = "bootstrap coordinator has no runtime_spec configured";
+                (void)send_frame(peer.fd, MsgType::Error, err.data(), err.size(), 1000);
+                return;
+            }
+            std::vector<std::byte> rep;
+            append_bytes(rep, spec_copy);
+            append_str(rep, art_ovr);
+            append_str(rep, ngram_ovr);
+            (void)send_frame(peer.fd, MsgType::FetchSpecReply, rep.data(), rep.size(), 5000);
+            return;
+        }
+
+        if (type == MsgType::Hello) {
+            const std::uint32_t rank   = read_u32(p, off, sz);
+            const std::uint64_t digest = read_u64(p, off, sz);
+            if (rank >= world_size) {
+                trigger_abort("bootstrap rank out of range: " + std::to_string(rank));
+                return;
+            }
+            if (digest != expected_digest) {
+                trigger_abort("bootstrap topology digest mismatch from rank " + std::to_string(rank));
+                return;
+            }
+            if (rank_to_fd.contains(rank)) {
+                trigger_abort("bootstrap duplicate rank: " + std::to_string(rank));
+                return;
+            }
+            peer.registered  = true;
+            peer.rank        = rank;
+            rank_to_fd[rank] = peer.fd;
+            (void)send_frame(peer.fd, MsgType::HelloOk, nullptr, 0, 2000);
+            return;
+        }
+
+        if (type == MsgType::ExchangeGroup) {
+            const std::uint64_t gid      = read_u64(p, off, sz);
+            const std::uint32_t gsize    = read_u32(p, off, sz);
+            const std::uint32_t lrank    = read_u32(p, off, sz);
+            const std::uint32_t blob_len = read_u32(p, off, sz);
+            if (gsize == 0 || lrank >= gsize || off + blob_len > sz) {
+                trigger_abort("bootstrap invalid ExchangeGroup payload");
+                return;
+            }
+            auto& g = groups[gid];
+            if (g.group_size == 0) {
+                g.group_size = gsize;
+                g.present.assign(gsize, false);
+                g.blobs.resize(gsize);
+                g.member_fds.assign(gsize, -1);
+            } else if (g.group_size != gsize) {
+                trigger_abort("bootstrap ExchangeGroup size mismatch");
+                return;
+            }
+            if (!g.present[lrank]) {
+                g.present[lrank]    = true;
+                g.member_fds[lrank] = peer.fd;
+                g.blobs[lrank].assign(p + off, p + off + blob_len);
+                ++g.arrived;
+            }
+            if (g.arrived == g.group_size) {
+                std::vector<std::byte> reply;
+                append_u32(reply, g.group_size);
+                for (std::uint32_t r = 0; r < g.group_size; ++r) {
+                    append_u32(reply, static_cast<std::uint32_t>(g.blobs[r].size()));
+                    reply.insert(reply.end(), g.blobs[r].begin(), g.blobs[r].end());
+                }
+                for (int mfd : g.member_fds) {
+                    (void)send_frame(mfd, MsgType::GroupReply, reply.data(), reply.size(), 5000);
+                }
+                groups.erase(gid);
+            }
+            return;
+        }
+
+        if (type == MsgType::BarrierReq) {
+            const std::uint64_t tag = read_u64(p, off, sz);
+            auto& fds               = barriers[tag];
+            fds.push_back(peer.fd);
+            if (fds.size() == world_size) {
+                for (int mfd : fds) {
+                    (void)send_frame(mfd, MsgType::BarrierReply, &tag, sizeof(tag), 5000);
+                }
+                barriers.erase(tag);
+            }
+            return;
+        }
+
+        if (type == MsgType::Abort) {
+            trigger_abort("bootstrap abort requested by rank " + std::to_string(peer.rank));
         }
     }
 
-    void drain() {
-        while (auto event = transport.poll()) {
-            if (auto* status = std::get_if<PeerStatus>(&*event)) {
-                if (status->stopped && closing) continue;
-                auto& peer = peers[status->peer];
-                if (!peer.failed_at) peer.failed_at = std::chrono::steady_clock::now();
-                peer.receive_closed |= status->receive_closed;
-                peer.error = status->stopped ? "worker stopped unexpectedly" : status->error;
+    void run_loop() {
+        while (!stop_flag.load(std::memory_order_acquire)) {
+            std::vector<pollfd> pfds;
+            pfds.reserve(1U + peers.size());
+            if (listen_fd >= 0) { pfds.push_back(pollfd{listen_fd, POLLIN, 0}); }
+            for (const auto& p : peers) {
+                if (p.fd >= 0) { pfds.push_back(pollfd{p.fd, POLLIN, 0}); }
+            }
+            if (pfds.empty()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 continue;
             }
-            auto incoming = std::move(std::get<IncomingMessage>(*event));
-            if (!primary_error.empty()) continue;
-            auto& message = incoming.message;
-            if (message.epoch != epoch)
-                throw std::runtime_error(context(incoming.peer) + ": stale execution epoch");
-            if (message.kind == wire::Kind::Failed) {
-                const auto report = decode_failure(message.payload);
-                if (primary_error.empty()) {
-                    primary_error = context(incoming.peer, report.startup) + ": " + report.reason;
-                    device_allocation_failure = report.device_allocation;
+            const int pr = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 25);
+            if (pr <= 0) { continue; }
+
+            std::size_t idx = 0;
+            if (listen_fd >= 0) {
+                if (pfds[0].revents & POLLIN) {
+                    const int cfd = ::accept(listen_fd, nullptr, nullptr);
+                    if (cfd >= 0) {
+                        int one = 1;
+                        ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                        if (aborted_flag.load(std::memory_order_acquire)) {
+                            std::string msg;
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                msg = reason.empty() ? "bootstrap aborted" : reason;
+                            }
+                            (void)send_frame(cfd, MsgType::Error, msg.data(), msg.size(), 200);
+                            ::close(cfd);
+                        } else {
+                            peers.push_back(Peer{cfd, false, false, UINT32_MAX});
+                        }
+                    }
                 }
-            } else if (message.kind == wire::Kind::StartupProgress) {
-                publish(incoming.peer, message.payload);
-            } else {
-                if (startup_reply(message.kind)) {
-                    wire::Decoder in(message.payload);
-                    const auto snapshot = in.bytes();
-                    publish(incoming.peer, snapshot);
-                    message.payload.consume_prefix(sizeof(std::uint64_t) + snapshot.size());
+                idx = 1;
+            }
+
+            for (std::size_t pi = 0; idx < pfds.size() && pi < peers.size(); ++pi) {
+                if (peers[pi].fd < 0) { continue; }
+                const short rev = pfds[idx++].revents;
+                if (rev == 0) { continue; }
+                MsgType t{};
+                std::vector<std::byte> buf;
+                if (!recv_frame(peers[pi].fd, t, buf, 500)) {
+                    const bool aux                = peers[pi].is_aux_client;
+                    const std::uint32_t dead_rank = peers[pi].rank;
+                    ::close(peers[pi].fd);
+                    peers[pi].fd = -1;
+                    // Aux clients (RegisterNodeProxy / FetchSpecReq) close immediately after reply.
+                    if (!aux && !stop_flag.load(std::memory_order_acquire) &&
+                        !aborted_flag.load(std::memory_order_acquire) &&
+                        (!groups.empty() || !barriers.empty() || rank_to_fd.size() < world_size)) {
+                        trigger_abort("bootstrap peer disconnected unexpectedly (rank " +
+                                      std::to_string(dead_rank) + ")");
+                        break;
+                    }
+                    continue;
                 }
-                if (message.kind == wire::Kind::Ready) peers[incoming.peer].ready = true;
-                inbox.push_back(std::move(incoming));
-            }
-        }
-    }
-
-    void progress() {
-        if (!primary_error.empty()) raise_failure();
-        drain();
-        for (auto& process : processes) {
-            try {
-                process.read_logs(sink);
-            } catch (const std::exception& e) {
-                if (primary_error.empty())
-                    primary_error = context(process.rank()) + ": " + e.what();
-            }
-            if (const auto status = process.exit_status(); status && !closing) {
-                auto& peer = peers[process.rank()];
-                if (!peer.failed_at) peer.failed_at = std::chrono::steady_clock::now();
-                if (peer.error.empty()) {
-                    peer.error = "worker exited with status " + std::to_string(*status);
-                    if (!process.log_tail().empty())
-                        peer.error += "\n" + std::string(process.log_tail());
-                }
-            }
-        }
-        drain();
-        if (primary_error.empty()) {
-            const auto now = std::chrono::steady_clock::now();
-            for (const auto& [rank, peer] : peers) {
-                if (!peer.failed_at) continue;
-                // A child exit or a failed write does not finish the receive stream. Its last
-                // complete Failed frame takes precedence over the transport/process symptom.
-                if ((!io_started || !peer.joined || peer.receive_closed) && !transport.receiving())
-                    primary_error = context(rank) + ": " + peer.error;
-                else if (now - *peer.failed_at >=
-                         std::chrono::milliseconds(options.shutdown_timeout_ms))
-                    primary_error = context(rank) + ": " + peer.error +
-                                    "; control receive did not finish before shutdown timeout";
-                if (!primary_error.empty()) break;
-            }
-            if (primary_error.empty()) primary_error = transport.failure();
-        }
-        if (!primary_error.empty()) raise_failure();
-    }
-
-    [[noreturn]] void raise_failure() const {
-        if (device_allocation_failure) throw RankDeviceAllocationError(primary_error);
-        throw std::runtime_error(primary_error);
-    }
-
-    std::optional<IncomingMessage> poll() {
-        if (inbox.empty()) progress();
-        if (inbox.empty()) return {};
-        auto result = std::move(inbox.front());
-        inbox.pop_front();
-        return result;
-    }
-
-    bool try_send(std::span<const OutgoingMessage> messages, Traffic traffic) {
-        try {
-            return transport.try_send(messages, traffic);
-        } catch (const std::runtime_error&) {
-            if (!transport.failure_signal()->load(std::memory_order_acquire)) throw;
-            const auto until = deadline(options.shutdown_timeout_ms);
-            do {
-                progress();
-                std::this_thread::yield();
-            } while (std::chrono::steady_clock::now() < until);
-            throw;
-        }
-    }
-
-    std::vector<IncomingMessage> await(std::span<const RankId> owners, wire::Kind kind,
-                                       Deadline until) {
-        std::set<RankId> pending(owners.begin(), owners.end());
-        std::vector<IncomingMessage> result;
-        while (!pending.empty()) {
-            auto event = poll();
-            if (!event) {
-                if (std::chrono::steady_clock::now() >= until) {
-                    std::string error = "distributed startup timed out waiting for";
-                    for (auto rank : pending) error += " [" + context(rank) + "]";
-                    throw std::runtime_error(error);
-                }
-                std::this_thread::yield();
-                continue;
-            }
-            if (closing && (event->message.kind == wire::Kind::Progress ||
-                            event->message.kind == wire::Kind::Observation))
-                continue;
-            if (event->message.kind != kind || !pending.erase(event->peer))
-                throw std::runtime_error(
-                    "rank " + std::to_string(event->peer) + " returned message " +
-                    std::to_string(static_cast<unsigned>(event->message.kind)) +
-                    " while awaiting " + std::to_string(static_cast<unsigned>(kind)));
-            result.push_back(std::move(*event));
-        }
-        return result;
-    }
-
-    void start(std::span<const std::string> arguments) {
-        Endpoint tcp{Endpoint::Kind::Tcp, options.control_host, options.control_port};
-        Endpoint unix_endpoint{
-            Endpoint::Kind::Unix,
-            "@ninfer-" + std::to_string(::getpid()) + "-" + std::to_string(epoch), 0};
-        auto tcp_listener  = distributed::listen(tcp);
-        auto unix_listener = distributed::listen(unix_endpoint);
-        for (const auto& rank : topology.ranks) {
-            const auto node  = std::find_if(options.nodes.begin(), options.nodes.end(),
-                                            [&](const auto& n) { return n.id == rank.node; });
-            const bool local = node->id == options.coordinator_node;
-            WorkerBootstrap bootstrap{
-                epoch,          rank, local ? unix_endpoint : tcp, options.connect_timeout_ms,
-                node->artifact, {}};
-            bootstrap.shutdown_timeout_ms = options.shutdown_timeout_ms;
-            try {
-                processes.emplace_back(*node, std::move(bootstrap), local, arguments);
-            } catch (const std::exception& e) {
-                throw std::runtime_error(context(rank.rank) + ", process launch: " + e.what());
-            }
-        }
-        const auto until = deadline(options.connect_timeout_ms);
-        std::set<RankId> joined;
-        while (joined.size() != ranks.size()) {
-            progress();
-            if (std::chrono::steady_clock::now() >= until) {
-                std::string error = "worker registration timed out waiting for";
-                for (auto rank : ranks)
-                    if (!joined.contains(rank)) error += " [" + context(rank) + "]";
-                throw std::runtime_error(error);
-            }
-            std::array<pollfd, 2> listeners{
-                {{tcp_listener.fd(), POLLIN, 0}, {unix_listener.fd(), POLLIN, 0}}};
-            const int status = ::poll(listeners.data(), listeners.size(), 50);
-            if (status < 0) {
-                if (errno == EINTR) continue;
-                throw std::runtime_error("worker listener poll failed");
-            }
-            for (std::size_t i = 0; i < listeners.size(); ++i) {
-                if (!(listeners[i].revents & POLLIN)) continue;
-                auto socket = distributed::accept(i ? unix_listener : tcp_listener, until);
-                auto hello  = receive_message(socket, until, 1024);
-                if (hello.kind != wire::Kind::Join || hello.epoch != epoch)
-                    throw std::runtime_error("worker registration identity mismatch");
-                wire::Decoder input(hello.payload);
-                const auto rank = input.u32(), node = input.u32();
-                const auto device = input.i32();
-                const auto pid    = input.u64();
-                input.finish();
-                const auto& identity = topology.rank(rank);
-                if (identity.node != node || identity.device != device || !pid ||
-                    !joined.insert(rank).second)
-                    throw std::runtime_error("worker joined with an unexpected identity");
-                transport.add(rank, std::move(socket));
-                peers[rank].joined = true;
-            }
-        }
-        transport.start();
-        io_started = true;
-        wire::Encoder encoded;
-        wire::encode(encoded, topology);
-        send(*this, epoch, ranks, wire::Kind::Topology, std::move(encoded).take());
-        await(ranks, wire::Kind::Prepared, deadline(options.connect_timeout_ms));
-        send(*this, epoch, ranks, wire::Kind::Connected);
-    }
-
-    void fail(std::string_view message) noexcept {
-        if (closed) return;
-        closing = true;
-        try {
-            if (primary_error.empty()) primary_error = message;
-            for (auto rank : ranks) {
                 try {
-                    const std::array target{rank};
-                    send(transport, epoch, target, wire::Kind::Failed,
-                         encode_failure({primary_error, {}}));
-                } catch (...) {}
-            }
-            const auto until = deadline(1000);
-            while (transport.sending() && transport.failure().empty() &&
-                   std::chrono::steady_clock::now() < until)
-                std::this_thread::yield();
-        } catch (...) {}
-        transport.close();
-        const auto until = deadline(1000);
-        for (auto& process : processes) {
-            try {
-                while (!process.exit_status() && std::chrono::steady_clock::now() < until) {
-                    process.read_logs(sink);
-                    std::this_thread::yield();
+                    handle_message(peers[pi], t, buf);
+                } catch (const std::exception& ex) {
+                    trigger_abort(std::string("bootstrap protocol error: ") + ex.what());
+                    break;
                 }
-                process.read_logs(sink);
-            } catch (...) {}
-            process.terminate();
+                if (aborted_flag.load(std::memory_order_acquire)) { break; }
+            }
         }
-        closed = true;
+        for (auto& p : peers) {
+            if (p.fd >= 0) {
+                ::close(p.fd);
+                p.fd = -1;
+            }
+        }
+        peers.clear();
     }
-
-    DeploymentOptions options;
-    ExecutionTopology topology;
-    StartupObserver observer;
-    WorkerProcess::LogSink sink;
-    std::uint64_t epoch;
-    Transport transport;
-    std::vector<RankId> ranks;
-    std::vector<WorkerProcess> processes;
-    std::map<RankId, PeerState> peers;
-    std::deque<IncomingMessage> inbox;
-    std::string primary_error;
-    bool device_allocation_failure = false;
-    bool io_started = false, closing = false, closed = false;
 };
 
-ExecutionGroup::ExecutionGroup(DeploymentOptions options, ExecutionTopology topology,
-                               StartupObserver observer, WorkerProcess::LogSink sink,
-                               std::span<const std::string> arguments)
-    : impl_(std::make_unique<Impl>(std::move(options), std::move(topology), std::move(observer),
-                                   std::move(sink))) {
-    impl_->start(arguments);
+BootstrapCoordinator::BootstrapCoordinator(std::string bind_host, std::uint16_t port,
+                                           std::uint32_t world_size,
+                                           std::uint64_t expected_topology_digest)
+    : impl_(std::make_unique<Impl>()) {
+    impl_->bind_host       = std::move(bind_host);
+    impl_->req_port        = port;
+    impl_->world_size      = world_size;
+    impl_->expected_digest = expected_topology_digest;
 }
 
-ExecutionGroup::~ExecutionGroup() = default;
+BootstrapCoordinator::~BootstrapCoordinator() { stop(); }
 
-void ExecutionGroup::reserve_control_capacity(const TransportLimits& limits) {
-    impl_->transport.reserve_capacity(limits);
+void BootstrapCoordinator::set_runtime_spec(std::vector<std::byte> spec_blob) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->runtime_spec_blob = std::move(spec_blob);
 }
 
-TransportLimits ExecutionGroup::limits() const { return impl_->transport.limits(); }
-
-void WorkerConnection::reserve_control_capacity(const TransportLimits& limits) {
-    transport_->reserve_capacity(limits);
-}
-
-bool ExecutionGroup::try_send(std::span<const OutgoingMessage> messages, Traffic traffic) {
-    return impl_->try_send(messages, traffic);
-}
-
-std::optional<IncomingMessage> ExecutionGroup::poll() { return impl_->poll(); }
-
-std::vector<IncomingMessage> ExecutionGroup::receive_all(wire::Kind kind,
-                                                         std::chrono::milliseconds timeout) {
-    return impl_->await(impl_->ranks, kind, std::chrono::steady_clock::now() + timeout);
-}
-
-void ExecutionGroup::progress() { impl_->progress(); }
-
-const ExecutionTopology& ExecutionGroup::topology() const noexcept { return impl_->topology; }
-
-std::uint64_t ExecutionGroup::epoch() const noexcept { return impl_->epoch; }
-
-std::chrono::milliseconds ExecutionGroup::shutdown_timeout() const noexcept {
-    return std::chrono::milliseconds(impl_->options.shutdown_timeout_ms);
-}
-
-void ExecutionGroup::fail(std::string_view message) noexcept { impl_->fail(message); }
-
-void ExecutionGroup::shutdown() {
-    auto& p = *impl_;
-    if (p.closed) return;
-    p.closing = true;
-    try {
-        send(p, p.epoch, p.ranks, wire::Kind::Shutdown);
-        p.await(p.ranks, wire::Kind::Stopped, deadline(p.options.shutdown_timeout_ms));
-        p.transport.close();
-        const auto until = deadline(p.options.shutdown_timeout_ms);
-        for (auto& process : p.processes) {
-            while (!process.exit_status() && std::chrono::steady_clock::now() < until) {
-                process.read_logs(p.sink);
-                std::this_thread::yield();
+void BootstrapCoordinator::set_node_proxy_plans(std::vector<NodeProxyPlan> plans) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->node_plans.clear();
+    for (auto& pl : plans) {
+        if (!pl.artifact_override.empty()) {
+            for (const auto r : pl.global_ranks) { impl_->rank_artifacts[r] = pl.artifact_override; }
+        }
+        if (!pl.ngram_artifact_override.empty()) {
+            for (const auto r : pl.global_ranks) {
+                impl_->rank_ngram_artifacts[r] = pl.ngram_artifact_override;
             }
-            if (!process.exit_status())
-                throw std::runtime_error("worker did not exit after shutdown");
-            process.read_logs(p.sink);
-            if (*process.exit_status()) throw std::runtime_error("worker failed during shutdown");
         }
-        p.closed = true;
-    } catch (const std::exception& e) {
-        p.fail(e.what());
+        const std::uint32_t nid = pl.node_id;
+        impl_->node_plans[nid]  = std::move(pl);
+    }
+}
+
+void BootstrapCoordinator::set_rank_artifact_override(std::uint32_t global_rank,
+                                                      std::string artifact_path) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->rank_artifacts[global_rank] = std::move(artifact_path);
+}
+
+void BootstrapCoordinator::set_rank_ngram_artifact_override(std::uint32_t global_rank,
+                                                            std::string ngram_artifact_path) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->rank_ngram_artifacts[global_rank] = std::move(ngram_artifact_path);
+}
+
+void BootstrapCoordinator::start() {
+    const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) { throw std::runtime_error("BootstrapCoordinator: socket() failed"); }
+    int one = 1;
+    ::setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(impl_->req_port);
+    if (impl_->bind_host.empty() || impl_->bind_host == "0.0.0.0") {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    } else if (::inet_pton(AF_INET, impl_->bind_host.c_str(), &addr.sin_addr) != 1) {
+        ::close(srv);
+        throw std::invalid_argument("BootstrapCoordinator: invalid IPv4 bind_host: " +
+                                    impl_->bind_host);
+    }
+    if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(srv, SOMAXCONN) != 0) {
+        const int err = errno;
+        ::close(srv);
+        throw std::runtime_error("BootstrapCoordinator: bind/listen failed on " + impl_->bind_host +
+                                 ":" + std::to_string(impl_->req_port) +
+                                 " (errno=" + std::to_string(err) + ")");
+    }
+    sockaddr_in bound{};
+    socklen_t blen = sizeof(bound);
+    ::getsockname(srv, reinterpret_cast<sockaddr*>(&bound), &blen);
+    impl_->bound_port = ntohs(bound.sin_port);
+    impl_->listen_fd  = srv;
+    impl_->stop_flag.store(false, std::memory_order_release);
+    impl_->worker = std::thread([this]() { impl_->run_loop(); });
+}
+
+std::uint16_t BootstrapCoordinator::bound_port() const noexcept { return impl_->bound_port; }
+
+std::vector<RegisteredNodeProxy> BootstrapCoordinator::registered_node_proxies() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    std::vector<RegisteredNodeProxy> out;
+    out.reserve(impl_->registered_proxies.size());
+    for (const auto& [_, rp] : impl_->registered_proxies) { out.push_back(rp); }
+    return out;
+}
+
+void BootstrapCoordinator::abort_all() noexcept {
+    if (!impl_) { return; }
+    impl_->aborted_flag.store(true, std::memory_order_release);
+    stop();
+}
+
+void BootstrapCoordinator::stop() noexcept {
+    if (!impl_) { return; }
+    impl_->stop_flag.store(true, std::memory_order_release);
+    if (impl_->worker.joinable()) { impl_->worker.join(); }
+    if (impl_->listen_fd >= 0) {
+        ::close(impl_->listen_fd);
+        impl_->listen_fd = -1;
+    }
+}
+
+bool BootstrapCoordinator::aborted() const noexcept {
+    return impl_ && impl_->aborted_flag.load(std::memory_order_acquire);
+}
+
+std::string BootstrapCoordinator::failure_reason() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->reason;
+}
+
+// ============================================================================
+// BootstrapClient
+// ============================================================================
+struct BootstrapClient::Impl {
+    int fd = -1;
+};
+
+BootstrapClient::BootstrapClient() : impl_(std::make_unique<Impl>()) {}
+BootstrapClient::~BootstrapClient() { close(); }
+BootstrapClient::BootstrapClient(BootstrapClient&&) noexcept            = default;
+BootstrapClient& BootstrapClient::operator=(BootstrapClient&&) noexcept = default;
+
+NodeProxyWelcome BootstrapClient::register_node_proxy(const std::string& master_host,
+                                                      std::uint16_t port,
+                                                      const NodeProxyRegistration& reg,
+                                                      int timeout_ms) {
+    const int fd =
+        connect_tcp_with_retry(master_host, port, timeout_ms, "BootstrapClient::register_node_proxy");
+    try {
+        std::vector<std::byte> payload;
+        append_u32(payload, reg.node_id);
+        append_str(payload, reg.advertise_host);
+        append_u32(payload, static_cast<std::uint32_t>(reg.mux_port));
+        append_u32(payload, reg.local_device_count);
+        if (!send_frame(fd, MsgType::RegisterNodeProxy, payload.data(), payload.size(),
+                        timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::register_node_proxy send failed");
+        }
+        MsgType rt{};
+        std::vector<std::byte> rep;
+        if (!recv_frame(fd, rt, rep, timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::register_node_proxy recv failed");
+        }
+        ::close(fd);
+        if (rt == MsgType::Error) {
+            throw std::runtime_error(
+                std::string(reinterpret_cast<const char*>(rep.data()), rep.size()));
+        }
+        if (rt != MsgType::NodeProxyWelcome) {
+            throw std::runtime_error("BootstrapClient::register_node_proxy unexpected reply");
+        }
+        std::size_t off = 0;
+        const auto* p   = rep.data();
+        const auto sz   = rep.size();
+        NodeProxyWelcome w{};
+        w.node_id             = read_u32(p, off, sz);
+        const std::uint32_t nr = read_u32(p, off, sz);
+        w.global_ranks.resize(nr);
+        for (std::uint32_t i = 0; i < nr; ++i) { w.global_ranks[i] = read_u32(p, off, sz); }
+        const std::uint32_t nd = read_u32(p, off, sz);
+        w.device_ids.resize(nd);
+        for (std::uint32_t i = 0; i < nd; ++i) { w.device_ids[i] = read_u32(p, off, sz); }
+        w.artifact_override       = read_str(p, off, sz);
+        w.ngram_artifact_override = read_str(p, off, sz);
+        w.runtime_spec_blob       = read_bytes(p, off, sz);
+        return w;
+    } catch (...) {
+        ::close(fd);
         throw;
     }
 }
 
-WorkerConnection::WorkerConnection(WorkerBootstrap bootstrap)
-    : bootstrap_(std::move(bootstrap)), transport_(std::make_unique<Transport>()),
-      startup_([this](wire::Bytes payload) {
-          const std::array messages{OutgoingMessage{
-              0, std::make_shared<wire::Message>(wire::Message{
-                     wire::Kind::StartupProgress, bootstrap_.epoch, std::move(payload)})}};
-          return transport_->try_send(messages, Traffic::Diagnostic);
-      }) {
-    const auto until = deadline(bootstrap_.connect_timeout_ms);
-    auto socket      = distributed::connect(bootstrap_.control, until);
-    wire::Encoder hello;
-    hello.u32(bootstrap_.identity.rank);
-    hello.u32(bootstrap_.identity.node);
-    hello.i32(bootstrap_.identity.device);
-    hello.u64(::getpid());
-    send_message(socket, {wire::Kind::Join, bootstrap_.epoch, std::move(hello).take()}, until);
-    transport_->add(0, std::move(socket));
-    transport_->start();
-    const auto wait = [&]() {
-        const auto phase_deadline = deadline(bootstrap_.connect_timeout_ms);
-        for (;;) {
-            if (auto message = poll()) return std::move(*message);
-            if (std::chrono::steady_clock::now() >= phase_deadline)
-                throw std::runtime_error("worker communication preparation timed out");
-            std::this_thread::yield();
-        }
-    };
+FetchedRuntimeSpec BootstrapClient::fetch_runtime_spec(const std::string& master_host,
+                                                       std::uint16_t port,
+                                                       std::uint32_t global_rank, int timeout_ms) {
+    const int fd =
+        connect_tcp_with_retry(master_host, port, timeout_ms, "BootstrapClient::fetch_runtime_spec");
     try {
-        auto topology = wait();
-        if (topology.kind != wire::Kind::Topology)
-            throw std::runtime_error("expected topology installation");
-        wire::Decoder input(topology.payload);
-        topology_ = wire::decode_topology(input);
-        input.finish();
-        const auto& rank = topology_.rank(bootstrap_.identity.rank);
-        if (rank.node != bootstrap_.identity.node || rank.device != bootstrap_.identity.device)
-            throw std::runtime_error("installed topology changed worker placement");
-        bootstrap_.identity = rank;
-        const auto observer = startup_observer();
-        {
-            StartupPhaseScope phase(observer, StartupPhase::CudaInitialize);
-            device_        = std::make_unique<DeviceContext>(rank.device);
-            memory_origin_ = device_memory_snapshot(device_->device());
-            phase.complete();
+        std::vector<std::byte> payload;
+        append_u32(payload, global_rank);
+        if (!send_frame(fd, MsgType::FetchSpecReq, payload.data(), payload.size(), timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::fetch_runtime_spec send failed");
         }
-        communication_ = std::make_unique<CommunicationContext>(*device_, topology_, rank.rank,
-                                                                transport_->failure_signal());
-        send(wire::Kind::Prepared);
-        if (wait().kind != wire::Kind::Connected)
-            throw std::runtime_error("expected execution group connection completion");
-    } catch (const std::exception& e) {
-        fail(e.what());
+        MsgType rt{};
+        std::vector<std::byte> rep;
+        if (!recv_frame(fd, rt, rep, timeout_ms)) {
+            throw std::runtime_error("BootstrapClient::fetch_runtime_spec recv failed");
+        }
+        ::close(fd);
+        if (rt == MsgType::Error) {
+            throw std::runtime_error(
+                std::string(reinterpret_cast<const char*>(rep.data()), rep.size()));
+        }
+        if (rt != MsgType::FetchSpecReply) {
+            throw std::runtime_error("BootstrapClient::fetch_runtime_spec unexpected reply");
+        }
+        std::size_t off = 0;
+        const auto* p   = rep.data();
+        const auto sz   = rep.size();
+        FetchedRuntimeSpec out{};
+        out.runtime_spec_blob       = read_bytes(p, off, sz);
+        out.artifact_override       = read_str(p, off, sz);
+        out.ngram_artifact_override = read_str(p, off, sz);
+        return out;
+    } catch (...) {
+        ::close(fd);
         throw;
     }
 }
 
-WorkerConnection::~WorkerConnection() {
-    if (!closed_) fail("worker execution owner released");
-}
+void BootstrapClient::connect(const std::string& master_host, std::uint16_t port,
+                              std::uint32_t global_rank, std::uint64_t topology_digest,
+                              int timeout_ms) {
+    close();
+    const int fd = connect_tcp_with_retry(master_host, port, timeout_ms, "BootstrapClient");
+    impl_->fd    = fd;
 
-void WorkerConnection::send(wire::Kind kind, wire::Bytes payload, bool continuation) {
-    if (!try_send(kind, std::move(payload), continuation))
-        throw std::runtime_error("worker continuation capacity exhausted");
-}
-
-bool WorkerConnection::try_send(wire::Kind kind, wire::Bytes payload, bool continuation) {
-    if (startup_reply(kind)) {
-        wire::Encoder out;
-        out.bytes(startup_.snapshot());
-        out.raw(payload);
-        payload = std::move(out).take();
+    std::vector<std::byte> hello;
+    append_u32(hello, global_rank);
+    append_u64(hello, topology_digest);
+    if (!send_frame(impl_->fd, MsgType::Hello, hello.data(), hello.size(), timeout_ms)) {
+        close();
+        throw std::runtime_error("BootstrapClient: failed to send Hello");
     }
-    const std::array messages{OutgoingMessage{0, std::make_shared<wire::Message>(wire::Message{
-                                                     kind, bootstrap_.epoch, std::move(payload)})}};
-    const bool sent =
-        transport_->try_send(messages, continuation ? Traffic::Continuation : Traffic::Work);
-    if (sent && kind == wire::Kind::Ready) {
-        startup_.close();
-        starting_ = false;
+    MsgType rt{};
+    std::vector<std::byte> reply;
+    if (!recv_frame(impl_->fd, rt, reply, timeout_ms)) {
+        close();
+        throw std::runtime_error("BootstrapClient: failed to receive HelloOk");
     }
-    return sent;
+    if (rt == MsgType::Error) {
+        close();
+        throw std::runtime_error(
+            std::string(reinterpret_cast<const char*>(reply.data()), reply.size()));
+    }
+    if (rt != MsgType::HelloOk) {
+        close();
+        throw std::runtime_error("BootstrapClient: unexpected Hello reply");
+    }
 }
 
-std::optional<wire::Message> WorkerConnection::poll() {
-    if (starting_) startup_.flush();
-    while (auto event = transport_->poll()) {
-        if (auto* status = std::get_if<PeerStatus>(&*event)) {
-            if (!peer_failure_) receive_deadline_ = deadline(bootstrap_.shutdown_timeout_ms);
-            peer_failure_ = *status;
-            continue;
+std::vector<std::vector<std::byte>> BootstrapClient::exchange_group_endpoints(
+    model::GroupId group_id, std::uint32_t group_size, std::uint32_t local_group_rank,
+    std::span<const std::byte> local_endpoint, int timeout_ms) {
+    if (impl_->fd < 0) { throw std::logic_error("BootstrapClient not connected"); }
+    std::vector<std::byte> req;
+    append_u64(req, group_id);
+    append_u32(req, group_size);
+    append_u32(req, local_group_rank);
+    append_u32(req, static_cast<std::uint32_t>(local_endpoint.size()));
+    req.insert(req.end(), local_endpoint.begin(), local_endpoint.end());
+
+    if (!send_frame(impl_->fd, MsgType::ExchangeGroup, req.data(), req.size(), timeout_ms)) {
+        throw std::runtime_error("BootstrapClient::exchange_group_endpoints send failed");
+    }
+    MsgType rt{};
+    std::vector<std::byte> rep;
+    if (!recv_frame(impl_->fd, rt, rep, timeout_ms)) {
+        throw std::runtime_error("BootstrapClient::exchange_group_endpoints recv failed / aborted");
+    }
+    if (rt == MsgType::Error) {
+        throw std::runtime_error(
+            std::string(reinterpret_cast<const char*>(rep.data()), rep.size()));
+    }
+    if (rt != MsgType::GroupReply) {
+        throw std::runtime_error("BootstrapClient: unexpected GroupReply type");
+    }
+    std::size_t off         = 0;
+    const std::uint32_t cnt = read_u32(rep.data(), off, rep.size());
+    std::vector<std::vector<std::byte>> out(cnt);
+    for (std::uint32_t r = 0; r < cnt; ++r) {
+        const std::uint32_t len = read_u32(rep.data(), off, rep.size());
+        if (off + len > rep.size()) {
+            throw std::runtime_error("BootstrapClient: GroupReply truncated blob");
         }
-        auto message = std::move(std::get<IncomingMessage>(*event).message);
-        if (message.epoch != bootstrap_.epoch) throw std::runtime_error("stale coordinator epoch");
-        if (message.kind == wire::Kind::Failed)
-            throw std::runtime_error("coordinator failed: " +
-                                     decode_failure(message.payload).reason);
-        return message;
+        out[r].assign(rep.data() + off, rep.data() + off + len);
+        off += len;
     }
-    if (peer_failure_ &&
-        (peer_failure_->receive_closed || std::chrono::steady_clock::now() >= receive_deadline_))
-        throw std::runtime_error("coordinator: " + peer_failure_->error);
-    const auto failure = transport_->failure();
-    if (!failure.empty()) throw std::runtime_error(failure);
-    return {};
+    return out;
 }
 
-void WorkerConnection::shutdown() {
-    if (closed_) return;
-    const auto until = deadline(bootstrap_.shutdown_timeout_ms);
-    communication_->close(until);
-    send(wire::Kind::Stopped);
-    while (transport_->sending() && std::chrono::steady_clock::now() < until)
-        std::this_thread::yield();
-    transport_->close();
-    closed_ = true;
+void BootstrapClient::barrier(std::uint64_t tag, int timeout_ms) {
+    if (impl_->fd < 0) { throw std::logic_error("BootstrapClient not connected"); }
+    if (!send_frame(impl_->fd, MsgType::BarrierReq, &tag, sizeof(tag), timeout_ms)) {
+        throw std::runtime_error("BootstrapClient::barrier send failed");
+    }
+    MsgType rt{};
+    std::vector<std::byte> rep;
+    if (!recv_frame(impl_->fd, rt, rep, timeout_ms)) {
+        throw std::runtime_error("BootstrapClient::barrier recv failed / peer aborted");
+    }
+    if (rt == MsgType::Error) {
+        throw std::runtime_error(
+            std::string(reinterpret_cast<const char*>(rep.data()), rep.size()));
+    }
+    if (rt != MsgType::BarrierReply) {
+        throw std::runtime_error("BootstrapClient: unexpected Barrier reply");
+    }
 }
 
-void WorkerConnection::fail(std::string_view message, bool device_allocation) noexcept {
-    if (closed_) return;
-    if (communication_) communication_->request_stop();
-    try {
-        send(wire::Kind::Failed,
-             encode_failure({std::string(message), startup_.failure_context(), device_allocation}));
-        const auto until = deadline(1000);
-        while (transport_->sending() && transport_->failure().empty() &&
-               std::chrono::steady_clock::now() < until)
-            std::this_thread::yield();
-    } catch (...) {}
-    transport_->close();
-    startup_.close();
-    closed_ = true;
-    if (communication_) communication_->abort();
+void BootstrapClient::send_abort() noexcept {
+    if (impl_ && impl_->fd >= 0) { (void)send_frame(impl_->fd, MsgType::Abort, nullptr, 0, 200); }
 }
+
+void BootstrapClient::close() noexcept {
+    if (impl_ && impl_->fd >= 0) {
+        ::close(impl_->fd);
+        impl_->fd = -1;
+    }
+}
+
+bool BootstrapClient::connected() const noexcept { return impl_ && impl_->fd >= 0; }
 
 } // namespace ninfer::distributed

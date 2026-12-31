@@ -1,6 +1,6 @@
 #pragma once
 
-#include "media/decode/decode.h"
+#include "ninfer/media/decode.h"
 
 namespace ninfer::media::decode::detail {
 

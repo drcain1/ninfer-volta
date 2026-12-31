@@ -1,47 +1,75 @@
-add_library(ninfer_cpu SHARED
+add_library(ninfer_base STATIC
+  hash.cpp
+  log.cpp
+  obs/types.cpp
+  obs/collectors.cpp
+  obs/json_codec.cpp
+  obs/prometheus.cpp
+  obs/format_pretty.cpp
+  version.cpp
+  config.cpp
+  json/json.cpp
   cpu/system.cpp
-  cpu/task_pool.cpp
-)
-ninfer_internal_includes(ninfer_cpu)
-target_link_libraries(ninfer_cpu PRIVATE PkgConfig::HWLOC Threads::Threads)
+  cpu/task_pool.cpp)
+add_dependencies(ninfer_base ninfer_version_header)
+target_include_directories(ninfer_base PRIVATE "${CMAKE_BINARY_DIR}/generated")
+target_link_libraries(ninfer_base
+  PUBLIC ninfer_headers Threads::Threads
+  PRIVATE ninfer_yyjson ninfer::xxhash ninfer::toml PkgConfig::HWLOC ninfer_third_party_spdlog)
+ninfer_apply_warnings(ninfer_base)
 
-if(NINFER_TARGET STREQUAL "rtx5090" OR NINFER_TARGET STREQUAL "v100")
-  add_library(ninfer_cpu_executor SHARED cpu/executor.cpp cpu/x86.cpp)
-  ninfer_internal_includes(ninfer_cpu_executor)
-  target_link_libraries(ninfer_cpu_executor PUBLIC ninfer_cpu)
-endif()
-
-add_library(ninfer_core SHARED
-  arena.cpp
-  buffer.cpp
-  buffer.cu
-  memory.cpp
-  transfer.cpp
-  transfer.cu
-  device.cu
-  device_memory.cpp
-  dtype.cpp
-  nf4.cpp
-  q8_row.cpp
+add_library(ninfer_io STATIC
   io/file.cpp
-  io/read_queue.cpp
-  gdn_replay_records.cpp
-  kda_replay_records.cpp
-  cyclic_kv_cache.cpp
-  context_pool.cpp
-  paged_kv_cache.cpp
-  paged_kv_geometry.cpp
-  linear_attention_state.cpp
-  state_image.cpp
-  layout.cpp
+  io/read_queue.cpp)
+target_link_libraries(ninfer_io
+  PUBLIC ninfer_base
+  PRIVATE $<$<BOOL:${NINFER_HAS_LIBURING}>:PkgConfig::URING>)
+target_compile_definitions(ninfer_io PRIVATE NINFER_HAS_LIBURING=${NINFER_HAS_LIBURING})
+ninfer_apply_warnings(ninfer_io)
+
+add_library(ninfer_weight_meta STATIC
   tensor.cpp
+  layout.cpp
   weight_view.cpp
   weight_bank.cpp
-  expert_cache.cpp
-  decode_graph.cpp
-  decode_graph.cu
-)
-ninfer_internal_includes(ninfer_core)
-ninfer_cuda_library(ninfer_core)
-target_link_libraries(ninfer_core PUBLIC ninfer_cpu CUDA::cudart CUDA::nvtx3 Threads::Threads)
-target_link_libraries(ninfer_core PRIVATE PkgConfig::URING)
+  nf4.cpp
+  q8_row.cpp
+  execution_arena.cpp
+  memory_planner.cpp
+  buffer.cpp
+  transfer.cpp)
+target_link_libraries(ninfer_weight_meta
+  PUBLIC ninfer_base ninfer_context)
+ninfer_apply_warnings(ninfer_weight_meta)
+
+if(NINFER_HAS_GPU)
+  # L1-internal GPU runtime bridge interface: linked strictly PRIVATE by L1 GPU targets and
+  # low-level GPU tests/benches. Never exposed to L2 models, L3 context, L4 engine, or L5 serve/router.
+  add_library(ninfer_gpu_internal INTERFACE)
+  target_link_libraries(ninfer_gpu_internal INTERFACE ninfer_gpu_runtime)
+  target_include_directories(ninfer_gpu_internal INTERFACE "${PROJECT_SOURCE_DIR}/src/core/device")
+
+  set(device_properties_source "targets/${NINFER_TARGET}/device_properties.cpp")
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${device_properties_source}")
+    set(device_properties_source "targets/default/device_properties.cpp")
+  endif()
+
+  add_library(ninfer_device STATIC
+    ${device_properties_source}
+    device/device.cu
+    device/device_memory.cpp
+    device/fabric_probe.cpp
+    device/buffer.cu
+    device/transfer.cu
+    device/decode_graph.cpp
+    device/decode_graph.cu
+    device/graph.cpp
+    device/expert_cache.cpp
+    device/context_bridge.cu)
+  target_link_libraries(ninfer_device
+    PUBLIC ninfer_weight_meta ninfer_model_contract
+    PRIVATE ninfer_gpu_internal ninfer_gpu_driver ninfer_internal_containers)
+  ninfer_gpu_library(ninfer_device)
+  ninfer_apply_target_private_defines(ninfer_device)
+  ninfer_apply_warnings(ninfer_device)
+endif()

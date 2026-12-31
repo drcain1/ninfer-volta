@@ -1,94 +1,49 @@
 # AGENTS.md
 
-## 项目定位
+Permanent engineering contracts for NInfer. Keep this file strictly about enduring architectural, testing, and performance invariants—never put transient progress logs, hardware inventories, or migration checklists here.
 
-NInfer 是 C++/CUDA 推理引擎，追求功能与数值正确、清晰的所有权和高性能。
-架构、权重绑定与执行保持明确；同一数学架构的不同 checkpoint 和表示组合使用
-同一架构入口，不按 checkpoint 名称注册独立执行路径。
+## Project Scope
 
-`.ninfer` 是 C++ 产品的模型产物格式。生成、评分、CLI、服务和推理基准统一经过
-公共 Engine，不提供 Python 模型推理路径或安装、导出的 C++ SDK。
+NInfer is a pure-C++20 LLM inference engine designed for minimal runtime dependencies, static memory predictability, and hardware-native performance from single-GPU workstations to multi-node clusters and disaggregated Prefill/Decode (P/D) pools.
 
-这是使用可信本地模型、产物和工作流的个人项目。
-围绕实际需求设计，不引入其他部署场景或信任模型的额外要求。
+## Layered Architecture & Platform Boundary
 
-## 职责与合同
+- **L0 (`core/`, `text/`, `media/`)**: Hardware-agnostic base types, strict TOML/CLI config, I/O, JSON, telemetry, tokenizer, grammar compiler, and media decoding.
+- **L1 (`ops/`, `comm/`, `core/targets/`)**: The **sole compile-time hardware platform boundary**. Target-specific kernels, weight packing (`WeightStoragePreparer`), hardware profiles, and collective/transfer backends stay isolated under their target directories (`cmake/targets/*.cmake`, `src/ops/targets/<target>/`, `src/ops/shared/<arch>/`, `src/comm/`).
+- **L2 (`artifact/`, `model_contract/`, `models/`)**: Portable `.ninfer v3` container reader/materializer, 9-axis parallel topology (`dp`/`pp`/`pcp`/`tp`/`dcp`/`sp`/`ep`/`etp`/`vocab_tp`), and model programs. Disk artifacts remain hardware-neutral; target-specific weight layout preparation happens strictly at load time.
+- **L3 (`context/`)**: Pure-CPU unified context control plane (`ContextStore`, bidirectional `ChunkArena`, radix prefix sharing, tiered eviction, epoch-safe retirement) bridging to L1 via incremental `ContextStepPatch` descriptors.
+- **L4 (`engine/`, `distributed/`, `eplb/`)**: Continuous-batching scheduler, `EngineCore`, speculative verification orchestration, distributed bootstrap/SHM control plane, and cross-model dynamic expert load balancing (`eplb`).
+- **L5 (`protocol/`, `net/`, `frontends/`, `serve/`, `router/`)**: OpenAI and Anthropic HTTP/SSE codecs, `ninfer-serve`, and pure-CPU `ninfer-router`.
 
-每个模块负责自身的语义、支持范围、决策、状态和资源，通过明确的合同与其他模块协作。
+Hard boundary rules:
+- `ninfer-router` must remain 100% pure CPU and must never link GPU, weight, engine, grammar, or media libraries (enforced by CMake `ninfer_assert_no_link_dependency`).
+- L0 and L2–L5 must never include GPU runtime headers or vendor/private hardware identifiers.
+- Public headers under `include/ninfer/` must remain clean of third-party implementation leakage and platform macros.
 
-调用方依据公开合同组织输入，只判断自身职责范围内的条件。
-实现约束、能力判断和超出支持范围的拒绝由对应实现者负责。
-上层不复制下层的支持规则，也不根据私有实现细节推断能力。
+## Naming, Contracts & Lifecycle
 
-同一约束和派生事实保持明确的权威来源。
-启动、规划、准备和执行需要这些信息时，通过所属模块的接口取得，不另建一套解释。
+- Keep cross-architecture abstractions named by semantic contract (e.g., `ngram`, `linear_attention`, `speculative`, `pd_transfer`), never by a single model or vendor alias.
+- Every resource allocation, ownership transfer, synchronization point, and release must have one explicit owner. Asynchronous buffers, pages, and radix pins are recycled only after all local streams and remote P/D readers have retired.
+- Do not retain obsolete internal compatibility shims, legacy version suffixes (`v2`), or dead fallback paths inside internal contracts. External protocol compatibility applies strictly to the public OpenAI and Anthropic HTTP/SSE APIs.
+- Follow Conventional Commits with concise lowercase types. Commit messages, branch names, and trailers must never include AI tool names, model identifiers, or `Co-Authored-By` trailers.
 
-资源的创建、修改、借用、同步和释放必须有明确归属。
-异步执行、共享和复制遵循合同规定的修改权限与生命周期。
+## Testing & Numerical Verification
 
-错误由无法履行自身合同的模块报告。调用方保留原因，补充必要上下文，
-并完成自己负责的恢复、取消、回收或对外呈现。
+- Use doctest across `tests/unit_cpu/`, `tests/gpu/`, `tests/ops/`, and `tests/models/` to verify observable contracts, and pytest for Python tooling under `tools/` and `eval/`.
+- Validate floating-point operators against independent mathematical references (FP64/FP32) and explicit numerical tolerances on real production paths.
+- Floating-point arithmetic is non-associative across batch shapes, reduction orders, parallel sharding, and execution paths. Never require end-to-end bit-exactness or greedy token-for-token identity across distinct execution paths; enforce exact equality only for integer/index/byte-transport contracts.
+- Avoid white-box mirror tests that replicate private helpers or internal branches; append new cases to existing data-driven test tables rather than creating one file per bug or shape; do not duplicate shared-layer tests inside individual model directories.
 
-## 实施与变更
+## Performance & Benchmarking Discipline
 
-修改前明确职责归属、接口合同和资源生命周期。
-边界不足时完善所属接口，不把其他模块的判断塞入调用方。
-审查正常执行、失败和资源结束路径中的决策与状态是否归属正确。
+- Verify measurement validity before optimizing: ensure cache state, in-place state resets, synchronization boundaries, and clock/power conditions match real production physics. Investigate any super-roofline or physically inconsistent result immediately.
+- Operator benchmarks call only public `include/ninfer/ops/` interfaces and default to cold-cache measurements (flushing LLC and resetting mutated state between timed calls); explicitly label any hot-cache probe.
+- Anchor performance acceptance against measured target hardware rooflines (bandwidth / compute `RF%`) alongside zero-regression checks across the full continuous dynamic axis (`T`, `B`, `W`, `L`)—never optimize only for isolated benchmark points or hide regressions behind averages.
+- Keep cost-model parameters physically valid (e.g., efficiency factors `<= 1.0`).
+- Engine benchmarks evaluate Prefill (cold and prefix-hit) and Decode separately, excluding prefill time and speculative acceptance variance when reporting per-step decode latency at exact batch size `B`.
 
-按语义和变化边界组织抽象、共享与特化，保留具体实现的优化空间。
-设备资源申请和权重物化应当显式归属；执行路径不隐藏设备分配或权重重打包。
+## Documentation & Workspace Hygiene
 
-项目内部合同不承担历史兼容。替换合同后，删除受影响范围内已被取代的
-别名、兼容分支和对应测试。已公开的 OpenAI、Anthropic 协议属于外部合同，
-实现与协议测试保持一致。
-
-用户要求提交时，使用 Conventional Commit，类型小写，标题简洁。
-
-## 验证与性能
-
-验证针对改变的可观察合同选择。
-数值计算按 Op 开发规范，使用独立数学参考或合同指定的精确参考验证实际生产路径。
-实现间一致或模型输出看似合理，不能证明数学正确。
-调度、协议、资源和生命周期变化，验证各自的行为与不变量。
-
-浮点加法不满足结合律。多线程、多卡归约的累加顺序，以及不同批形状和优化 kernel 的中间舍入，都可能使合法执行产生不同结果。数值正确性按既有合同判定。禁止仅凭跨运行或跨路径的输出差异判错，也禁止仅为对齐输出而自设分差门槛、固定累加顺序或限制优化实现。
-
-开启和关闭 speculative decoding 可以采用不同的 kernel 和数值路径。即使输入相同，也不要求两条路径生成的 token 序列逐项一致。
-
-性能结论与测量范围一致。Op 基准只证明 Op 性能。
-比较前确定基线、负载、测量条件、指标和判断标准；区分新增能力与既有实现的优化。
-如实报告实际数据、变化和不确定性，不把未经解释的差异直接认定为回退或测量波动。
-
-## 文档维护
-
-本文件只保存长期有效的项目规则，不记录当前支持清单、开发进度、临时方案或下一步计划。
-仅在用户明确要求修订规则时修改。
-
-实施期间专注代码和必要验证，过程信息按需放入临时材料。
-稳定文档由用户安排在阶段性完成后集中梳理，或按明确的文档任务修改；
-不随每次实现、修复或下一步计划自动增量更新。
-
-每项稳定要求保留一个权威来源，通过引用连接相关文档，避免重复维护。
-
-## 参考入口
-
-- [引擎架构](docs/maintainer/engine-architecture.md)：修改执行或所有权前阅读。
-- [Op 开发](docs/maintainer/op-development.md)：修改 Op 或数值计算前阅读。
-- [构建系统](docs/maintainer/build-system.md)：编译目标与依赖组织。
-- [文档索引](docs/README.md)：具体合同与设计入口。
-- [README](README.md) 与程序 `--help`：产品使用和命令。
-- [测试](tests/README.md)与[基准](bench/README.md)：组织、命令和执行要求。
-
-## 本地环境
-
-使用 Python 3.11，显式调用 `/home/neroued/miniconda3/envs/py311/bin/python`。
-只有在选择维护环境或确认版本后才使用 `python3`。
-
-模型产物使用明确路径选择，不依赖 glob 顺序、修改时间或不明确的“最新版本”。
-源权重和大产物是任务前置资源，仅在任务范围包含时下载或重新生成。
-
-所有 agent 临时文件放在仓库根目录 `.agent-tmp/<task>/`，包括临时计划、实验代码、
-测试数据、日志、性能记录和中间产物。该目录由 Git 忽略，不提交其内容；
-任务结束时删除不再需要的临时文件。
-
-`out/` 保留给模型权重、配套文件及用户明确保留的重要产物，不用于临时实验。
+- Keep a single authoritative source for each stable rule or contract; verify all documentation links and code symbols remain valid as code evolves.
+- Use portable paths in shared configs, docs, and tests—never hardcode personal home directories or machine-specific paths.
+- Place temporary scratch files under `.agent-tmp/<task>/` (cleaned up on completion) and explicit retained outputs under `out/`.

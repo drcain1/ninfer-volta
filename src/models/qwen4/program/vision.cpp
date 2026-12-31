@@ -1,74 +1,151 @@
-#include "models/qwen4/program/internal.h"
-#include "core/transfer.h"
+#include "qwen4/program/vision.h"
+
+#include "common/qwen/vision/executor.h"
+#include "common/qwen/vision/media_cache.h"
+#include "common/step_meta.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/error.h"
+#include "ninfer/hash.h"
+#include "ninfer/ops/indexing.h"
 
 #include <algorithm>
+#include <array>
+#include <mutex>
+#include <stdexcept>
+#include <unordered_map>
 
-namespace ninfer::models::qwen4::detail {
+namespace ninfer::models::qwen4 {
 
-std::optional<models::vision::EmbeddingView>
-RankProgramImpl::visual_view(const vision::WindowPlan& plan, std::uint32_t begin,
-                             std::uint32_t tokens, const TensorRegion& region, MemorySpan host) {
-    return vision::prepare_embedding_view(*resources.vision, plan, begin, tokens,
-                                          device_tensor(region), host, cuda);
+std::shared_ptr<model::MultimodalPreprocessor>
+make_qwen4_multimodal_preprocessor(const Qwen4Config& cfg, const Qwen4ContextLayout& layout,
+                                   std::shared_ptr<const text::Tokenizer> tokenizer,
+                                   VisionItemStore store, std::size_t media_cache_bytes,
+                                   std::uint32_t max_vision_unit_tokens,
+                                   const vision::VisionOutputPool* pool) {
+    return std::make_shared<qwen::vision::VisionPreprocessor>(
+        cfg.vision.value(), cfg.vision_preprocessor, layout.compiled.block_tokens,
+        std::move(tokenizer), std::move(store), media_cache_bytes, max_vision_unit_tokens,
+        "qwen4.vis.unit.v1", pool);
 }
 
-std::optional<models::vision::EmbeddingView>
-RankProgramImpl::prepare_vision(const std::optional<qwen::VisionWork>& work, std::uint32_t begin,
-                                std::uint32_t tokens) {
-    if (!work) return {};
-    if (!resources.vision || !parameters.vision)
-        throw std::logic_error("Vision work has no prepared resources");
-    auto& window = *resources.vision;
-    if (window.begin(work->window)) {
-        if (!work->input) throw std::logic_error("Vision production has no input batch");
-        const auto rank   = parameters.profile->local.rank;
-        const auto& batch = work->input->batches.at(rank);
-        std::size_t bytes = 0;
-        if (batch.features) {
-            const auto output =
-                std::find_if(work->window.plan->outputs.begin(), work->window.plan->outputs.end(),
-                             [&](const auto& b) { return b.rank == rank; });
-            if (output == work->window.plan->outputs.end())
-                throw std::logic_error("Vision rank batch has no output block");
-            auto destination = window.output(output->feature_begin, batch.features);
-            qwen::VisionContext encoder(cuda, *parameters.profile->config.vision,
-                                        *parameters.vision);
-            bytes =
-                encoder.encode(batch, destination, resources.workspace_storage(), window.staging());
-        }
-        if (parallel) {
-            // PLE reduction uses the producer stream on this same group. Vision encoding can
-            // overlap it, but its broadcast must follow the reduction on every rank.
-            ple_driver.wait_for_lookup(cuda.stream());
-            for (const auto& block : work->window.plan->outputs) {
-                auto destination = window.output(block.feature_begin, block.token_positions.size());
-                parallel->broadcast(destination, block.rank, cuda);
+void VisionEmbeddings::inject(Tensor& embedding, const ExecutionView& exec) const {
+    if (features.data) ops::scatter(features, columns, embedding, exec);
+}
+
+Qwen4VisionRunner::Qwen4VisionRunner(const Qwen4Config& cfg, const Qwen4Weights& weights,
+                                     VisionItemStore store, const model::RankIdentity& rank,
+                                     vision::VisionOutputPool* pool, qwen::vision::VisionStagingRing* ring,
+                                     comm::CollectiveGroup* tp,
+                                     comm::CollectiveGroup* pcp)
+    : hidden_(static_cast<std::int32_t>(cfg.text.hidden_size)),
+      receives_history_(rank.pp.rank != 0), store_(std::move(store)),
+      pool_(pool), ring_(ring), tp_(rank.pcp.rank == 0 ? tp : nullptr), pcp_(pcp) {
+    if (receives_history_) return;
+    if ((rank.tp.size > 1 && !tp) || (rank.pcp.size > 1 && !pcp_))
+        throw std::invalid_argument("Missing Qwen4 vision broadcast group");
+    if (rank.tp.rank == 0 && rank.pcp.rank == 0) {
+        if (!ring_ || !pool_ || pool_->bytes_per_feature() != cfg.text.hidden_size * sizeof(std::uint16_t) ||
+            !weights.vision || !cfg.vision)
+            throw std::invalid_argument("Missing vision encoder weights, staging ring or output pool");
+        encoder_.emplace(*cfg.vision, *weights.vision);
+    }
+}
+
+std::size_t Qwen4VisionRunner::workspace_bytes(std::uint32_t max_unit_features,
+                                               std::uint32_t max_tokens) const {
+    return workspace_bytes(hidden_, encoder_ ? &*encoder_ : nullptr, max_unit_features, max_tokens);
+}
+
+std::size_t Qwen4VisionRunner::workspace_bytes(std::int32_t hidden_,
+                                               const qwen::vision::QwenVisionEncoder* encoder_,
+                                               std::uint32_t max_unit_features,
+                                               std::uint32_t max_tokens) {
+    SizingArena ws;
+    const auto n = static_cast<std::int32_t>(max_tokens);
+    (void)ws.alloc_tensor(DType::BF16, {hidden_, n});
+    (void)ws.alloc_tensor(DType::I32, {2, n});
+    if (encoder_) {
+        auto scope = ws.scope();
+        (void)ws.alloc_tensor(DType::BF16, {hidden_, static_cast<std::int32_t>(max_unit_features)});
+        (void)ws.alloc_bytes(encoder_->workspace_bytes(max_unit_features));
+    }
+    (void)ws.alloc_tensor(DType::BF16, {hidden_, n});
+    return ws.peak_bytes();
+}
+
+Qwen4VisionChunk Qwen4VisionRunner::prepare(std::span<const model::SequenceStepWork> rows,
+                                            MemorySpan column_staging, WorkspaceArena& ws,
+                                            const ExecutionView& exec) {
+    std::vector<qwen::vision::VisionSlice> slices;
+    std::vector<std::int32_t> main_cols, hist_cols;
+    std::int32_t base = 0, history_base = 0;
+    for (const auto& row : rows) {
+        const auto n    = static_cast<std::uint32_t>(row.input_tokens.size());
+        const auto skip = static_cast<std::uint32_t>(row.token_offset == 0 && n > 0);
+        for (const auto& sl : row.multimodal_slices) {
+            const auto begin = std::max(sl.token_position, row.token_offset);
+            const auto end   = std::min(sl.token_position + sl.token_count, row.token_offset + n);
+            if (begin >= end) continue;
+            slices.push_back({&sl, begin - sl.token_position, end - begin, begin == 0 ? 1U : 0U});
+            for (auto j = begin - row.token_offset; j < end - row.token_offset; ++j) {
+                main_cols.push_back(base + j);
+                if (j >= skip) hist_cols.push_back(history_base + j - skip);
             }
         }
-        window.produced(bytes);
+        base += n;
+        history_base += n - skip;
     }
-    const auto& region = *resources.buffers().batch.visual_indices;
-    const auto host    = host_tensor(region);
-    return visual_view(*work->window.plan, begin, tokens, region,
-                       {host.data, host.bytes(), host.device, true});
-}
+    if (slices.empty()) return {};
+    const auto n  = static_cast<std::int32_t>(main_cols.size());
+    const auto nh = static_cast<std::int32_t>(hist_cols.size());
+    if (receives_history_) {
+        if (!nh) return {};
+        // Only history crosses PP. Rebuild its shifted columns from the replicated rows.
+        auto history = ws.alloc_tensor(DType::BF16, {hidden_, nh});
+        auto columns = ws.alloc_tensor(DType::I32, {nh});
+        auto indices = column_staging.subspan(0, columns.bytes());
+        std::copy(hist_cols.begin(), hist_cols.end(), reinterpret_cast<std::int32_t*>(indices.data));
+        copy_bytes_async(columns.memory_span(), indices, exec);
+        return {{}, {history, columns}};
+    }
+    auto features = ws.alloc_tensor(DType::BF16, {hidden_, n});
+    auto cols     = ws.alloc_tensor(DType::I32, {n + nh});
+    if (column_staging.bytes < cols.bytes()) {
+        throw std::logic_error("Vision column indices exceed planned capacity");
+    }
+    auto indices = column_staging.subspan(0, cols.bytes());
+    auto* ptr    = reinterpret_cast<std::int32_t*>(indices.data);
+    std::copy(main_cols.begin(), main_cols.end(), ptr);
+    std::copy(hist_cols.begin(), hist_cols.end(), ptr + n);
 
-std::optional<std::uint64_t>
-RankProgramImpl::collect_vision_timing(const ResidentBinding& binding) {
-    if (!resources.vision) return {};
-    auto& window       = *resources.vision;
-    const auto* active = window.current();
-    if (!active || active->owner.sequence != binding.member.sequence ||
-        active->owner.residency != binding.member.residency)
-        return {};
-    return window.take_timing();
+    if (encoder_) {
+        qwen::vision::encode_slices(slices, features, store_, *encoder_, *pool_, *ring_, ws, exec);
+    }
+    copy_bytes_async(cols.memory_span(), indices, exec);
+    for (auto* group : {tp_, pcp_}) {
+        if (group)
+            group->enqueue({comm::Collective::Broadcast, features.dtype,
+                            static_cast<std::size_t>(features.numel()), comm::Reduction::Sum, 0},
+                           features.const_memory_span(), features.memory_span(), &exec);
+    }
+    Qwen4VisionChunk out;
+    out.main = {features, cols.slice(0, 0, n)};
+    if (nh == 0) return out;
+    out.history = {features, cols.slice(0, n, nh)};
+    if (nh != n) {
+        // A prompt can start directly with a pad. That first embedding has no causal pair.
+        out.history.features = ws.alloc_tensor(DType::BF16, {hidden_, nh});
+        int src = 0, dst = 0;
+        for (const auto& slice : slices) {
+            const auto len = static_cast<int>(slice.count - slice.skip);
+            if (len > 0)
+                copy_bytes_async(out.history.features.slice(1, dst, len).memory_span(),
+                                 features.slice(1, src + slice.skip, len).const_memory_span(),
+                                 exec);
+            src += slice.count;
+            dst += len;
+        }
+    }
+    return out;
 }
-
-void RankProgramImpl::retire_vision(ResidentBinding& binding) noexcept {
-    if (!resources.vision) return;
-    const auto* active = resources.vision->current();
-    if (active && active->owner.residency == binding.member.residency)
-        resources.vision->release(active->id);
-}
-
-} // namespace ninfer::models::qwen4::detail
+} // namespace ninfer::models::qwen4

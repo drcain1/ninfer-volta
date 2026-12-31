@@ -1,8 +1,9 @@
-#include "text/tokenizer.h"
+#include "ninfer/text/tokenizer.h"
 
-#include "text/unicode.h"
+#include "text_unicode.h"
 
-#include <nlohmann/json.hpp>
+#include "ninfer/json/json.h"
+#include "json_tree.h"
 
 #include <algorithm>
 #include <charconv>
@@ -21,7 +22,7 @@
 namespace ninfer::text {
 namespace {
 
-using Json    = nlohmann::json;
+using json::Val;
 namespace uni = ninfer::text::unicode_internal;
 
 constexpr std::int64_t kMaxTokenId = 1'000'000;
@@ -35,63 +36,90 @@ constexpr std::string_view kLetterDigit3Pattern =
 constexpr std::string_view kO200kSplitPattern =
     R"o200k([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)o200k";
 
-BpePipeline parse_pipeline(const Json& root, const Json& model) {
+BpePipeline parse_pipeline(Val root, Val model) {
     const auto require = [](bool valid, const char* field) {
         if (!valid) {
             throw std::invalid_argument(std::string("tokenizer.json ") + field +
                                         " is not supported by the tokenizer");
         }
     };
-    const auto type = [](const Json& value, const char* name) {
-        return value.is_object() && value.contains("type") && value["type"] == name;
+    const auto type = [](Val value, const char* name) {
+        return value.is_object() && value.contains("type") &&
+               value.find("type").try_string() == name;
+    };
+    const auto is_false_or_missing = [](Val object, std::string_view key, bool fallback) {
+        const auto value = object.find(key);
+        return value ? value.try_bool() == false : !fallback;
     };
     BpePipeline pipeline;
-    if (root.contains("normalizer") && !root["normalizer"].is_null()) {
-        require(type(root["normalizer"], "NFC"), "normalizer");
-        pipeline.normalize_nfc = true;
+    if (root.contains("normalizer") && !root.at("normalizer").is_null()) {
+        const auto normalizer  = root.at("normalizer");
+        const auto stages      = normalizer.find("normalizers");
+        pipeline.normalize_nfc = type(normalizer, "NFC");
+        require(pipeline.normalize_nfc ||
+                    (type(normalizer, "Sequence") && stages.is_array() && stages.empty()),
+                "normalizer");
     }
     require(root.contains("pre_tokenizer"), "pre_tokenizer");
     {
-        const auto& pre = root["pre_tokenizer"];
+        const auto& pre = root.at("pre_tokenizer");
         require(type(pre, "Sequence") && pre.contains("pretokenizers") &&
-                    pre["pretokenizers"].is_array() && pre["pretokenizers"].size() == 2,
+                    pre.at("pretokenizers").is_array() && pre.at("pretokenizers").size() >= 2,
                 "pre_tokenizer");
-        const auto& split = pre["pretokenizers"][0];
-        const auto& bytes = pre["pretokenizers"][1];
-        require(type(split, "Split") && split.contains("pattern") && split["pattern"].is_object() &&
-                    split.value("behavior", std::string{}) == "Isolated" &&
-                    split.value("invert", Json(false)) == false,
-                "pre_tokenizer.Split");
-        const auto pattern = split["pattern"].value("Regex", std::string{});
-        require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
-                    pattern == kO200kSplitPattern,
-                "pre_tokenizer.Split.pattern");
-        if (pattern == kQwenSplitPattern) {
-            pipeline.split = BpeSplit::LetterMarkDigit1;
-        } else if (pattern == kLetterDigit3Pattern) {
-            pipeline.split = BpeSplit::LetterDigit3;
-        } else {
-            pipeline.split = BpeSplit::O200k;
-        }
-        require(type(bytes, "ByteLevel") && bytes.value("add_prefix_space", Json(true)) == false &&
-                    bytes.value("use_regex", Json(true)) == false,
+        const auto& stages = pre.at("pretokenizers");
+        const auto& bytes  = stages.at(stages.size() - 1);
+        require(type(bytes, "ByteLevel") && is_false_or_missing(bytes, "add_prefix_space", true) &&
+                    is_false_or_missing(bytes, "use_regex", true),
                 "pre_tokenizer.ByteLevel");
+        if (stages.size() == 2) {
+            const auto& split = stages.at(0);
+            require(type(split, "Split") && split.contains("pattern") &&
+                        split.at("pattern").is_object() &&
+                        split.find("behavior").try_string().value_or("") == "Isolated" &&
+                        is_false_or_missing(split, "invert", false),
+                    "pre_tokenizer.Split");
+            const auto pattern = split.at("pattern").find("Regex").try_string().value_or("");
+            require(pattern == kQwenSplitPattern || pattern == kLetterDigit3Pattern ||
+                        pattern == kO200kSplitPattern,
+                    "pre_tokenizer.Split.pattern");
+            if (pattern == kQwenSplitPattern) {
+                pipeline.split = BpeSplit::LetterMarkDigit1;
+            } else if (pattern == kLetterDigit3Pattern) {
+                pipeline.split = BpeSplit::LetterDigit3;
+            } else {
+                pipeline.split = BpeSplit::O200k;
+            }
+        } else {
+            for (std::size_t si = 0; si + 1 < stages.size(); ++si) {
+                const auto& st = stages.at(si);
+                require(type(st, "Split") && st.contains("pattern") &&
+                            st.at("pattern").is_object() &&
+                            st.find("behavior").try_string().value_or("") == "Isolated" &&
+                            is_false_or_missing(st, "invert", false),
+                        "pre_tokenizer.Split");
+                require(st.at("pattern").find("Regex").try_string().has_value(),
+                        "pre_tokenizer.Split.pattern");
+            }
+            pipeline.split = BpeSplit::DeepSeek;
+        }
     }
-    require(root.contains("decoder") && type(root["decoder"], "ByteLevel"), "decoder");
-    if (root.contains("post_processor") && !root["post_processor"].is_null()) {
-        require(type(root["post_processor"], "ByteLevel"), "post_processor");
+    require(root.contains("decoder") && type(root.at("decoder"), "ByteLevel"), "decoder");
+    if (root.contains("post_processor") && !root.at("post_processor").is_null()) {
+        require(type(root.at("post_processor"), "ByteLevel"), "post_processor");
     }
-    if (model.contains("dropout") && !model["dropout"].is_null()) {
-        require(model["dropout"].is_number() && model["dropout"] == 0, "model.dropout");
+    if (model.contains("dropout") && !model.at("dropout").is_null()) {
+        require(model.at("dropout").try_f64() == 0.0, "model.dropout");
     }
     for (const char* field : {"continuing_subword_prefix", "end_of_word_suffix"}) {
-        require(!model.contains(field) || model[field].is_null() || model[field] == "", field);
+        require(!model.contains(field) || model.at(field).is_null() ||
+                    model.find(field).try_string() == "",
+                field);
     }
-    require(!model.contains("ignore_merges") || model["ignore_merges"].is_boolean(),
+    require(!model.contains("ignore_merges") || model.at("ignore_merges").is_bool(),
             "model.ignore_merges");
-    pipeline.ignore_merges = model.value("ignore_merges", false);
-    require(!model.contains("unk_token") || model["unk_token"].is_null(), "model.unk_token");
-    require(model.value("byte_fallback", Json(false)) == false, "model.byte_fallback");
+    pipeline.ignore_merges = model.find("ignore_merges").try_bool().value_or(false);
+    require(!model.contains("unk_token") || model.at("unk_token").is_null(), "model.unk_token");
+    require(is_false_or_missing(model, "byte_fallback", false), "model.byte_fallback");
     return pipeline;
 }
 
@@ -101,20 +129,23 @@ struct VocabMetadata {
     std::unordered_set<int> occupied_ids;
 };
 
-Json read_json_asset(std::string_view contents, std::string_view label) {
+json::Doc read_json_asset(std::string_view contents, std::string_view label) {
     try {
-        return Json::parse(contents);
-    } catch (const nlohmann::json::exception& ex) {
+        auto doc = json::Doc::parse(detail::without_utf8_bom(contents));
+        if (detail::has_duplicate_members(doc.root()))
+            return json::Doc::parse(detail::unique_members(doc.root()));
+        return doc;
+    } catch (const json::JsonError& ex) {
         throw std::invalid_argument("malformed " + std::string(label) + ": " + ex.what());
     }
 }
 
-const Json& require_object_field(const Json& object, const char* field, std::string_view label) {
+Val require_object_field(Val object, const char* field, std::string_view label) {
     if (!object.is_object() || !object.contains(field)) {
         throw std::invalid_argument("missing field " + std::string(field) + " in " +
                                     std::string(label));
     }
-    const Json& value = object.at(field);
+    Val value = object.at(field);
     if (!value.is_object()) {
         throw std::invalid_argument("field " + std::string(field) + " must be object in " +
                                     std::string(label));
@@ -122,12 +153,12 @@ const Json& require_object_field(const Json& object, const char* field, std::str
     return value;
 }
 
-const Json& require_array_field(const Json& object, const char* field, std::string_view label) {
+Val require_array_field(Val object, const char* field, std::string_view label) {
     if (!object.is_object() || !object.contains(field)) {
         throw std::invalid_argument("missing field " + std::string(field) + " in " +
                                     std::string(label));
     }
-    const Json& value = object.at(field);
+    Val value = object.at(field);
     if (!value.is_array()) {
         throw std::invalid_argument("field " + std::string(field) + " must be array in " +
                                     std::string(label));
@@ -135,13 +166,13 @@ const Json& require_array_field(const Json& object, const char* field, std::stri
     return value;
 }
 
-int parse_token_id(const Json& value, const char* field, std::string_view label) {
-    if (!value.is_number_integer()) {
+int parse_token_id(Val value, const char* field, std::string_view label) {
+    if (!value.is_int()) {
         throw std::invalid_argument("field " + std::string(field) + " must be integer in " +
                                     std::string(label));
     }
-    if (value.is_number_unsigned()) {
-        const std::uint64_t id = value.get<std::uint64_t>();
+    if (value.is_uint()) {
+        const std::uint64_t id = value.as_u64();
         if (id > static_cast<std::uint64_t>(kMaxTokenId)) {
             throw std::invalid_argument("field " + std::string(field) + " id is out of range in " +
                                         std::string(label));
@@ -149,7 +180,7 @@ int parse_token_id(const Json& value, const char* field, std::string_view label)
         return static_cast<int>(id);
     }
 
-    const std::int64_t id = value.get<std::int64_t>();
+    const std::int64_t id = value.as_i64();
     if (id < 0) {
         throw std::invalid_argument("field " + std::string(field) + " has negative id in " +
                                     std::string(label));
@@ -161,36 +192,36 @@ int parse_token_id(const Json& value, const char* field, std::string_view label)
     return static_cast<int>(id);
 }
 
-std::string require_string_field(const Json& object, const char* field, std::string_view label) {
+std::string require_string_field(Val object, const char* field, std::string_view label) {
     if (!object.is_object() || !object.contains(field) || !object.at(field).is_string()) {
         throw std::invalid_argument("field " + std::string(field) + " must be string in " +
                                     std::string(label));
     }
-    return object.at(field).get<std::string>();
+    return std::string(object.at(field).as_string());
 }
 
-bool require_bool_field(const Json& object, const char* field, std::string_view label) {
-    if (!object.is_object() || !object.contains(field) || !object.at(field).is_boolean()) {
+bool require_bool_field(Val object, const char* field, std::string_view label) {
+    if (!object.is_object() || !object.contains(field) || !object.at(field).is_bool()) {
         throw std::invalid_argument("field " + std::string(field) + " must be boolean in " +
                                     std::string(label));
     }
-    return object.at(field).get<bool>();
+    return object.at(field).as_bool();
 }
 
-VocabMetadata load_vocab(const Json& model, std::string_view label) {
+VocabMetadata load_vocab(Val model, std::string_view label) {
     if (!model.contains("type") || !model.at("type").is_string() ||
-        model.at("type").get<std::string>() != "BPE") {
+        model.at("type").as_string() != "BPE") {
         throw std::invalid_argument("field model.type must be BPE in " + std::string(label));
     }
-    const Json& vocab = require_object_field(model, "vocab", label);
+    Val vocab = require_object_field(model, "vocab", label);
     if (vocab.empty()) {
         throw std::invalid_argument("field model.vocab must not be empty in " + std::string(label));
     }
 
     int max_id = -1;
     VocabMetadata metadata;
-    for (const auto& item : vocab.items()) {
-        const int id = parse_token_id(item.value(), "model.vocab", label);
+    for (const auto& [piece, value] : vocab.object()) {
+        const int id = parse_token_id(value, "model.vocab", label);
         if (!metadata.occupied_ids.insert(id).second) {
             throw std::invalid_argument("field model.vocab has duplicate id in " +
                                         std::string(label));
@@ -199,15 +230,15 @@ VocabMetadata load_vocab(const Json& model, std::string_view label) {
     }
 
     metadata.id_to_token.resize(static_cast<std::size_t>(max_id + 1));
-    for (const auto& item : vocab.items()) {
-        const int id = parse_token_id(item.value(), "model.vocab", label);
-        metadata.id_to_token.at(static_cast<std::size_t>(id)) = item.key();
-        metadata.token_to_id.emplace(item.key(), id);
+    for (const auto& [piece, value] : vocab.object()) {
+        const int id = parse_token_id(value, "model.vocab", label);
+        metadata.id_to_token.at(static_cast<std::size_t>(id)) = piece;
+        metadata.token_to_id.emplace(piece, id);
     }
     return metadata;
 }
 
-AddedToken parse_added_token(const Json& item, std::string_view label) {
+AddedToken parse_added_token(Val item, std::string_view label) {
     if (!item.is_object()) {
         throw std::invalid_argument("field added_tokens item must be object in " +
                                     std::string(label));
@@ -226,7 +257,7 @@ AddedToken parse_added_token(const Json& item, std::string_view label) {
     return token;
 }
 
-AddedToken parse_added_token_decoder_entry(int id, const Json& item, std::string_view label) {
+AddedToken parse_added_token_decoder_entry(int id, Val item, std::string_view label) {
     if (!item.is_object()) {
         throw std::invalid_argument("field added_tokens_decoder item must be object in " +
                                     std::string(label));
@@ -242,15 +273,16 @@ AddedToken parse_added_token_decoder_entry(int id, const Json& item, std::string
     return token;
 }
 
-void validate_supported_added_token(const AddedToken& token, std::string_view label) {
+void validate_supported_added_token(const AddedToken& token, std::string_view label, bool nfc) {
     if (token.content.empty()) {
         throw std::invalid_argument("added token content must not be empty in " +
                                     std::string(label));
     }
-    if (token.single_word || token.lstrip || token.rstrip || token.normalized) {
-        throw std::invalid_argument("Tokenizer only supports added tokens with single_word=false, "
-                                    "lstrip=false, rstrip=false, and normalized=false in " +
-                                    std::string(label));
+    if (token.single_word || token.lstrip || token.rstrip || (token.normalized && nfc)) {
+        throw std::invalid_argument(
+            "added tokens require single_word=false, lstrip=false, rstrip=false, and "
+            "normalized=false when NFC is enabled in " +
+            std::string(label));
     }
 }
 
@@ -271,46 +303,52 @@ int parse_added_token_decoder_id(std::string_view key, std::string_view label) {
     return static_cast<int>(parsed);
 }
 
-std::vector<AddedToken>
-load_added_tokens(const Json& root, std::string_view label, std::vector<std::string>& id_to_token,
-                  const std::unordered_set<int>& occupied_vocab_ids,
-                  const std::unordered_map<std::string, int>& occupied_vocab_tokens) {
-    const Json& added = require_array_field(root, "added_tokens", label);
+// A token can be registered as a control in either resource while retaining its
+// original vocabulary entry. Both directions of the mapping must agree.
+void bind_added_token(const AddedToken& token, const VocabMetadata& vocab,
+                      std::vector<std::string>& id_to_token, std::string_view label) {
+    const auto base = vocab.token_to_id.find(token.content);
+    if (base != vocab.token_to_id.end()) {
+        if (base->second == token.id) return;
+        throw std::invalid_argument("conflicting added-token content in " + std::string(label));
+    }
+    if (vocab.occupied_ids.contains(token.id))
+        throw std::invalid_argument("conflicting added-token id in " + std::string(label));
+    const auto index = static_cast<std::size_t>(token.id);
+    if (index >= id_to_token.size()) id_to_token.resize(index + 1);
+    id_to_token[index] = token.content;
+}
+
+std::vector<AddedToken> load_added_tokens(Val root, std::string_view label,
+                                          std::vector<std::string>& id_to_token,
+                                          const VocabMetadata& vocab, bool nfc) {
+    Val added = require_array_field(root, "added_tokens", label);
     std::vector<AddedToken> tokens;
     tokens.reserve(added.size());
     std::unordered_set<int> seen_added_ids;
     std::unordered_map<std::string, int> seen_added_contents;
-    for (const Json& item : added) {
+    for (auto item : added.array()) {
         AddedToken token = parse_added_token(item, label);
-        validate_supported_added_token(token, label);
-        const auto index = static_cast<std::size_t>(token.id);
-        if (occupied_vocab_ids.contains(token.id)) {
-            throw std::invalid_argument("field added_tokens overlaps existing id in " +
-                                        std::string(label));
-        }
+        validate_supported_added_token(token, label, nfc);
         if (!seen_added_ids.insert(token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate id in " +
                                         std::string(label));
         }
-        if (occupied_vocab_tokens.contains(token.content) ||
-            !seen_added_contents.emplace(token.content, token.id).second) {
+        if (!seen_added_contents.emplace(token.content, token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate content mapping in " +
                                         std::string(label));
         }
-        if (index >= id_to_token.size()) { id_to_token.resize(index + 1); }
-        id_to_token.at(static_cast<std::size_t>(token.id)) = token.content;
+        bind_added_token(token, vocab, id_to_token, label);
         tokens.push_back(std::move(token));
     }
     return tokens;
 }
 
-void merge_added_tokens_decoder(const Json& root, std::string_view label,
-                                std::vector<std::string>& id_to_token,
-                                const std::unordered_set<int>& occupied_vocab_ids,
-                                const std::unordered_map<std::string, int>& occupied_vocab_tokens,
-                                std::vector<AddedToken>& tokens) {
+void merge_added_tokens_decoder(Val root, std::string_view label,
+                                std::vector<std::string>& id_to_token, const VocabMetadata& vocab,
+                                std::vector<AddedToken>& tokens, bool nfc) {
     if (!root.contains("added_tokens_decoder")) return;
-    const Json& decoder = require_object_field(root, "added_tokens_decoder", label);
+    Val decoder = require_object_field(root, "added_tokens_decoder", label);
     std::unordered_map<int, std::size_t> token_by_id;
     std::unordered_map<std::string, int> token_by_content;
     std::unordered_set<int> decoder_ids;
@@ -321,14 +359,14 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
         token_by_content.emplace(tokens[index].content, tokens[index].id);
     }
 
-    for (const auto& item : decoder.items()) {
-        const int id = parse_added_token_decoder_id(item.key(), label);
+    for (const auto& [key, value] : decoder.object()) {
+        const int id = parse_added_token_decoder_id(key, label);
         if (!decoder_ids.insert(id).second) {
             throw std::invalid_argument("added_tokens_decoder has duplicate id mapping in " +
                                         std::string(label));
         }
-        AddedToken token = parse_added_token_decoder_entry(id, item.value(), label);
-        validate_supported_added_token(token, label);
+        AddedToken token = parse_added_token_decoder_entry(id, value, label);
+        validate_supported_added_token(token, label, nfc);
 
         const auto existing_id = token_by_id.find(id);
         if (existing_id != token_by_id.end()) {
@@ -339,22 +377,12 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
             }
             continue;
         }
-        if (occupied_vocab_ids.contains(id)) {
-            throw std::invalid_argument("added_tokens_decoder overlaps vocabulary id " +
-                                        std::to_string(id));
-        }
-        if (token_by_content.contains(token.content) ||
-            occupied_vocab_tokens.contains(token.content)) {
+        if (token_by_content.contains(token.content)) {
             throw std::invalid_argument("conflicting added-token content mapping for " +
                                         token.content);
         }
 
-        const auto index = static_cast<std::size_t>(id);
-        if (index >= id_to_token.size()) { id_to_token.resize(index + 1); }
-        if (!id_to_token[index].empty()) {
-            throw std::invalid_argument("duplicate tokenizer mapping for id " + std::to_string(id));
-        }
-        id_to_token[index] = token.content;
+        bind_added_token(token, vocab, id_to_token, label);
         token_by_id.emplace(id, tokens.size());
         token_by_content.emplace(token.content, id);
         tokens.push_back(std::move(token));
@@ -368,9 +396,9 @@ std::uint64_t merge_pair_key(int left, int right) noexcept {
            static_cast<std::uint32_t>(right);
 }
 
-BpeMergeTable load_bpe_merge_rules(const Json& model, std::string_view label,
+BpeMergeTable load_bpe_merge_rules(Val model, std::string_view label,
                                    const std::unordered_map<std::string, int>& token_to_id) {
-    const Json& merges = require_array_field(model, "merges", label);
+    Val merges = require_array_field(model, "merges", label);
     BpeMergeTable rules;
     rules.reset(merges.size());
     // Rank order matters here and is not incidental: linear probing lets the first claimant keep
@@ -378,14 +406,15 @@ BpeMergeTable load_bpe_merge_rules(const Json& model, std::string_view label,
     // order hands the frequent rules their home slot. Filling the table out of an unordered
     // container instead is measurably slower.
     int rank = 0;
-    for (const Json& item : merges) {
+    for (auto item : merges.array()) {
         std::string left;
         std::string right;
-        if (item.is_array() && item.size() == 2 && item[0].is_string() && item[1].is_string()) {
-            left  = item[0].get<std::string>();
-            right = item[1].get<std::string>();
+        if (item.is_array() && item.size() == 2 && item.at(0).is_string() &&
+            item.at(1).is_string()) {
+            left  = item.at(0).as_string();
+            right = item.at(1).as_string();
         } else if (item.is_string()) {
-            const std::string pair  = item.get<std::string>();
+            const auto pair         = item.as_string();
             const std::size_t space = pair.find(' ');
             if (space == std::string::npos || space == 0 || space + 1 >= pair.size() ||
                 pair.find(' ', space + 1) != std::string::npos) {
@@ -721,6 +750,43 @@ std::size_t word_end_o200k(std::string_view text, std::size_t begin) {
     return after_first;
 }
 
+bool is_cjk_or_kana(std::int32_t cp) noexcept {
+    return (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3040 && cp <= 0x30FF) ||
+           (cp >= 0x3400 && cp <= 0x4DBF);
+}
+
+std::size_t word_end_deepseek(std::string_view text, std::size_t begin) {
+    const auto first = uni::utf8_codepoint_at(text, begin, "DeepSeek pre-tokenizer");
+    if (uni::is_number(first.value)) {
+        std::size_t end   = begin + first.length;
+        std::size_t count = 1;
+        while (end < text.size() && count < 3) {
+            const auto next = uni::utf8_codepoint_at(text, end, "DeepSeek pre-tokenizer");
+            if (!uni::is_number(next.value)) break;
+            end += next.length;
+            ++count;
+        }
+        return end;
+    }
+    if (is_cjk_or_kana(first.value)) {
+        std::size_t end = begin + first.length;
+        while (end < text.size()) {
+            const auto next = uni::utf8_codepoint_at(text, end, "DeepSeek pre-tokenizer");
+            if (!is_cjk_or_kana(next.value)) break;
+            end += next.length;
+        }
+        return end;
+    }
+    const std::size_t end = word_end<BpeSplit::LetterDigit3>(text, begin);
+    std::size_t pos       = begin + first.length;
+    while (pos < end) {
+        const auto cp = uni::utf8_codepoint_at(text, pos, "DeepSeek pre-tokenizer");
+        if (uni::is_number(cp.value) || is_cjk_or_kana(cp.value)) return pos;
+        pos += cp.length;
+    }
+    return end;
+}
+
 std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t begin) {
     switch (split) {
     case BpeSplit::LetterMarkDigit1:
@@ -729,6 +795,8 @@ std::size_t next_word_end(BpeSplit split, std::string_view text, std::size_t beg
         return word_end<BpeSplit::LetterDigit3>(text, begin);
     case BpeSplit::O200k:
         return word_end_o200k(text, begin);
+    case BpeSplit::DeepSeek:
+        return word_end_deepseek(text, begin);
     }
     return begin + 1;
 }
@@ -892,6 +960,30 @@ struct IndexedByteBoundary {
     std::size_t index  = 0;
 };
 
+std::vector<IndexedByteBoundary> index_boundaries(std::string_view text,
+                                                  std::span<const std::size_t> byte_boundaries,
+                                                  std::span<const ByteSpan> literal_spans) {
+    std::size_t previous_end = 0;
+    for (const auto span : literal_spans) {
+        if (span.begin < previous_end || span.begin >= span.end || span.end > text.size())
+            throw std::invalid_argument(
+                "Tokenizer literal spans must be ordered disjoint input ranges");
+        previous_end = span.end;
+    }
+    std::vector<IndexedByteBoundary> boundaries;
+    boundaries.reserve(byte_boundaries.size());
+    for (std::size_t index = 0; index < byte_boundaries.size(); ++index) {
+        if (byte_boundaries[index] > text.size()) {
+            throw std::out_of_range("Tokenizer byte boundary exceeds input text");
+        }
+        boundaries.push_back(IndexedByteBoundary{.offset = byte_boundaries[index], .index = index});
+    }
+    std::stable_sort(
+        boundaries.begin(), boundaries.end(),
+        [](IndexedByteBoundary lhs, IndexedByteBoundary rhs) { return lhs.offset < rhs.offset; });
+    return boundaries;
+}
+
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
                           const BpePipeline& pipeline, const TokenBytesMap& whole_tokens,
@@ -1006,25 +1098,25 @@ Tokenizer::Tokenizer(TokenizerResources resources) try {
     }
     constexpr std::string_view tokenizer_label        = "tokenizer.json";
     constexpr std::string_view tokenizer_config_label = "tokenizer_config.json";
-    const Json root = read_json_asset(resources.tokenizer_json, tokenizer_label);
-    const Json tokenizer_config =
-        read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
+    const auto tokenizer = read_json_asset(resources.tokenizer_json, tokenizer_label);
+    const auto config    = read_json_asset(resources.tokenizer_config_json, tokenizer_config_label);
+    const auto root      = tokenizer.root();
+    const auto tokenizer_config = config.root();
     if (!tokenizer_config.is_object())
         throw std::invalid_argument("tokenizer_config.json must contain a JSON object");
-    const Json& model = require_object_field(root, "model", tokenizer_label);
-    pipeline_         = parse_pipeline(root, model);
+    Val model = require_object_field(root, "model", tokenizer_label);
+    pipeline_ = parse_pipeline(root, model);
 
     VocabMetadata vocab_metadata = load_vocab(model, tokenizer_label);
     decoded_token_bytes_         = std::move(vocab_metadata.id_to_token);
     valid_token_ids_.resize(decoded_token_bytes_.size());
     for (const int id : vocab_metadata.occupied_ids) {
-        valid_token_ids_.at(static_cast<std::size_t>(id)) = true;
+        valid_token_ids_.set(static_cast<std::size_t>(id));
     }
-    added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
-                                      vocab_metadata.occupied_ids, vocab_metadata.token_to_id);
+    added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_, vocab_metadata,
+                                      pipeline_.normalize_nfc);
     merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_metadata.token_to_id,
-                               added_tokens_);
+                               vocab_metadata, added_tokens_, pipeline_.normalize_nfc);
     if (!resources.visible_added_tokens.empty()) {
         for (auto& token : added_tokens_) {
             if (std::ranges::find(resources.visible_added_tokens, token.content) !=
@@ -1045,13 +1137,13 @@ Tokenizer::Tokenizer(TokenizerResources resources) try {
     if (valid_token_ids_.size() < decoded_token_bytes_.size()) {
         valid_token_ids_.resize(decoded_token_bytes_.size());
     }
-    std::vector<bool> added_token_ids(decoded_token_bytes_.size());
+    SmallBitSet<> added_token_ids(decoded_token_bytes_.size());
     special_token_ids_.resize(decoded_token_bytes_.size());
     for (const AddedToken& token : added_tokens_) {
         const auto index             = static_cast<std::size_t>(token.id);
-        valid_token_ids_.at(index)   = true;
-        added_token_ids.at(index)    = true;
-        special_token_ids_.at(index) = token.special;
+        valid_token_ids_.set(index);
+        added_token_ids.set(index);
+        special_token_ids_.set(index, token.special);
     }
     for (std::size_t index = 0; index < decoded_token_bytes_.size(); ++index) {
         if (valid_token_ids_[index] && !added_token_ids[index]) {
@@ -1066,7 +1158,7 @@ Tokenizer::Tokenizer(TokenizerResources resources) try {
         for (const int id : vocab_metadata.occupied_ids)
             whole_token_ids_.emplace(decoded_token_bytes_[static_cast<std::size_t>(id)], id);
     }
-} catch (const Json::exception& error) {
+} catch (const json::JsonError& error) {
 
     throw std::invalid_argument(std::string("invalid tokenizer resource: ") + error.what());
 }
@@ -1079,26 +1171,9 @@ std::vector<int> Tokenizer::encode(std::string_view text, EncodeOptions options)
 BoundaryEncodedText Tokenizer::encode_with_boundaries(
     std::string_view text, std::span<const std::size_t> byte_boundaries, EncodeOptions options,
     std::span<const text::ByteSpan> literal_spans) const {
-    std::size_t previous_end = 0;
-    for (const auto span : literal_spans) {
-        if (span.begin < previous_end || span.begin >= span.end || span.end > text.size())
-            throw std::invalid_argument(
-                "Tokenizer literal spans must be ordered disjoint input ranges");
-        previous_end = span.end;
-    }
+    const auto boundaries = index_boundaries(text, byte_boundaries, literal_spans);
     BoundaryEncodedText encoded;
     encoded.boundaries.resize(byte_boundaries.size());
-    std::vector<IndexedByteBoundary> boundaries;
-    boundaries.reserve(byte_boundaries.size());
-    for (std::size_t index = 0; index < byte_boundaries.size(); ++index) {
-        if (byte_boundaries[index] > text.size()) {
-            throw std::out_of_range("Tokenizer byte boundary exceeds input text");
-        }
-        boundaries.push_back(IndexedByteBoundary{.offset = byte_boundaries[index], .index = index});
-    }
-    std::stable_sort(
-        boundaries.begin(), boundaries.end(),
-        [](IndexedByteBoundary lhs, IndexedByteBoundary rhs) { return lhs.offset < rhs.offset; });
     if (options.max_tokens == 0) { return encoded; }
 
     BpeScratch scratch;
@@ -1171,6 +1246,69 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
     return encoded;
 }
 
+BoundaryEncodedText Tokenizer::encode_segmented_with_boundaries(
+    std::string_view text, std::span<const std::size_t> byte_boundaries,
+    std::span<const std::size_t> segment_boundaries, EncodeOptions options,
+    std::span<const ByteSpan> literal_spans) const {
+    if (segment_boundaries.empty())
+        return encode_with_boundaries(text, byte_boundaries, options, literal_spans);
+
+    const auto markers = index_boundaries(text, byte_boundaries, literal_spans);
+    std::vector<std::size_t> sorted;
+    if (!std::ranges::is_sorted(segment_boundaries)) {
+        sorted.assign(segment_boundaries.begin(), segment_boundaries.end());
+        std::ranges::sort(sorted);
+        segment_boundaries = sorted;
+    }
+    if (segment_boundaries.back() > text.size())
+        throw std::out_of_range("Tokenizer segment boundary exceeds input text");
+
+    BoundaryEncodedText result;
+    result.boundaries.resize(markers.size());
+    std::size_t begin = 0, request = 0, literal = 0;
+    std::vector<std::size_t> local_markers;
+    std::vector<ByteSpan> local_literals;
+    const auto append_segment = [&](std::size_t end) {
+        local_markers.clear();
+        local_literals.clear();
+        const auto first = request;
+        while (request < markers.size() && markers[request].offset <= end)
+            local_markers.push_back(markers[request++].offset - begin);
+        while (literal < literal_spans.size() && literal_spans[literal].end <= begin) ++literal;
+        for (auto i = literal; i < literal_spans.size() && literal_spans[i].begin < end; ++i) {
+            const auto span = literal_spans[i];
+            local_literals.push_back(
+                {std::max(begin, span.begin) - begin, std::min(end, span.end) - begin});
+        }
+
+        const auto base     = result.input_ids.size();
+        const bool ordinary = local_literals.size() == 1 && local_literals.front().begin == 0 &&
+                              local_literals.front().end == end - begin;
+        const auto segment = encode_with_boundaries(
+            text.substr(begin, end - begin), local_markers,
+            {.parse_added_tokens = options.parse_added_tokens && !ordinary,
+             .max_tokens         = options.max_tokens - base},
+            ordinary ? std::span<const ByteSpan>{} : std::span(local_literals));
+        result.input_ids.insert(result.input_ids.end(), segment.input_ids.begin(),
+                                segment.input_ids.end());
+        // A segment that exhausted the budget has no proven complete frontiers.
+        if (result.input_ids.size() == options.max_tokens) return false;
+        for (std::size_t i = 0; i < local_markers.size(); ++i) {
+            auto frontier = segment.boundaries[i];
+            if (frontier.exact_frontier) *frontier.exact_frontier += base;
+            frontier.stable_frontier += base;
+            result.boundaries[markers[first + i].index] = frontier;
+        }
+        begin = end;
+        return true;
+    };
+    for (const auto end : segment_boundaries) {
+        if (end != begin && end != text.size() && !append_segment(end)) return result;
+    }
+    (void)append_segment(text.size());
+    return result;
+}
+
 std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) const {
     std::string text;
     const std::size_t terminal_stop_index =
@@ -1182,7 +1320,7 @@ std::string Tokenizer::decode(std::span<const int> ids, DecodeOptions options) c
         if (i == terminal_stop_index) { continue; }
         text += decode_token_bytes(id, options.skip_special_tokens);
     }
-    (void)uni::utf8_codepoints(text, "Tokenizer::decode reconstructed output");
+    uni::validate_utf8(text, "Tokenizer::decode reconstructed output");
     return text;
 }
 
@@ -1193,7 +1331,7 @@ DecodedTokenView Tokenizer::decoded_token(int id) const {
     }
     const auto index = static_cast<std::size_t>(id);
     if (index >= decoded_token_bytes_.size() || index >= valid_token_ids_.size() ||
-        !valid_token_ids_.at(index)) {
+        !valid_token_ids_.test(index)) {
         throw std::out_of_range("Tokenizer::decode token id " + std::to_string(id) +
                                 " is outside loaded vocabulary");
     }
@@ -1217,9 +1355,99 @@ bool Tokenizer::is_valid_token(int id) const noexcept {
 }
 
 bool Tokenizer::has_exact_token_domain(std::size_t size) const noexcept {
-    return valid_token_ids_.size() == size &&
-           std::find(valid_token_ids_.begin(), valid_token_ids_.end(), false) ==
-               valid_token_ids_.end();
+    return valid_token_ids_.size() == size && valid_token_ids_.count() == size;
+}
+
+
+std::string Utf8IncrementalDecoder::feed_bytes(std::string_view raw) {
+    if (raw.empty()) return {};
+    pending_.append(raw);
+    std::string out;
+    out.reserve(pending_.size());
+
+    std::size_t i       = 0;
+    const std::size_t n = pending_.size();
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(pending_[i]);
+        if (b0 < 0x80U) {
+            out.push_back(static_cast<char>(b0));
+            ++i;
+            continue;
+        }
+        std::size_t expected = 0;
+        if ((b0 & 0xE0U) == 0xC0U) {
+            if (b0 < 0xC2U) {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                continue;
+            }
+            expected = 2;
+        } else if ((b0 & 0xF0U) == 0xE0U) {
+            expected = 3;
+        } else if ((b0 & 0xF8U) == 0xF0U) {
+            if (b0 > 0xF4U) {
+                out.append("\xEF\xBF\xBD");
+                ++i;
+                continue;
+            }
+            expected = 4;
+        } else {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+
+        const std::size_t avail = std::min(expected, n - i);
+        bool valid_prefix       = true;
+        for (std::size_t k = 1; k < avail; ++k) {
+            const unsigned char bk = static_cast<unsigned char>(pending_[i + k]);
+            if ((bk & 0xC0U) != 0x80U) {
+                valid_prefix = false;
+                break;
+            }
+            if (k == 1) {
+                if (expected == 3 && ((b0 == 0xE0U && bk < 0xA0U) || (b0 == 0xEDU && bk >= 0xA0U)))
+                    valid_prefix = false;
+                if (expected == 4 && ((b0 == 0xF0U && bk < 0x90U) || (b0 == 0xF4U && bk >= 0x90U)))
+                    valid_prefix = false;
+                if (!valid_prefix) break;
+            }
+        }
+        if (!valid_prefix) {
+            out.append("\xEF\xBF\xBD");
+            ++i;
+            continue;
+        }
+        if (avail < expected) break;
+        out.append(pending_, i, expected);
+        i += expected;
+    }
+
+    pending_.erase(0, i);
+    return out;
+}
+
+std::string Utf8IncrementalDecoder::feed_token(const Tokenizer& tokenizer, TokenId id,
+                                               bool skip_special_tokens) {
+    if (!tokenizer.is_valid_token(id)) return {};
+    return feed_bytes(tokenizer.decode_token_bytes(id, skip_special_tokens));
+}
+
+std::string Utf8IncrementalDecoder::feed_tokens(const Tokenizer& tokenizer,
+                                                std::span<const TokenId> ids,
+                                                bool skip_special_tokens) {
+    std::string out;
+    for (TokenId id : ids) {
+        if (!tokenizer.is_valid_token(id)) continue;
+        out.append(feed_bytes(tokenizer.decode_token_bytes(id, skip_special_tokens)));
+    }
+    return out;
+}
+
+std::string Utf8IncrementalDecoder::finish() {
+    if (pending_.empty()) return {};
+    pending_.clear();
+    return "\xEF\xBF\xBD";
 }
 
 } // namespace ninfer::text

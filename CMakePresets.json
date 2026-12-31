@@ -2,179 +2,175 @@
   "version": 6,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 28,
+    "minor": 25,
     "patch": 0
   },
   "configurePresets": [
     {
-      "name": "product",
-      "hidden": true,
+      "name": "cpu-only-debug",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "NINFER_BUILD_ENGINE": "ON",
-        "NINFER_BUILD_APPS": "ON",
-        "BUILD_TESTING": "OFF",
-        "NINFER_BUILD_BENCHMARKS": "OFF"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "NINFER_TARGET": "cpu-only",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "cpu-only-release",
+      "inherits": "cpu-only-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "cpu-only-asan",
+      "inherits": "cpu-only-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined"
+      }
+    },
+    {
+      "name": "cpu-only-tsan",
+      "inherits": "cpu-only-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+        "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer -Wno-tsan",
+        "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
+        "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
+      }
+    },
+    {
+      "name": "rtx5090-debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "NINFER_TARGET": "rtx5090",
+        "CMAKE_CUDA_ARCHITECTURES": "120a",
+        "NINFER_WARNINGS_AS_ERRORS": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     },
     {
       "name": "rtx5090-release",
-      "displayName": "RTX 5090 product binaries",
-      "inherits": "product",
+      "inherits": "rtx5090-debug",
       "cacheVariables": {
-        "NINFER_TARGET": "rtx5090"
+        "CMAKE_BUILD_TYPE": "Release"
       }
     },
     {
-      "name": "rtx5090-dev",
-      "displayName": "RTX 5090 products, tests and benchmarks",
-      "inherits": "rtx5090-release",
+      "name": "spark-debug",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
-        "BUILD_TESTING": "ON",
-        "NINFER_BUILD_BENCHMARKS": "ON"
+        "CMAKE_BUILD_TYPE": "Debug",
+        "NINFER_TARGET": "spark",
+        "CMAKE_CUDA_ARCHITECTURES": "121a",
+        "NINFER_WARNINGS_AS_ERRORS": "ON",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     },
     {
-      "name": "rtx5090-ops",
-      "displayName": "RTX 5090 Core, Artifact and Ops development",
-      "inherits": "rtx5090-dev",
+      "name": "spark-release",
+      "inherits": "spark-debug",
       "cacheVariables": {
-        "NINFER_BUILD_ENGINE": "OFF",
-        "NINFER_BUILD_APPS": "OFF"
-      }
-    },
-    {
-      "name": "dgx-spark-release",
-      "displayName": "DGX Spark product binaries",
-      "inherits": "product",
-      "cacheVariables": {
-        "NINFER_TARGET": "dgx_spark"
-      }
-    },
-    {
-      "name": "dgx-spark-dev",
-      "displayName": "DGX Spark products, tests and benchmarks",
-      "inherits": "dgx-spark-release",
-      "cacheVariables": {
-        "BUILD_TESTING": "ON",
-        "NINFER_BUILD_BENCHMARKS": "ON"
-      }
-    },
-    {
-      "name": "dgx-spark-ops",
-      "displayName": "DGX Spark Core, Artifact and Ops development",
-      "inherits": "dgx-spark-dev",
-      "cacheVariables": {
-        "NINFER_BUILD_ENGINE": "OFF",
-        "NINFER_BUILD_APPS": "OFF"
-      }
-    },
-    {
-      "name": "v100-core",
-      "displayName": "V100 Core and Artifact port validation (no inference engine)",
-      "inherits": "product",
-      "cacheVariables": {
-        "NINFER_TARGET": "v100",
-        "NINFER_BUILD_ENGINE": "OFF",
-        "NINFER_BUILD_APPS": "OFF",
-        "NINFER_BUILD_OPS": "OFF",
-        "BUILD_TESTING": "ON"
-      }
-    },
-    {
-      "name": "v100-release",
-      "inherits": "product",
-      "cacheVariables": {
-        "NINFER_TARGET": "v100"
-      }
-    },
-    {
-      "name": "v100-dev",
-      "inherits": "v100-release",
-      "cacheVariables": {
-        "BUILD_TESTING": "ON"
+        "CMAKE_BUILD_TYPE": "Release"
       }
     }
   ],
   "buildPresets": [
     {
+      "name": "cpu-only-debug",
+      "configurePreset": "cpu-only-debug"
+    },
+    {
+      "name": "cpu-only-release",
+      "configurePreset": "cpu-only-release"
+    },
+    {
+      "name": "cpu-only-asan",
+      "configurePreset": "cpu-only-asan"
+    },
+    {
+      "name": "cpu-only-tsan",
+      "configurePreset": "cpu-only-tsan"
+    },
+    {
+      "name": "rtx5090-debug",
+      "configurePreset": "rtx5090-debug"
+    },
+    {
       "name": "rtx5090-release",
       "configurePreset": "rtx5090-release"
     },
     {
-      "name": "rtx5090-dev",
-      "configurePreset": "rtx5090-dev"
+      "name": "spark-debug",
+      "configurePreset": "spark-debug"
     },
     {
-      "name": "rtx5090-ops",
-      "configurePreset": "rtx5090-ops"
-    },
-    {
-      "name": "dgx-spark-ops",
-      "configurePreset": "dgx-spark-ops"
-    },
-    {
-      "name": "dgx-spark-release",
-      "configurePreset": "dgx-spark-release"
-    },
-    {
-      "name": "dgx-spark-dev",
-      "configurePreset": "dgx-spark-dev"
-    },
-    {
-      "name": "v100-core",
-      "configurePreset": "v100-core"
-    },
-    {
-      "name": "v100-release",
-      "configurePreset": "v100-release"
-    },
-    {
-      "name": "v100-dev",
-      "configurePreset": "v100-dev"
+      "name": "spark-release",
+      "configurePreset": "spark-release"
     }
   ],
   "testPresets": [
     {
-      "name": "rtx5090-dev",
-      "configurePreset": "rtx5090-dev",
+      "name": "cpu-only-debug",
+      "configurePreset": "cpu-only-debug",
       "output": {
         "outputOnFailure": true
       }
     },
     {
-      "name": "rtx5090-ops",
-      "configurePreset": "rtx5090-ops",
+      "name": "cpu-only-release",
+      "configurePreset": "cpu-only-release",
       "output": {
         "outputOnFailure": true
       }
     },
     {
-      "name": "dgx-spark-ops",
-      "configurePreset": "dgx-spark-ops",
+      "name": "cpu-only-asan",
+      "configurePreset": "cpu-only-asan",
       "output": {
         "outputOnFailure": true
       }
     },
     {
-      "name": "dgx-spark-dev",
-      "configurePreset": "dgx-spark-dev",
+      "name": "cpu-only-tsan",
+      "configurePreset": "cpu-only-tsan",
       "output": {
         "outputOnFailure": true
       }
     },
     {
-      "name": "v100-core",
-      "configurePreset": "v100-core",
+      "name": "rtx5090-debug",
+      "configurePreset": "rtx5090-debug",
       "output": {
         "outputOnFailure": true
       }
     },
     {
-      "name": "v100-dev",
-      "configurePreset": "v100-dev",
+      "name": "rtx5090-release",
+      "configurePreset": "rtx5090-release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "spark-debug",
+      "configurePreset": "spark-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "spark-release",
+      "configurePreset": "spark-release",
       "output": {
         "outputOnFailure": true
       }

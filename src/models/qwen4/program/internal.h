@@ -1,241 +1,358 @@
 #pragma once
 
-#include "core/platform.h"
-#include "runtime/observability/gpu_timing.h"
-
-#include "models/qwen4/program/program.h"
-#include "models/qwen4/program/resources.h"
-#include "models/qwen4/program/ple_driver.h"
-#include "models/qwen4/program/graph_inputs.h"
-#include "models/qwen4/execution/text.h"
-#include "models/qwen4/execution/mtp.h"
-#include "models/qwen4/execution/dflash.h"
-#include "models/common/graph/suite.h"
-#include "models/common/qwen/vision/vision.h"
-#include "models/common/vocabulary.h"
+#include "common/coupled_vocab.h"
+#include "common/decode_graph_suite.h"
+#include "common/dflash/executor.h"
+#include "common/memory_setup.h"
+#include "common/stage_program.h"
+#include "common/step_meta.h"
+#include "common/vision/output_pool.h"
+#include "ninfer/comm/collective.h"
+#include "ninfer/comm/moe.h"
+#include "ninfer/comm/pipeline_link.h"
+#include "ninfer/comm/transfer.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/expert_cache.h"
+#include "ninfer/model/contract.h"
+#include "ninfer/model/multimodal.h"
+#include "ninfer/model/registry.h"
+#include "ninfer/model/topology.h"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/text/tokenizer.h"
+#include "qwen4/config.h"
+#include "qwen4/context_schema.h"
+#include "qwen4/execution/ffn.h"
+#include "qwen4/execution/mtp.h"
+#include "qwen4/execution/text.h"
+#include "qwen4/ple/disk_table.h"
+#include "qwen4/ple/host_table.h"
+#include "qwen4/ple/parameters.h"
+#include "qwen4/ple/pipeline.h"
+#include "qwen4/program/step_meta.h"
+#include "qwen4/program/vision.h"
+#include "qwen4/weights.h"
 
-#include <deque>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
 
-namespace ninfer::models::qwen4::detail {
+namespace ninfer::models::qwen4 {
 
-struct ResidentBinding {
-    runtime::ExecutionMember member;
+using common::align_up;
+using common::analyze_envelope_sync;
+using common::EnvelopeSyncInfo;
+using common::is_ragged_step;
+using common::kMaxGraphWidth;
+using common::kMaxTopLogprobs;
+using common::OutputStagingLayout;
+
+struct Qwen4InstanceState;
+
+struct BatchedStepBinding {
+    common::SamplingStage sampling_stage{};
+    common::SamplingDecisions decisions{};
+    bool is_zero_src            = false;
+    bool is_spec                = false;
+    bool any_lp                 = false;
+    std::int32_t max_top_lp_k   = 0;
+    bool any_spec_grammar       = false;
+    bool split_head_decision    = false;
+    bool use_graph              = false;
+    std::int32_t B_act          = 0;
+    std::int32_t B              = 1;
+    std::int32_t B_slot         = 1;
+    std::int32_t W              = 1;
+    std::int32_t H              = 0;
+    std::int32_t T              = 1;
+    std::int32_t collective_slot_tokens = 0;
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
+
+    Qwen4StepView view{};
+    Qwen4ContextViews ctx_views{};
+    Tensor ltok_t;
 };
 
-struct MtpInputRow {
-    std::uint32_t base = 0;
-    std::span<const TokenId> ids;
+enum class PendingPlePhase : std::uint8_t {
+    None              = 0,
+    RaggedSuffix      = 1,
+    DecodeSuffix      = 2,
+    SpecTargetSuffix  = 3,
+    WaitingSlotRagged = 4,
+    WaitingSlotDecode = 5,
+    WaitingSlotSpec   = 6,
 };
 
-struct VerifyRound {
-    std::uint32_t width = 0;
-    std::span<const std::uint32_t> extents;
+struct PendingPleState {
+    PendingPlePhase phase  = PendingPlePhase::None;
+    model::StepId step_id  = 0;
+    EnvelopeSyncInfo si{};
+    // Ragged fields:
+    Qwen4StepView ragged_view{};
+    Qwen4ContextViews ragged_ctx{};
+    std::int32_t ragged_n             = 0;
+    std::int32_t ragged_slot_tokens   = 0;
+    bool ragged_has_vis_main          = false;
+    std::int32_t ragged_vis_main_cols = 0;
+    bool ragged_has_vis_history       = false;
+    std::int32_t ragged_vis_hist_cols = 0;
+    bool ragged_has_dflash_cap        = false;
+    common::dflash::DFlashRaggedRelayWindow ragged_relay_win{};
+    // Deferred PLE submission fields (used when WaitingSlot* backpressure defers acquisition):
+    std::vector<std::uint32_t> ple_seg_offsets;
+    std::vector<ple::TokenTail> ple_tails;
+    std::vector<TokenId> ple_flat_ids;
+    std::vector<std::uint32_t> ple_valid_cols;
+    bool ple_any_gpu_prev = false;
+    // Batched / Spec fields:
+    BatchedStepBinding binding{};
+    ResidualContinuation cont{};
 };
 
-enum class ComputePhase : std::uint8_t {
-    Prepare,
-    AwaitPle,
-    Prefix,
-    Suffix,
-    AfterMain,
-    Decision,
-    AwaitResult,
-    Score,
-    AwaitScore,
-    ControlCounts,
-    AwaitControl,
-    PendingCommit,
-    Retiring,
+struct PendingDecisionState {
+    bool active                = false;
+    model::StepId step_id      = 0;
+    model::DecisionStage stage = model::DecisionStage::HeadSampling;
+    BatchedStepBinding binding{};
+    EnvelopeSyncInfo sync_info{};
 };
 
-struct PackedPrefill {
-    std::vector<std::uint32_t> segments, sampled_members;
-    std::vector<std::int32_t> sample_columns;
-    ops::RaggedSequenceView ragged;
+struct Qwen4StepExecutor final : public GpuStepExecutor {
+    Qwen4InstanceState& st;
+
+    // Fixed CUDA-Graph-safe device tensors backed by st.graph_scratch_dev.
+    Tensor g_resolved_tok;
+    Tensor g_norm_h;
+    Tensor g_mtp_cond;
+    Tensor g_dflash_cap;
+    Tensor g_dflash_relay;
+    Tensor g_pp_in;
+    Tensor g_pp_out;
+    Tensor g_out_tokens;
+    Tensor g_sampled_logprobs;
+    Tensor g_top_token_ids;
+    Tensor g_top_logprobs;
+    Tensor g_drafts;
+    Tensor g_verify_ids;
+    Tensor g_verify_pos;
+    Tensor g_verify_rpos;
+    Tensor g_licensed_tokens;
+    Tensor g_licensed_counts;
+    Tensor g_commit_col;
+    Tensor g_accept_cnt;
+    Tensor g_df2_cids;
+    Tensor g_df2_pq;
+    Tensor g_df2_conf;
+
+    // Persistent Host/Disk PLE continuation frame (survives across execute_step -> poll_step_progress).
+    DeviceBuffer ple_cont_dev;
+    DeviceBuffer ple_dflash_cap_dev;
+    DeviceBuffer ple_vis_main_dev;
+    DeviceBuffer ple_vis_main_cols_dev;
+    DeviceBuffer ple_vis_hist_dev;
+    DeviceBuffer ple_vis_cols_dev;
+
+    std::uint32_t local_cp_rank  = 0;
+    std::uint32_t local_cp_size  = 1;
+    std::uint32_t vtp_replicas   = 1;
+    std::int32_t max_active_seqs = 0;
+    CompletionEvent pp_ctrl_ev_a;
+    CompletionEvent pp_ctrl_ev_b;
+    std::vector<bool> slot_had_output;
+    std::vector<OutputStagingLayout> slot_output_layout;
+    std::vector<PendingPleState> pending_ple;
+    std::vector<PendingDecisionState> pending_decisions;
+    std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
+    std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
+    std::vector<CompletionEvent> proposal_ready_events;
+
+    explicit Qwen4StepExecutor(Qwen4InstanceState& state);
+
+    [[nodiscard]] static std::size_t
+    required_graph_scratch_bytes(const Qwen4Config& cfg, std::int32_t max_graph_b,
+                                 std::int32_t max_w, bool enable_mtp, bool enable_dflash,
+                                 bool enable_pp,
+                                 const common::dflash::DFlashPpRelayPlan& dflash_relay);
+
+    void bind_graph_scratch();
+    [[nodiscard]] ResidualContinuation bind_ple_continuation(std::int32_t tokens) const;
+    [[nodiscard]] MemorySpan arena_span(const ArenaBacking& a) const noexcept;
+    [[nodiscard]] bool is_token_authority() const noexcept;
+    [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
+    void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
+    [[nodiscard]] ops::LogprobOutputs
+    make_batched_logprob_outputs(std::int32_t B, std::int32_t W, bool enabled,
+                                 std::int32_t top_lp_k = kMaxTopLogprobs) const;
+    void enqueue_batched_output_d2h(std::uint32_t flight_slot, const BatchedStepBinding& b,
+                                    MemorySpan staging, const ExecutionView& exec);
+
+    // Prefill / MixedPacked (prefill.cpp)
+    void execute_zero_source_non_spec(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+    StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+    StepSubmitStatus finish_ragged_after_trunk(
+        const GpuStepContext& ctx, const EnvelopeSyncInfo& si, const Qwen4StepView& view,
+        const Qwen4ContextViews& ctx_views, const Tensor& norm_h, const Tensor& mtp_cond,
+        const Tensor& dflash_cap, const VisionEmbeddings* vis_hist,
+        const ops::RaggedBatchView* dflash_batch_override = nullptr,
+        std::span<const std::int32_t> dflash_cu_override  = {});
+
+    // Batched Decode (decode.cpp)
+    [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
+                                                       const EnvelopeSyncInfo& si, bool is_spec);
+    void run_decode_post_trunk_state(const BatchedStepBinding& b,
+                                     const Tensor& tok_b, const Tensor& norm_b,
+                                     const Tensor& mtp_cond, const Tensor& dflash_cap,
+                                     WorkspaceArena& ws, const ExecutionView& exec);
+    void run_decode_split_head(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
+                               WorkspaceArena& ws, const ExecutionView& exec);
+    StepSubmitStatus finish_decode_after_body(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
+                                              const BatchedStepBinding& b);
+    StepSubmitStatus execute_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+
+    // Speculative Verify + 4/64 Dual-Boundary Checkpoints (speculative.cpp)
+    void run_spec_proposal_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                                 WorkspaceArena& ws, const ExecutionView& exec);
+    void run_spec_prepare_inputs(const BatchedStepBinding& b, const ExecutionView& exec);
+    void run_spec_target_unified(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                                 WorkspaceArena& ws, const ExecutionView& exec);
+    void run_spec_target_prefix(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                                ResidualContinuation& cont, WorkspaceArena& ws,
+                                const ExecutionView& exec);
+    void run_spec_target_suffix(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                                ResidualContinuation& cont, const Tensor& embedding,
+                                WorkspaceArena& ws, const ExecutionView& exec);
+    void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
+                                 const ExecutionView& exec);
+    StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
+                                              const BatchedStepBinding& b);
+
+    // GpuStepExecutor overrides
+    mutable GpuStepFailure comm_failure{UINT32_MAX, {}};
+    [[nodiscard]] const GpuStepFailure* unrecoverable_error() const noexcept override;
+    StepSubmitStatus execute_step(const GpuStepContext& ctx) override;
+    StepSubmitStatus poll_step_progress(const GpuStepContext& ctx) override;
+    void on_cancel_step(std::uint32_t flight_slot) noexcept override;
+    [[nodiscard]] bool is_step_retired(std::uint32_t flight_slot) const noexcept override;
+    [[nodiscard]] std::optional<model::DecisionNeeded>
+    poll_decision(const model::StepCommand& command, std::uint64_t now_ns) override;
+    StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override;
+    std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand& cmd,
+                                                          ConstMemorySpan staging) override;
+    void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
 };
 
-struct ComputeFrame {
-    runtime::ExecutionRequest<ExecutionTypes> request;
-    ComputePhase phase = ComputePhase::Prepare;
-    std::span<const WorkRow> rows;
-    PhysicalBatchShape physical;
-    std::optional<ple::Ticket> ple;
-    std::optional<VerifyRound> verify;
-    std::optional<PackedPrefill> packed;
-    std::unique_ptr<execution::TextRun> run;
-    models::TargetGraphBody* graph = nullptr;
-    std::optional<speculative::RoundRoute> graph_route;
-    TargetReplay target_replay;
-    execution::BatchView batch;
-    Tensor sample, conditioning, previous_conditioning, features;
-    std::optional<models::vision::EmbeddingView> visual;
-    std::optional<runtime::DecisionInput> decision;
-    bool decision_requested = false, sequence = false;
-    bool release_vision = false;
-    bool first_sample = false, timer_started = false;
-    bool graph_main = false, lookup = false;
-    std::vector<ops::ContextBucket> draft_buckets;
-    std::uint32_t tokens = 0, visible = 0, layer = 0;
-    std::uint32_t score_at = 0, score_count = 0;
-    std::vector<float> logprobs;
-    std::uint32_t control_row    = 0;
-    std::uint32_t control_offset = 0;
-    std::optional<WorkRow> control_window;
-    std::vector<std::uint32_t> dead_positions;
-    runtime::CommandSequence retirement;
-    GpuExecutionObservation gpu;
-    AttentionWorkCounters attention;
-    ComputeResult result;
+struct Qwen4InstanceState {
+    model::ModelLoadOptions config;
+    comm::CommSelectionPolicy comm_policy = comm::CommSelectionPolicy::auto_select();
+    ops::EpWireFormat ep_wire_format      = ops::EpWireFormat::Bf16;
+    bool offload_moe                      = false;
+    std::int32_t max_active_seqs          = 0;
+    std::int32_t max_graph_batch          = 1;
+    std::int32_t max_step_tokens          = 1;
+    std::uint32_t public_vocab_size       = 0;
+    Qwen4Config model_cfg;
+    model::ExecutionTopology topo;
+    DeviceContext dev_ctx;
+    Qwen4ContextLayout ctx_layout;
+    Qwen4Weights weights;
+    std::shared_ptr<const text::Tokenizer> tok;
+
+    // 3-Tier PLE state
+    std::optional<ple::LookupParameters> ple_params;
+    ple::PleDeviceShardAssignment ple_device_assignment{};
+    ple::PleNodeSharingInfo ple_node_sharing{};
+    ple::ResolvedPlacement ple_placement = ple::ResolvedPlacement::Device;
+    std::unique_ptr<ple::HostTable> ple_host_table;
+    std::unique_ptr<ple::DiskTable> ple_disk_table;
+    std::unique_ptr<ple::PleDriver> ple_driver;
+
+    std::shared_ptr<std::atomic<bool>> comm_stop = std::make_shared<std::atomic<bool>>(false);
+    std::vector<std::unique_ptr<comm::CollectiveGroup>> comm_groups;
+    std::vector<std::vector<model::RankId>> comm_group_members;
+    comm::CollectiveGroup* pp_prev_group = nullptr;
+    comm::CollectiveGroup* pp_next_group = nullptr;
+    std::unique_ptr<comm::PpStageLink> pp_prev_link;
+    std::unique_ptr<comm::PpStageLink> pp_next_link;
+    std::unique_ptr<common::StageProgramRuntime> stage_rt;
+    std::optional<ExecutionView> pipeline_exec_storage;
+
+    std::vector<ExpertBankSource> offload_sources;
+    std::unique_ptr<ExpertCache> expert_cache;
+    std::vector<std::unique_ptr<comm::MoeBackend>> moe_pool;
+    common::EplbModelHost eplb_host;
+    ParallelCommBindings comm_bindings{};
+
+    std::unique_ptr<Qwen4TextExecutor> text_exec;
+    std::unique_ptr<Qwen4MtpExecutor> mtp_exec;
+    std::unique_ptr<common::dflash::DFlashExecutor> dflash_exec;
+    common::dflash::DFlashPpRelayPlan dflash_relay{};
+    std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
+    VisionItemStore vision_store;
+    vision::VisionPoolPlan vision_pool_plan{};
+    DeviceBuffer vision_output_dev;
+    std::optional<vision::VisionOutputPool> vision_output_pool;
+    std::optional<qwen::vision::VisionStagingRing> vision_staging_ring;
+    std::unique_ptr<Qwen4VisionRunner> vision_runner;
+    std::vector<PinnedHostBuffer> slot_vision_cols_pinned;
+    common::DecodeGraphSuite graph_suite;
+
+    std::uint32_t max_flight_slots = 4U;
+    DeviceBuffer aux_dev;
+    FixedAuxPool aux_pool;
+    DeviceBuffer ws_dev;
+    WorkspaceArena ws_arena;
+    Qwen4ReplayLayout replay_layout{};
+    DeviceBuffer replay_backing;
+    DeviceBuffer last_tokens_dev;
+    common::VtpPeerTopology vtp_peers;
+    std::optional<common::ShardedPenaltyState> penalties;
+    std::unique_ptr<Qwen4StepMeta> step_meta;
+    DeviceBuffer graph_scratch_dev;
+    ArenaBacking zone3_device_arena;
+    std::optional<ArenaBacking> zone3_host_arena;
+    std::optional<StartupMemoryPlanner> mem_planner;
+    DeviceMemorySnapshot post_zone3_snap{};
+    std::size_t warmup_scratch_bytes = 0;
+    std::uint32_t model_max_pos      = 0;
+    common::ContextCapacitySummary capacity_summary{};
+    std::uint32_t effective_max_context_tokens = 0;
+
+    std::unique_ptr<Qwen4StepExecutor> step_executor;
+    std::unique_ptr<comm::PdTransferHub> pd_hub;
+    std::unique_ptr<GpuExecutionBackend> gpu_backend;
+    std::shared_ptr<model::MultimodalPreprocessor> mm_preprocessor;
+    model::ModelRuntimeDescriptor runtime_desc{};
+
+    [[nodiscard]] common::GraphCapturePolicy graph_policy(model::NgramPlacement placement) const {
+        return {
+            .zero_source_vocab_verify = true,
+            .zero_source_vtp_proposal = true,
+            .ngram_placement          = placement,
+            .has_ngram_table          = model_cfg.text.ple.has_value(),
+        };
+    }
+
+    [[nodiscard]] std::size_t ple_dflash_buffer_bytes(bool split_ple) const noexcept;
+
+    explicit Qwen4InstanceState(model::ModelLoadOptions opt);
+    ~Qwen4InstanceState();
+
+    void init_comm_groups();
+    void init_ple_device_group();
+    void init_expert_cache(std::size_t capacity_bytes);
+    void init_moe_backends(std::int32_t max_tok, bool offload_moe_flag);
+    void build_runtime_descriptor(std::uint32_t max_seqs);
+    [[nodiscard]] model::ModelWarmupReport warmup_once(const model::ModelWarmupOptions& opts,
+                                                       const common::GraphCapturePlan& graphs);
+    [[nodiscard]] model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts);
 };
 
-struct ContextFrame {
-    runtime::ExecutionRequest<ExecutionTypes> request;
-    bool submitted = false;
-};
-
-class RankProgramImpl {
-public:
-    RankProgramImpl(const execution::Parameters&, ExecutionPlan, DeviceContext&,
-                    const StartupObserver& observer = {}, ParallelBinding = {});
-    ~RankProgramImpl();
-
-    GraphPreparationSample initialize_graphs(GraphPreparationMode = GraphPreparationMode::Complete);
-    void release_graphs();
-    void validate_work(const Work&, runtime::FrameKind) const;
-    void start(runtime::ExecutionRequest<ExecutionTypes>&&);
-    void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
-    void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
-    void prepare_commit(runtime::ExecutionTicket, const Commit&) const;
-    [[nodiscard]] bool can_discard(runtime::ExecutionTicket) const;
-    void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
-    void discard(runtime::ExecutionTicket, runtime::CommandSequence);
-    [[nodiscard]] std::optional<runtime::ExecutionEvent<ExecutionTypes>> poll();
-    void drain();
-    void advance_compute();
-    void advance_context();
-    void prepare_forward();
-    void prepare_mtp();
-    void prepare_dflash();
-    void prepare_lookup();
-    void upload_lookup_drafts(int batch, int steps, std::span<const std::vector<TokenId>> drafts);
-    void commit_lookup(const Commit&);
-    void execute_lookup_commit(int batch, int width, bool count_tokens,
-                               const SectionRecorder& count_record = {});
-    [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
-    void dflash_forward(int batch, ops::ContextBucket, int steps,
-                        const execution::DraftSubmit& = {});
-    void accept_dflash(int batch, int width, int steps);
-    [[nodiscard]] Tensor draft_features(const execution::BatchView&);
-    void append_dflash_context(const execution::BatchView&, const Tensor& counts,
-                               ops::ContextKVMaterializeExecutionEnvelope);
-    void append_packed_dflash_context(const PackedPrefill&);
-    void prepare_verify_ids(const execution::BatchView&, int proposal_columns);
-    void commit_dflash(const Commit&);
-    void execute_dflash_commit(int batch, int width, bool count_tokens,
-                               const SectionRecorder& count_record = {},
-                               bool include_gdn_fold = true);
-    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted,
-                   bool include_gdn_fold = true);
-    void update_decode_counts(int width, int batch, const SectionRecorder&, bool count_tokens);
-    void prepare_main();
-    void read_drafts(const execution::BatchView&, const StreamSectionRecorder& readback = {},
-                     bool captured = false);
-    void after_main();
-    void prepare_decision();
-    void finish_result();
-    void score_next();
-    void prepare_control_window();
-    void finish_control_window();
-    void enqueue_control_counts();
-    void retire_compute();
-    [[nodiscard]] bool advance_layers(std::uint32_t end);
-    void request_decision();
-    void install_sampling(bool speculative);
-    void prepare_main_inputs(std::span<const WorkRow>, std::uint32_t tokens);
-    void prepare_packed_prefill();
-    [[nodiscard]] execution::BatchView prepare_packed_inputs(const PackedInputLayout&,
-                                                             std::span<const std::uint32_t> members,
-                                                             std::int32_t tokens, bool history,
-                                                             ops::RaggedSequenceView&);
-    void align_packed_mtp();
-    void align_mtp(std::span<const WorkRow>, std::uint32_t tokens, const Tensor& previous,
-                   const Tensor& conditioning, std::optional<models::vision::EmbeddingView>);
-    void commit_mtp(const Commit&);
-    void execute_mtp_commit(std::int32_t batch, std::int32_t width, bool rebuild_history,
-                            bool count_tokens, const SectionRecorder& repair = {},
-                            const SectionRecorder& counts = {});
-    [[nodiscard]] execution::MtpRun draft_run(std::uint32_t step, std::int32_t batch,
-                                              std::uint32_t visible);
-    void draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
-                       const execution::QsaSubmit& = {});
-    void install_decode(std::int32_t batch);
-    [[nodiscard]] Tensor draft_proposals(int batch, int columns);
-    [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
-    void sample_forward(std::int32_t batch, bool first_token);
-    void accept_forward(int batch, int width, int proposal_columns);
-    void accept_mtp(int batch, int width);
-    [[nodiscard]] Vocabulary vocabulary();
-    void copy_sample_result(std::int32_t batch, bool verify, bool first_token = false);
-    [[nodiscard]] execution::BatchView mtp_inputs(const MtpBatchLayout&, std::span<const WorkRow>,
-                                                  std::uint32_t tokens,
-                                                  std::span<const MtpInputRow>, bool history);
-    [[nodiscard]] ops::QsaTailStateView mtp_working_tail(std::uint32_t slot, std::uint32_t batch);
-    [[nodiscard]] Tensor device_tensor(const TensorRegion&);
-    [[nodiscard]] Tensor host_tensor(const TensorRegion&);
-    [[nodiscard]] Tensor packed_tensor(const TensorRegion&, std::initializer_list<std::int32_t>);
-    [[nodiscard]] ResidentBinding& binding(runtime::ResidencyId);
-    [[nodiscard]] std::optional<models::vision::EmbeddingView>
-    prepare_vision(const std::optional<qwen::VisionWork>&, std::uint32_t begin,
-                   std::uint32_t tokens);
-    [[nodiscard]] std::optional<models::vision::EmbeddingView>
-    visual_view(const vision::WindowPlan&, std::uint32_t begin, std::uint32_t tokens,
-                const TensorRegion& indices, MemorySpan host);
-    std::optional<std::uint64_t> collect_vision_timing(const ResidentBinding&);
-    void retire_vision(ResidentBinding&) noexcept;
-    [[nodiscard]] RankMemoryUsage observe_resources() const;
-    [[nodiscard]] RankExecutionObservation retirement_observation() const noexcept;
-    void reset_measurement_peaks() noexcept;
-
-    const execution::Parameters& parameters;
-    DeviceContext& device;
-    CudaExecutionView cuda;
-    std::optional<ParallelExecution> parallel;
-    Resources resources;
-    PleDriver ple_driver;
-    CudaCompletionEvent draft_copied;
-    PinnedHostBuffer draft_output;
-    PinnedHostBuffer lookup_draft_staging;
-    const ExecutionShape& shape;
-    std::unique_ptr<models::DecodeGraphSuite> graphs;
-    std::unique_ptr<GraphInputs> graph_inputs;
-    std::optional<GraphMemorySummary> graph_memory;
-    std::size_t workspace_lifetime_peak = 0;
-    CudaEventTimer prefill_timer;
-    runtime::ExecutionGpuTimer gpu_timer;
-    CudaCompletionEvent compute_done, context_done;
-    std::vector<std::optional<ResidentBinding>> bindings;
-    std::vector<MtpInputRow> mtp_rows;
-    std::optional<ComputeFrame> compute;
-    std::optional<ContextFrame> context;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
-    bool drained = false;
-#if NINFER_TARGET_V100
-    void wait_gdn_fold(cudaStream_t stream, bool clear_pending = true);
-    cudaStream_t gdn_fold_stream_ = nullptr;
-    cudaEvent_t gdn_fold_ready_   = nullptr;
-    cudaEvent_t gdn_fold_done_    = nullptr;
-    bool gdn_fold_pending_        = false;
-    DeviceBuffer gdn_fold_meta_;
-    PinnedHostBuffer gdn_fold_host_meta_;
-    Tensor gdn_fold_source_offsets_;
-    Tensor gdn_fold_destination_offsets_;
-    Tensor gdn_fold_accepted_columns_;
-    std::size_t gdn_fold_dst_offset_ = 0;
-    std::size_t gdn_fold_col_offset_ = 0;
-#endif
-};
-
-[[nodiscard]] ops::SamplingConfig sampling_config(const ResolvedSamplingParameters&);
-
-} // namespace ninfer::models::qwen4::detail
+} // namespace ninfer::models::qwen4

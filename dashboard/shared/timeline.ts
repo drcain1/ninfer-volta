@@ -1,96 +1,66 @@
-import type { ChartPoint } from './types.js';
+import { latencyFamilies, type Bucket } from './types.js';
+
+export function emptyBucket(start = 0): Bucket {
+  return { start, end: start, coveredMs: 0, counters: {}, gauges: {}, histograms: {} };
+}
 
 export function chartInterval(rangeMs: number, sourceMs: number, maxPoints: number): number {
-  const intervals = [
-    [60_000, 1000],
-    [300_000, 2000],
-    [900_000, 5000],
-    [3_600_000, 15_000],
-    [21_600_000, 60_000],
-    [86_400_000, 300_000],
-    [604_800_000, 3_600_000],
-    [Infinity, 7_200_000],
-  ];
-  const preferred = intervals.find(([range]) => rangeMs <= range)![1];
-  return Math.ceil(Math.max(preferred, rangeMs / maxPoints, sourceMs) / sourceMs) * sourceMs;
+  return Math.max(1, Math.ceil(rangeMs / maxPoints / sourceMs)) * sourceMs;
 }
 
-function chartGap(start: number, at: number): ChartPoint {
-  return {
-    start,
-    at,
-    coveredMs: 0,
-    decode: null,
-    prefill: null,
-    step: null,
-    stepCount: 0,
-    running: null,
-    waiting: null,
-    prefilling: null,
-    context: null,
-    decodeMin: null,
-    decodeMax: null,
-    prefillMin: null,
-    prefillMax: null,
-    stepMin: null,
-    stepMax: null,
-    runningMin: null,
-    runningMax: null,
-    contextMax: null,
-  };
-}
-
-function mean(a: number | null, aWeight: number, b: number | null, bWeight: number): number | null {
-  if (a === null) return b;
-  if (b === null) return a;
-  return (a * aWeight + b * bWeight) / (aWeight + bWeight);
-}
-
-function extreme(a: number | null, b: number | null, minimum: boolean): number | null {
-  if (a === null) return b;
-  if (b === null) return a;
-  return minimum ? Math.min(a, b) : Math.max(a, b);
-}
-
-// Complete observations belong to the wall-clock bucket containing their end time.
-// Keep separate segments across sampling gaps, even within the same display bucket.
-export function appendChartPoints(
-  points: ChartPoint[],
-  updates: ChartPoint[],
-  aggregationMs: number,
-): void {
-  for (const point of updates) {
-    const previous = points.at(-1);
-    if (previous && point.at <= previous.at) continue;
-    if (previous && point.start > previous.at) {
-      points.push(chartGap(previous.at, (previous.at + point.start) / 2));
-    } else if (
-      previous?.coveredMs &&
-      point.coveredMs &&
-      Math.ceil(previous.at / aggregationMs) === Math.ceil(point.at / aggregationMs)
-    ) {
-      const merged = { ...previous };
-      for (const key of [
-        'decode',
-        'prefill',
-        'running',
-        'waiting',
-        'prefilling',
-        'context',
-      ] as const) {
-        merged[key] = mean(previous[key], previous.coveredMs, point[key], point.coveredMs);
-      }
-      merged.step = mean(previous.step, previous.stepCount, point.step, point.stepCount);
-      merged.stepCount += point.stepCount;
-      for (const key of ['decodeMin', 'prefillMin', 'stepMin', 'runningMin'] as const)
-        merged[key] = extreme(previous[key], point[key], true);
-      for (const key of ['decodeMax', 'prefillMax', 'stepMax', 'runningMax', 'contextMax'] as const)
-        merged[key] = extreme(previous[key], point[key], false);
-      merged.at = point.at;
-      merged.coveredMs += point.coveredMs;
-      points[points.length - 1] = merged;
-      continue;
-    }
-    points.push({ ...point });
+// Merge chronological, non-overlapping samples. A gauge may be absent for
+// part of a window, so each gauge carries its own duration.
+export function mergeBucket(target: Bucket, source: Bucket): void {
+  if (!source.coveredMs) return;
+  if (!target.coveredMs) target.start = source.start;
+  target.end = source.end;
+  target.coveredMs += source.coveredMs;
+  for (const [name, value] of Object.entries(source.counters)) {
+    target.counters[name] = (target.counters[name] ?? 0) + value;
   }
+  for (const [name, next] of Object.entries(source.gauges)) {
+    const prior = target.gauges[name];
+    if (!prior) target.gauges[name] = [...next];
+    else {
+      prior[0] += next[0];
+      prior[1] += next[1];
+      prior[2] = Math.min(prior[2], next[2]);
+      prior[3] = Math.max(prior[3], next[3]);
+      prior[4] = next[4];
+    }
+  }
+  for (const name of latencyFamilies) {
+    const next = source.histograms[name];
+    if (!next) continue;
+    const prior = target.histograms[name];
+    if (!prior) target.histograms[name] = { sumMs: next.sumMs, bins: [...next.bins] };
+    else {
+      if (prior.bins.length !== next.bins.length) throw new Error('Histogram layout changed');
+      prior.sumMs += next.sumMs;
+      for (let i = 0; i < prior.bins.length; i++) prior.bins[i] += next.bins[i];
+    }
+  }
+}
+
+// Assign whole samples by end time. A gap starts a new line segment even
+// when both observations would fit in the same display interval.
+export function appendBucket(
+  groups: Bucket[],
+  sample: Bucket,
+  intervalMs: number,
+  origin = 0,
+): void {
+  const last = groups.at(-1);
+  if (last && sample.end <= last.end) return;
+  const index = (time: number) => Math.ceil((time - origin) / intervalMs);
+  if (!last || sample.start > last.end || index(sample.end) !== index(last.end)) {
+    groups.push(emptyBucket(sample.start));
+  }
+  mergeBucket(groups[groups.length - 1], sample);
+}
+
+export function downsample(samples: readonly Bucket[], intervalMs: number, origin = 0): Bucket[] {
+  const groups: Bucket[] = [];
+  for (const sample of samples) appendBucket(groups, sample, intervalMs, origin);
+  return groups;
 }

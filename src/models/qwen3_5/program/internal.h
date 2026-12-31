@@ -1,250 +1,394 @@
 #pragma once
 
-#include "core/platform.h"
-#include "runtime/observability/gpu_timing.h"
-
-#include "ninfer/ops/kv_cache_append.h"
-
-#include "models/common/context/transfer.h"
-#include "models/common/graph/suite.h"
-#include "models/common/qwen/vision/vision.h"
-#include "models/qwen3_5/program/program.h"
-#include "models/qwen3_5/execution/attention.h"
-#include "models/qwen3_5/execution/draft.h"
-#include "models/qwen3_5/execution/parameters.h"
-#include "models/qwen3_5/program/resources.h"
-#include "models/qwen3_5/program/planning/startup.h"
+#include "common/qwen/vision/media_cache.h"
+#include "common/coupled_vocab.h"
+#include "common/decode_graph_suite.h"
+#include "common/qwen/vision/encoder.h"
+#include "common/qwen/vision/preprocessor.h"
+#include "common/stage_program.h"
+#include "common/step_meta.h"
+#include "common/memory_setup.h"
+#include "common/vision/output_pool.h"
+#include "qwen3_5/config.h"
+#include "qwen3_5/context_schema.h"
+#include "qwen3_5/execution/dflash.h"
+#include "qwen3_5/execution/mtp.h"
+#include "qwen3_5/execution/text.h"
+#include "qwen3_5/weights.h"
+#include "ninfer/comm/collective.h"
+#include "ninfer/comm/transfer.h"
+#include "ninfer/comm/moe.h"
+#include "ninfer/comm/pipeline_link.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/expert_cache.h"
+#include "ninfer/model/contract.h"
+#include "ninfer/model/multimodal.h"
+#include "ninfer/model/registry.h"
+#include "ninfer/model/topology.h"
+#include "ninfer/ops/linear_attention/types.h"
+#include "ninfer/ops/moe/ep_wire.h"
+#include "ninfer/ops/sampling.h"
+#include "ninfer/text/tokenizer.h"
 
 #include <array>
-#include <chrono>
-#include <deque>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
-class TextRun;
-}
+namespace ninfer::models::qwen3_5 {
 
-namespace ninfer::models::qwen3_5::detail {
-
-struct Residency {
-    runtime::ResidencyId id;
-    runtime::SequenceId sequence;
-    bool installed = false;
-    bool penalties = false;
+inline constexpr common::GraphCapturePolicy kGraphPolicy{
+    .segmented_offload           = true,
+    .zero_source_vocab_verify    = true,
+    .zero_source_ep_mtp_head     = true,
+    .zero_source_vtp_proposal    = true,
 };
 
-enum class ComputeStage : std::uint8_t {
-    Inputs,
-    Proposal,
-    Forward,
-    History,
-    AwaitDecision,
-    Readback,
-    AwaitCommit,
-    Commit,
-    Retiring,
+using common::align_up;
+using common::analyze_envelope_sync;
+using common::EnvelopeSyncInfo;
+using common::is_ragged_step;
+using common::kMaxGraphWidth;
+using common::kMaxTopLogprobs;
+using common::OutputStagingLayout;
+using common::StepMetaLayout;
+
+// Local token partitions must agree on the column order before an expert reduction.
+// The same layout drives backend preparation, workspace sizing and both FFN callers.
+struct MoeTokenLayout {
+    explicit MoeTokenLayout(const model::RankIdentity& rank, const ParallelCommBindings& comm);
+
+    [[nodiscard]] bool gathers_sp() const noexcept { return gather_sp_; }
+    [[nodiscard]] int capacity(int max_tokens) const;
+    [[nodiscard]] std::size_t workspace_bytes(int hidden, int max_tokens,
+                                              std::size_t backend_bytes) const;
+    void forward(const MoeFfnWeights& weights, ExpertBankId bank, const Tensor& norm, float epsilon,
+                 comm::MoeBackend& backend, std::size_t backend_bytes, Tensor residual, int tokens,
+                 int slot_tokens, ops::TokenValidity validity, bool sp_active, bool replicated,
+                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec,
+                 int sp_live_total = -1) const;
+
+private:
+    const model::RankIdentity& rank_;
+    const ParallelCommBindings& comm_;
+    bool gather_sp_;
 };
 
-struct PackedPrefill {
-    ops::RaggedSequenceView ragged, mtp_ragged, dflash_local_ragged;
-    std::int32_t sampled_count = 0;
+struct Qwen35InstanceState;
+
+using qwen::vision::VisionHostEntry;
+using qwen::vision::VisionItemStore;
+
+struct VisionPrefillArtifacts {
+    std::vector<std::int32_t> h_pos_3d;
+    Tensor vis_feats_t{};
+    std::vector<std::int32_t> h_vis_cols;
 };
 
-void validate_prefill_work(const ForwardWork&, std::uint32_t prefill_chunk);
-void validate_prefill_commit(const ForwardWork&, std::span<const CommitRow>);
+// These outputs outlive the trunk and share the arena with each later prefill phase.
+struct PrefillOutputs {
+    Tensor norm, raw, captures;
 
-struct ComputeOperation {
-    runtime::ExecutionRequest<ExecutionTypes> request;
-    runtime::CommandSequence last_command;
-    std::vector<ExecutionRow> rows;
-    std::vector<SamplingInput> sampling;
-    std::uint32_t width          = 0;
-    std::uint32_t batch          = 0;
-    std::uint32_t forward_row    = 0;
-    std::uint32_t forward_offset = 0;
-    std::uint32_t score_cursor   = 0;
-    std::uint32_t score_count    = 0;
-    ComputeStage stage           = ComputeStage::Inputs;
-    std::uint32_t decision_stage = 0;
-    bool read_drafts_for_masks   = false;
-    bool decision_requested      = false;
-    bool decision_supplied       = false;
-    bool result_published        = false;
-    bool cancelled               = false;
-    bool row_finished            = false;
-    bool graph_started           = false;
-    bool projected               = false;
-    std::vector<std::uint32_t> dead_positions;
-    PhysicalBatchShape shape;
-    std::optional<runtime::DecisionInput> decision;
-    std::optional<Commit> commit;
-    std::optional<Result> result;
-    std::vector<float> scores;
-    GpuExecutionObservation gpu;
-    AttentionWorkCounters attention;
-    std::optional<Tensor> input_embeddings;
-    std::optional<PackedPrefill> packed_prefill;
-    std::unique_ptr<execution::TextRun> text;
-    TargetGraphBody* graph_target = nullptr;
-    std::optional<speculative::NarrowedTargetPlan> narrowed;
-
-    [[nodiscard]] bool verifies_drafts() const noexcept {
-        return width > 1 && std::holds_alternative<DecodeWork>(request.work.operation);
-    }
-
-    [[nodiscard]] const speculative::RoundRoute& decode_route() const {
-        return narrowed ? narrowed->target_route : proposal_route();
-    }
-
-    [[nodiscard]] const speculative::RoundRoute& proposal_route() const {
-        return std::get<DecodeWork>(request.work.operation).plan->route();
-    }
-
-    ComputeOperation(runtime::ExecutionRequest<ExecutionTypes>&&);
-    ~ComputeOperation();
-};
-
-struct ContextOperation {
-    runtime::ExecutionRequest<ExecutionTypes> request;
-    runtime::CommandSequence last_command;
-};
-
-struct ProposalBuckets {
-    std::array<ops::ContextBucket, kMtpDecodeMaximumDrafts> values{};
-    std::size_t count = 0;
-
-    [[nodiscard]] std::span<const ops::ContextBucket> span() const {
-        return std::span(values).first(count);
+    template <class Arena>
+    static PrefillOutputs allocate(Arena& arena, std::int32_t hidden, std::int32_t tokens,
+                                   bool sample, bool mtp, std::int32_t capture_layers,
+                                   std::int32_t capture_tokens = -1) {
+        PrefillOutputs out{};
+        if (sample) { out.norm = arena.alloc_tensor(DType::BF16, {hidden, tokens}); }
+        if (mtp) { out.raw = arena.alloc_tensor(DType::BF16, {hidden, tokens}); }
+        if (capture_layers) {
+            const std::int32_t cap_toks = (capture_tokens > 0) ? capture_tokens : tokens;
+            out.captures = arena.alloc_tensor(DType::BF16, {capture_layers * hidden, cap_toks});
+        }
+        return out;
     }
 };
 
-class RankProgramImpl {
-public:
-    RankProgramImpl(const execution::Parameters&, const SequencePlanImpl&, DeviceContext&,
-                    const StartupObserver&);
-    ~RankProgramImpl();
+struct BatchedStepBinding {
+    common::SamplingStage sampling_stage{};
+    common::SamplingDecisions decisions{};
+    bool is_zero_src            = false;
+    bool is_spec                = false;
+    bool any_lp                 = false;
+    std::int32_t max_top_lp_k   = 0;
+    bool any_spec_grammar       = false;
+    bool split_head_decision    = false;
+    bool use_graph              = false;
+    std::int32_t B_act          = 0;
+    std::int32_t B              = 1;
+    std::int32_t W              = 1;
+    std::int32_t H              = 0;
+    std::int32_t T              = 1; // W * B
+    std::int32_t collective_slot_tokens = 0;
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
 
-    void validate_work(const Work&, runtime::FrameKind) const;
-    void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
-    void prepare_commit(runtime::ExecutionTicket, Commit&) const;
-    void start(runtime::ExecutionRequest<ExecutionTypes>&&);
-    void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
-    void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
-    void discard(runtime::ExecutionTicket, runtime::CommandSequence);
-    [[nodiscard]] std::optional<runtime::ExecutionEvent<ExecutionTypes>> poll();
-    void drain();
-    [[nodiscard]] RankMemoryUsage observe_resources() const;
-    [[nodiscard]] RankExecutionObservation retirement_observation() const noexcept;
-    void reset_measurement_peaks() noexcept;
-
-    void validate_row(const ExecutionRow&) const;
-    std::uint64_t next_validation_mark() const;
-    void install_residencies(const ContextWork&);
-    void initialize_inputs(ComputeOperation&);
-    void initialize_decode(ComputeOperation&, const DecodeWork&);
-    void initialize_forward(ComputeOperation&, const ForwardWork&);
-    void initialize_packed_prefill(ComputeOperation&, const ForwardWork&);
-    void initialize_score(ComputeOperation&, const ScoreWork&);
-    void upload_input(std::uint32_t width, std::uint32_t batch);
-    void upload_positions(std::uint32_t width, std::uint32_t batch);
-    void upload_ingress();
-    void begin_target(ComputeOperation&);
-    void begin_packed_target(ComputeOperation&);
-    void finish_packed_prefill(ComputeOperation&);
-    bool advance_target(ComputeOperation&);
-    void begin_draft(ComputeOperation&);
-    void narrow_target(ComputeOperation&);
-    void prepare_target_ingress(const ComputeOperation&, std::span<const std::uint32_t>);
-    Tensor draft_tokens(const speculative::RoundRoute&) const;
-    void readback_drafts(const speculative::RoundRoute&);
-    void prepare_verification(const speculative::RoundRoute& target,
-                              const speculative::RoundRoute& proposal);
-    void prepare_mtp_draft(ComputeOperation&);
-    [[nodiscard]] ProposalBuckets proposal_buckets(const speculative::RoundRoute&) const;
-    [[nodiscard]] ops::ContextBucket target_bucket() const;
-    void gather_mtp_conditioning(std::uint32_t batch);
-    void bind_mtp_draft_step(std::uint32_t batch, std::uint32_t step,
-                             const execution::CausalAttentionSubmit&);
-    void run_mtp_draft_step(std::uint32_t batch, std::uint32_t step, ops::ContextBucket,
-                            const execution::CausalAttentionSubmit& = {});
-    void bind_dflash_draft(const speculative::RoundRoute&, const execution::DraftReadoutSubmit&);
-    void run_dflash_draft(const speculative::RoundRoute&, std::span<const ops::ContextBucket>,
-                          const execution::DraftReadoutSubmit& = {});
-    void project_decode(std::uint32_t batch, std::uint32_t width);
-    void decide_decode(const speculative::RoundRoute& target,
-                       const speculative::RoundRoute& proposal);
-    void readback_result(std::uint32_t batch, const speculative::RoundRoute* route = nullptr);
-    GraphPreparationSample initialize_graphs(GraphPreparationMode = GraphPreparationMode::Complete);
-    void release_graphs();
-    void append_draft_history(ComputeOperation&);
-    void append_draft_history(std::uint32_t batch, ops::KVCacheAppendPrefixExecutionEnvelope);
-    void commit_draft_history(ComputeOperation&);
-    void align_mtp_history(ComputeOperation&);
-    void align_packed_mtp_history(const ComputeOperation&);
-    void rebuild_mtp_history(std::uint32_t batch, std::uint32_t width);
-    void execute_decode_commit(std::uint32_t batch, std::uint32_t width, bool repair, bool counts,
-                               const SectionRecorder& repair_section = {},
-                               const SectionRecorder& counts_section = {});
-    void request_decision(ComputeOperation&);
-    void launch_decision(ComputeOperation&);
-    void launch_commit(ComputeOperation&);
-    void launch_score(ComputeOperation&);
-    void publish_result(ComputeOperation&);
-    void retire_compute();
-    void progress();
-    [[nodiscard]] ComputeOperation& require_compute(runtime::ExecutionTicket);
-    [[nodiscard]] const ComputeOperation& require_compute(runtime::ExecutionTicket) const;
-    [[nodiscard]] ops::SamplingConfig sampling_config(const ExecutionRow&, const SamplingInput&,
-                                                      std::size_t compact_row) const;
-#if NINFER_TARGET_V100
-    void wait_gdn_fold(cudaStream_t stream, bool clear_pending = true);
-#endif
-
-    const execution::Parameters& parameters;
-    DeviceContext& device;
-    const std::uint32_t capacity;
-    const std::uint32_t max_concurrency;
-    const std::shared_ptr<const BatchExecutionPlan> batch_execution;
-    const std::shared_ptr<const speculative::DecodeGraphRoutes> decode_routes;
-    const std::uint32_t prefill_chunk;
-    const std::uint32_t draft_window;
-    const SpeculativeBackend backend;
-    const ProposalHead proposal_head;
-    const bool use_cuda_graph;
-    const KvCacheStorage kv_storage;
-    const WorkspaceSpec workspace_plan;
-    Resources resources;
-    std::unique_ptr<context::ContextStorage> storage;
-    std::unique_ptr<context::ContextMigration> compute_actions;
-    std::unique_ptr<context::ContextMigration> context_actions;
-    std::unique_ptr<ContextOperation> context_operation;
-    PinnedHostBuffer context_counts;
-    std::vector<Residency> residencies;
-    mutable std::vector<std::uint64_t> validation_marks;
-    mutable std::uint64_t validation_generation = 0;
-    std::size_t workspace_peak                  = 0;
-    std::unique_ptr<ComputeOperation> compute;
-    CudaCompletionEvent result_ready;
-    CudaCompletionEvent drafts_ready;
-    CudaCompletionEvent compute_retired;
-    CudaCompletionEvent context_ready;
-    CudaEventTimer prefill_timer;
-    runtime::ExecutionGpuTimer gpu_timer;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
-    std::unique_ptr<models::DecodeGraphSuite> graphs;
-    std::optional<GraphMemorySummary> graph_memory;
-    std::size_t workspace_lifetime_peak = 0;
-#if NINFER_TARGET_V100
-    cudaStream_t gdn_fold_stream_ = nullptr;
-    cudaEvent_t gdn_fold_ready_   = nullptr;
-    cudaEvent_t gdn_fold_done_    = nullptr;
-    bool gdn_fold_pending_        = false;
-    DeviceBuffer gdn_fold_meta_;
-    Tensor gdn_fold_source_offsets_;
-    Tensor gdn_fold_destination_offsets_;
-    Tensor gdn_fold_accepted_columns_;
-#endif
+    Tensor d_host_tok;
+    Tensor d_pos;
+    Tensor d_ppos;
+    Tensor d_rpos;
+    Tensor d_prpos;
+    Tensor d_rows;
+    Tensor d_live;
+    Tensor d_gpuprev;
+    Tensor d_ext;
+    Tensor d_vcol;
+    Tensor d_sst;
+    Tensor d_dst;
+    Tensor d_emben;
+    common::SamplingBatchView sampling{};
+    ops::StateImageBatchView state_view{};
+    ops::PagedKvTrackView main_kv{};
+    ops::PagedKvTrackView mtp_kv{};
+    std::optional<ops::PagedKvTrackView> df_full_kv;
+    Tensor ltok_t;
+    std::span<const model::SpecCaptureTarget> spec_capture_targets{};
 };
 
-} // namespace ninfer::models::qwen3_5::detail
+struct PendingDecisionState {
+    bool active                 = false;
+    model::StepId step_id       = 0;
+    model::DecisionStage stage  = model::DecisionStage::HeadSampling;
+    BatchedStepBinding binding{};
+    EnvelopeSyncInfo sync_info{};
+};
+
+struct Qwen35StepExecutor final : public GpuStepExecutor {
+    Qwen35InstanceState& st;
+
+    Tensor g_resolved_tok;
+    Tensor g_norm_h;
+    Tensor g_raw_h;
+    Tensor g_dflash_cap;
+    Tensor g_dflash_relay;
+    Tensor g_pp_in;
+    Tensor g_pp_out;
+    Tensor g_out_tokens;
+    Tensor g_sampled_logprobs;
+    Tensor g_top_token_ids;
+    Tensor g_top_logprobs;
+    Tensor g_drafts;
+    Tensor g_draft_step;
+    Tensor g_verify_ids;
+    Tensor g_verify_pos;
+    Tensor g_verify_rpos;
+    Tensor g_licensed_tokens;
+    Tensor g_licensed_counts;
+    Tensor g_commit_col;
+    Tensor g_accept_cnt;
+    Tensor g_mtp_prev_h;
+    Tensor g_mtp_raw_a;
+    Tensor g_mtp_raw_b;
+    Tensor g_mtp_norm;
+    Tensor g_mtp_pos_cur;
+    Tensor g_mtp_rpos_cur;
+    Tensor g_df2_cids;
+    Tensor g_df2_pq;
+    Tensor g_df2_conf;
+
+    std::uint32_t local_cp_rank  = 0;
+    std::uint32_t local_cp_size  = 1;
+    std::uint32_t vtp_replicas   = 1;
+    std::int32_t max_active_seqs = 0;
+    CompletionEvent pp_ctrl_ev_a;
+    CompletionEvent pp_ctrl_ev_b;
+    std::vector<bool> slot_had_output;
+    std::vector<OutputStagingLayout> slot_output_layout;
+    std::vector<PendingDecisionState> pending_decisions;
+    std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
+                       common::DecodeGraphKeyHash>
+        offload_stages;
+
+    // P1-1: Reusable host scratch buffers for execute_ragged (0 heap allocs per steady-state step).
+    struct RaggedHostScratch {
+        std::vector<std::size_t> active_indices;
+        std::vector<std::int32_t> h_tokens;
+        std::vector<std::int32_t> h_pos_1d;
+        std::vector<std::int32_t> h_cu;
+        std::vector<std::int32_t> h_rows;
+        std::vector<std::int64_t> h_src_st;
+        std::vector<std::int64_t> h_dst_st;
+        std::vector<std::int32_t> h_sample_cols;
+        std::vector<std::int32_t> h_sample_rows;
+        std::vector<std::int32_t> h_skip_first;
+        std::vector<std::int32_t> h_prev_active;
+        std::vector<std::int32_t> h_pair_cu;
+        std::vector<std::int32_t> h_mtp_ones;
+        std::vector<MtpVisionEmbeddings> mtp_vision;
+    } ragged_scratch;
+
+    explicit Qwen35StepExecutor(Qwen35InstanceState& state);
+
+    [[nodiscard]] static std::size_t
+    required_graph_scratch_bytes(const Qwen35Config& cfg, std::int32_t max_graph_b,
+                                 std::int32_t max_w, bool enable_mtp, bool enable_dflash,
+                                 bool enable_pp,
+                                 const common::dflash::DFlashPpRelayPlan& dflash_relay);
+
+    void bind_graph_scratch();
+    [[nodiscard]] MemorySpan arena_span(const ArenaBacking& a) const noexcept;
+    [[nodiscard]] Tensor meta_tensor(std::size_t off, DType dt,
+                                     std::initializer_list<std::int32_t> dims) const;
+    [[nodiscard]] bool is_token_authority() const noexcept;
+    [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) noexcept;
+    void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
+
+
+    common::StagedSampling stage_prefill_sampling(const GpuStepContext& ctx, std::int32_t batch);
+
+    [[nodiscard]] ops::LogprobOutputs make_batched_logprob_outputs(
+        std::int32_t B, std::int32_t W, bool enabled,
+        std::int32_t top_lp_k = kMaxTopLogprobs) const;
+    void enqueue_batched_output_d2h(std::uint32_t flight_slot, const BatchedStepBinding& b,
+                                    MemorySpan staging, const ExecutionView& exec);
+
+    void execute_zero_source_non_spec(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+    [[nodiscard]] VisionPrefillArtifacts prepare_vision_and_mrope(
+        const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
+        const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
+        bool any_mrope);
+    StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+
+    void pack_draft_valid(std::byte* pin, const std::int32_t* extents, int rows, int width) const;
+    [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
+                                                       const EnvelopeSyncInfo& si, bool is_spec);
+    void run_decode_split_body(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,
+                               const BatchedStepBinding& b, WorkspaceArena& ws,
+                               const ExecutionView& exec);
+    void run_decode_split_head(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
+                               WorkspaceArena& ws, const ExecutionView& exec);
+
+    void run_spec_proposal_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                                 WorkspaceArena& ws, const ExecutionView& exec);
+    void run_spec_target_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                               WorkspaceArena& ws, const ExecutionView& exec);
+    [[nodiscard]] std::span<const model::SpecCaptureTarget>
+    bind_capture_targets(const model::StepCommand& cmd);
+    void capture_speculative_checkpoints(const BatchedStepBinding& b,
+                                         const ops::LinearReplayRecordView* replay,
+                                         const Tensor& raw, const Tensor& features,
+                                         const Tensor& positions, WorkspaceArena& ws,
+                                         const ExecutionView& exec);
+    void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
+                                 const ExecutionView& exec);
+
+    StepSubmitStatus run_batched_step_pipeline(const GpuStepContext& ctx,
+                                               const EnvelopeSyncInfo& si,
+                                               const BatchedStepBinding& b);
+    StepSubmitStatus execute_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+
+    mutable GpuStepFailure comm_failure{UINT32_MAX, {}};
+    [[nodiscard]] const GpuStepFailure* unrecoverable_error() const noexcept override;
+    StepSubmitStatus execute_step(const GpuStepContext& ctx) override;
+    [[nodiscard]] std::optional<model::DecisionNeeded>
+    poll_decision(const model::StepCommand& command, std::uint64_t now_ns) override;
+    StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override;
+    std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand& cmd,
+                                                          ConstMemorySpan staging) override;
+    void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
+};
+
+struct Qwen35InstanceState {
+    model::ModelLoadOptions config;
+    comm::CommSelectionPolicy comm_policy = comm::CommSelectionPolicy::auto_select();
+    ops::EpWireFormat ep_wire_format      = ops::EpWireFormat::Bf16;
+    bool offload_moe                      = false;
+    std::int32_t max_active_seqs          = 0;
+    std::int32_t max_graph_batch          = 1;
+    Qwen35Config model_cfg;
+    model::ExecutionTopology topo;
+    DeviceContext dev_ctx;
+    Qwen35ContextLayout ctx_layout;
+    Qwen35Weights weights;
+    std::shared_ptr<const text::Tokenizer> tok;
+
+    std::shared_ptr<std::atomic<bool>> comm_stop = std::make_shared<std::atomic<bool>>(false);
+    std::vector<std::unique_ptr<comm::CollectiveGroup>> comm_groups;
+    std::unique_ptr<comm::PpStageLink> pp_prev_link;
+    std::unique_ptr<comm::PpStageLink> pp_next_link;
+    std::unique_ptr<common::StageProgramRuntime> stage_rt;
+    std::optional<ExecutionView> pipeline_exec_storage;
+
+    std::optional<StageExpertCache> expert_cache;
+    std::vector<std::unique_ptr<comm::MoeBackend>> moe_pool;
+    common::EplbModelHost eplb_host;
+    ParallelCommBindings comm_bindings{};
+
+    std::unique_ptr<Qwen35TextExecutor> text_exec;
+    std::unique_ptr<Qwen35MtpExecutor> mtp_exec;
+    std::unique_ptr<common::dflash::DFlashExecutor> dflash_exec;
+    common::dflash::DFlashPpRelayPlan dflash_relay{};
+    std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
+    std::unique_ptr<qwen::vision::QwenVisionEncoder> vision_encoder;
+    VisionItemStore vision_store;
+    vision::VisionPoolPlan vision_pool_plan{};
+    DeviceBuffer vision_output_dev;
+    std::optional<vision::VisionOutputPool> vision_output_pool;
+    std::optional<qwen::vision::VisionStagingRing> vision_staging_ring;
+    common::DecodeGraphSuite graph_suite;
+
+    std::uint32_t max_flight_slots = 4U;
+    DeviceBuffer aux_dev;
+    FixedAuxPool aux_pool;
+    DeviceBuffer ws_dev;
+    WorkspaceArena ws_arena;
+    ops::LinearReplayRecordLayout replay_layout{};
+    DeviceBuffer replay_backing;
+    DeviceBuffer last_tokens_dev;
+    common::VtpPeerTopology vtp_peers;
+    std::optional<common::ShardedPenaltyState> penalties;
+    StepMetaLayout meta_layout{};
+    std::vector<PinnedHostBuffer> slot_meta_pinned;
+    std::vector<PinnedHostBuffer> slot_decision_pinned;
+    std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
+    std::vector<CompletionEvent> proposal_ready_events;
+    DeviceBuffer fixed_meta_dev;
+    DeviceBuffer graph_scratch_dev;
+    DeviceBuffer ragged_meta_dev;
+    DeviceBuffer ragged_mtp_previous_hidden; // Live across the captured text trunk
+    std::vector<PinnedHostBuffer> slot_ragged_meta_pinned;
+    ArenaBacking zone3_device_arena;
+    std::optional<ArenaBacking> zone3_host_arena;
+    std::optional<StartupMemoryPlanner> mem_planner;
+    DeviceMemorySnapshot post_zone3_snap{};
+    std::size_t warmup_scratch_bytes = 0;
+    std::uint32_t model_max_pos      = 0;
+    common::ContextCapacitySummary capacity_summary{};
+    std::uint32_t effective_max_context_tokens = 0;
+
+    std::unique_ptr<Qwen35StepExecutor> step_executor;
+    std::unique_ptr<comm::PdTransferHub> pd_hub;
+    std::unique_ptr<GpuExecutionBackend> gpu_backend;
+    std::unique_ptr<model::MultimodalPreprocessor> mm_preprocessor;
+    model::ModelRuntimeDescriptor runtime_desc{};
+
+    explicit Qwen35InstanceState(model::ModelLoadOptions opt);
+    ~Qwen35InstanceState();
+
+    void init_comm_groups();
+    void init_moe_backends(std::int32_t max_tok, bool offload_moe_flag);
+    void build_runtime_descriptor(std::uint32_t max_seqs);
+    [[nodiscard]] model::ModelWarmupReport warmup_once(const model::ModelWarmupOptions& opts,
+                                                       const common::GraphCapturePlan& graphs);
+    [[nodiscard]] model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts);
+};
+
+[[nodiscard]] std::unique_ptr<model::MultimodalPreprocessor>
+make_qwen35_multimodal_preprocessor(const Qwen35Config& model_cfg,
+                                    const Qwen35ContextLayout& ctx_layout,
+                                    std::shared_ptr<const text::Tokenizer> tok,
+                                    VisionItemStore& vision_store,
+                                    std::size_t media_cache_bytes        = std::size_t{512} << 20,
+                                    std::uint32_t max_vision_unit_tokens = 0U,
+                                    const vision::VisionOutputPool* pool = nullptr);
+
+} // namespace ninfer::models::qwen3_5

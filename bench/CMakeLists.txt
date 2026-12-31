@@ -1,29 +1,134 @@
-include(cmake/NinferBenchmarks.cmake)
-include(ops/benchmarks.cmake)
-if(NINFER_ENABLE_DISTRIBUTED AND NINFER_BUILD_ENGINE)
-  add_executable(ninfer_collective_bench distributed/collective.cpp)
-  ninfer_internal_includes(ninfer_collective_bench)
-  target_link_libraries(ninfer_collective_bench PRIVATE
-    ninfer_distributed_control ninfer_ops ninfer_product_config)
-endif()
-if(NINFER_BUILD_ENGINE)
-  include(inference/benchmarks.cmake)
-  include(context_cost/benchmarks.cmake)
-  include(models/qwen3_5/benchmarks.cmake)
-  include(models/qwen4/benchmarks.cmake)
-endif()
-
-if(NINFER_TARGET STREQUAL "rtx5090")
-  add_executable(ninfer_cpu_execution_bench cpu/execution_bench.cpp)
-  ninfer_internal_includes(ninfer_cpu_execution_bench)
-  target_link_libraries(ninfer_cpu_execution_bench PRIVATE ninfer_cpu_executor)
+if(TARGET ninfer_ops_linear)
+  add_executable(ninfer_bench_linear
+    ops/linear/main.cu)
+  ninfer_apply_target_private_defines(ninfer_bench_linear)
+  target_link_libraries(ninfer_bench_linear PRIVATE
+    ninfer_ops_linear
+    ninfer_ops_weight_preparer
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal
+    ${CMAKE_DL_LIBS})
+  ninfer_gpu_library(ninfer_bench_linear)
+  ninfer_apply_warnings(ninfer_bench_linear)
 endif()
 
-add_executable(ninfer_expert_cache_bench core/expert_cache.cu)
-ninfer_internal_includes(ninfer_expert_cache_bench)
-target_link_libraries(ninfer_expert_cache_bench PRIVATE ninfer_artifact ninfer_core)
+if(TARGET ninfer_ops_base)
+  add_executable(ninfer_bench_normalization_stem
+    ops/base/bench_normalization_stem.cu)
+  target_link_libraries(ninfer_bench_normalization_stem PRIVATE
+    ninfer_ops_base
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_normalization_stem)
+  ninfer_apply_warnings(ninfer_bench_normalization_stem)
+endif()
 
-add_executable(ninfer_memory_bandwidth_bench ../tools/hbm_bandwidth_probe.cu)
-ninfer_internal_includes(ninfer_memory_bandwidth_bench)
-target_include_directories(ninfer_memory_bandwidth_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(ninfer_memory_bandwidth_bench PRIVATE CUDA::cudart)
+if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)
+  add_executable(ninfer_bench_base
+    ops/base/main.cu)
+  target_link_libraries(ninfer_bench_base PRIVATE
+    ninfer_ops_base
+    ninfer_ops_weight_preparer
+    ninfer_ops_linear
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_base)
+  ninfer_apply_warnings(ninfer_bench_base)
+endif()
+
+if(TARGET ninfer_ops_attention AND TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)
+  add_executable(ninfer_bench_attention
+    ops/attention/main.cu)
+  target_link_libraries(ninfer_bench_attention PRIVATE
+    ninfer_ops_attention
+    ninfer_ops_base
+    ninfer_ops_linear
+    ninfer_ops_weight_preparer
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_attention)
+  ninfer_apply_warnings(ninfer_bench_attention)
+endif()
+
+if(TARGET ninfer_ops_linear_attention AND TARGET ninfer_ops_linear)
+  add_executable(ninfer_bench_linear_attention
+    ops/linear_attention/main.cu)
+  target_link_libraries(ninfer_bench_linear_attention PRIVATE
+    ninfer_ops_linear_attention
+    ninfer_ops_linear
+    ninfer_ops_weight_preparer
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_linear_attention)
+  ninfer_apply_warnings(ninfer_bench_linear_attention)
+endif()
+
+if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_linear)
+  add_executable(ninfer_bench_moe
+    ops/moe/main.cu)
+  target_link_libraries(ninfer_bench_moe PRIVATE
+    ninfer_ops_moe
+    ninfer_ops_linear
+    ninfer_ops_weight_preparer
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_moe)
+  ninfer_apply_warnings(ninfer_bench_moe)
+endif()
+
+if(TARGET ninfer_ops_base)
+  add_executable(ninfer_bench_comm
+    comm/ninfer_bench_comm.cpp)
+  target_link_libraries(ninfer_bench_comm PRIVATE
+    ninfer_comm
+    ninfer_ops_base
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_apply_warnings(ninfer_bench_comm)
+endif()
+
+if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_base)
+  add_executable(ninfer_test_moe_dist
+    comm/ninfer_test_moe_dist.cpp)
+  target_link_libraries(ninfer_test_moe_dist PRIVATE
+    ninfer_comm
+    ninfer_ops_moe
+    ninfer_ops_base
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_apply_warnings(ninfer_test_moe_dist)
+endif()
+
+if(TARGET ninfer_models_common)
+  add_executable(ninfer_test_l2_runtime_dist
+    comm/ninfer_test_l2_runtime_dist.cpp)
+  target_link_libraries(ninfer_test_l2_runtime_dist PRIVATE
+    ninfer_models_common
+    ninfer_distributed
+    ninfer_comm
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_apply_warnings(ninfer_test_l2_runtime_dist)
+endif()
+
+if(TARGET ninfer_ops_residual)
+  add_executable(ninfer_bench_residual
+    ops/residual/main.cu)
+  target_link_libraries(ninfer_bench_residual PRIVATE
+    ninfer_ops_residual
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_residual)
+  ninfer_apply_warnings(ninfer_bench_residual)
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
+endif()

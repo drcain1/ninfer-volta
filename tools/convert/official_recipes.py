@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from .deepseek_v41 import deepseek_v41_f4f8, deepseek_v41_spark_exl3
 from .methods import (
     AuxiliaryValue,
     cast_direct,
-    fp8_row_maxabs,
-    fp8_block_maxabs,
-    grouped_mse,
     import_encoded,
-    stored_scale_mse,
+    quantize_fp4_g256,
+    quantize_fp8_block,
+    quantize_fp8_row,
+    quantize_grouped,
+    quantize_stored_scale,
 )
 from .proposal import add_official_proposal
 from .recipe import AuxiliaryReference
@@ -23,10 +25,11 @@ Q5 = "q5_g64_fp16"
 Q6 = "q6_g64_fp16"
 Q8 = "q8_g32_fp16"
 FP8 = "fp8_e4m3fn_row_bf16"
+FP8_BLOCK_FP32 = "fp8_e4m3fn_block128x128_fp32"
 
 
 def _assign(recipe, name, format, *, source=None):
-    method = grouped_mse if format in (Q4, Q5, Q6, Q8) else cast_direct
+    method = quantize_grouped if format in (Q4, Q5, Q6, Q8) else cast_direct
     recipe.assign(name, format=format, method=method, source=source)
 
 
@@ -167,7 +170,7 @@ def qwen3_8_27b_nvfp4(model, recipe, sources):
         raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
     _optional(model, recipe)
     quantized = sources["quantized"]
-    recipe.assign("text/token_embedding", format=FP8, method=fp8_row_maxabs)
+    recipe.assign("text/token_embedding", format=FP8, method=quantize_fp8_row)
     for name, parameter in model.parameters.items():
         if not name.startswith("text/") or name == "text/token_embedding":
             continue
@@ -194,7 +197,7 @@ def qwen3_8_flash_next(model, recipe, sources):
         mapping="qwen4_exp_v1",
         nvidia_nvfp4="preserve_codes_scales; RN_FP32(1/multiplier) divisors",
         nvidia_mtp="preserve_e4m3fn_codes_bf16_block128x128_scales",
-        stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
+        quantize_stored_scale="g16_fp64_min_mse_e4m3fn",
         q_gate_order="all_query_heads_then_all_gate_heads",
         convolution_order="tap_channel",
     )
@@ -393,7 +396,7 @@ def qwen3_8_flash_next(model, recipe, sources):
             ],
             shape=(rows, k),
             format="nf4_g16_e4m3fn",
-            method=stored_scale_mse,
+            method=quantize_stored_scale,
             order=(4, shard),
         )
 
@@ -404,7 +407,7 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
         raise ValueError("qwen4_35b_a3b requires Qwen4MoE mathematics")
     recipe.provenance.update(
         mapping="qwen4_moe_v1",
-        stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
+        quantize_stored_scale="g16_fp64_min_mse_e4m3fn",
         nvfp4_matrix_divisor="per-expert RN_FP32(2688 / amax), 1 for a zero matrix",
         qsa_input_order="key_value_index_key_query_output_gate_index_query",
         q_gate_order="all_query_heads_then_all_gate_heads",
@@ -449,7 +452,7 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
                 recipe.share(prefix + "context_" + role, prefix + role)
     for name, parameter in model.parameters.items():
         if name in ("text/token_embedding", "text/output_head"):
-            recipe.assign(name, format=FP8, method=fp8_row_maxabs)
+            recipe.assign(name, format=FP8, method=quantize_fp8_row)
         elif (
             name.startswith(("text/", "mtp/"))
             and parameter.projection
@@ -462,7 +465,7 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
             and not name.endswith(("/gdn/a_projection", "/gdn/b_projection"))
         ):
             recipe.assign(
-                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+                name, format=FP8, method=quantize_fp8_row, activation_policy="AllowA8"
             )
     if "mtp" in model.components:
         for role in ("token_embedding", "output_head"):
@@ -473,7 +476,7 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
     )
     bank = dict(
         format="nvfp4",
-        method=stored_scale_mse,
+        method=quantize_stored_scale,
         layout="batched_block_scale_k16_m128x4_v1",
     )
     for component in ("text", "mtp"):
@@ -520,7 +523,7 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
                 ],
                 shape=(rows, width),
                 format="nf4_g16_e4m3fn",
-                method=stored_scale_mse,
+                method=quantize_stored_scale,
                 layout="row_paged_g16_4k_v1",
                 order=(4, layer, shard),
             )
@@ -581,7 +584,7 @@ def qwen4_ngram_q8(model, recipe, sources):
         model,
         recipe,
         fmt="q8_g32_fp16",
-        method=grouped_mse,
+        method=quantize_grouped,
         layout="row_paged_g32_4k_v1",
         precision_tag="q8",
     )
@@ -748,7 +751,7 @@ def glm5next(model, recipe, sources):
                 parts,
                 shape=shape,
                 format="fp8_e4m3fn_block128x128_bf16",
-                method=fp8_block_maxabs,
+                method=quantize_fp8_block,
                 order=(2, 1, order),
             )
         for role in ("gate", "up", "down"):
@@ -756,6 +759,111 @@ def glm5next(model, recipe, sources):
             recipe.use(
                 name, model.parameters[name].inputs[0], activation_policy="AllowA8"
             )
+
+
+def _glm_hf_experts(model, recipe, prefix, placement, *, perf):
+    """Interleave complete gate/up matrices by expert, with a separate down bank."""
+    cfg = model.config
+    h, i, e = (
+        cfg[k] for k in ("hidden_size", "moe_intermediate_size", "n_routed_experts")
+    )
+    matrices = {}
+    for role in ("gate", "up", "down"):
+        source = model.parameters[prefix + role].source
+        if source.encoding() != FP8_BLOCK_FP32 or len(source.matrix_sources) != e:
+            raise ValueError(f"{prefix}{role}: expected HF block FP8 expert matrices")
+        matrices[role] = source.matrix_sources
+    for roles, shape, order in (
+        (("gate", "up"), (e, 2 * i, h), 0),
+        (("down",), (e, h, i), 1),
+    ):
+        parts = []
+        for j in range(e):
+            for role in roles:
+                parts.append((prefix + role, j * i * h, (j + 1) * i * h, matrices[role][j]))
+        recipe.parent(
+            parts,
+            shape=shape,
+            format="fp4_e2m1_g256_fp32" if perf else FP8_BLOCK_FP32,
+            method=quantize_fp4_g256 if perf else import_encoded,
+            order=(*placement, order),
+        )
+    recipe.assign(prefix + "*", activation_policy="AllowA8")
+
+
+def _glm5next_recipe(model, recipe, *, perf):
+    cfg = model.config
+    if cfg["architectures"] != ["Glm5NextForCausalLM"]:
+        raise ValueError("expected GLM5Next mathematics")
+    recipe.provenance.update(
+        mapping="glm5next",
+        source_representation="hf_fp8",
+        default_proposal_format=FP8,
+        convolution_order="tap_then_qkv_channels",
+    )
+    if perf:
+        recipe.provenance.update(
+            quantize_fp4_g256="lp3.0",
+            quantize_fp8_row="src_block_zero_clip",
+        )
+    recipe.place("text/*", (0,))
+    if "vision" in model.components:
+        recipe.place("vision/*", (1,))
+    _glm_dflash2(model, recipe)
+    layers = [
+        (f"text/layers/{i}/", attention, mlp, (3, i))
+        for i, (attention, mlp) in enumerate(
+            zip(cfg["layer_types"], cfg["mlp_layer_types"])
+        )
+    ]
+    if "mtp" in model.components:
+        recipe.place("mtp/*", (2, 0))
+        for role in ("token_embedding", "output_head"):
+            recipe.share("mtp/" + role, "text/" + role)
+        layers.append(("mtp/layers/0/", "deepseek_sparse_attention", "sparse", (2, 1)))
+    projections = []
+    for prefix, attention, mlp, placement in layers:
+        if attention == "deepseek_sparse_attention":
+            p = prefix + "attention/"
+            recipe.group((p + "latent", p + "query_a"))
+            recipe.group((p + "index_key", p + "pool_gate", p + "index_weight"))
+            recipe.separate((p + "query_b", p + "index_query"))
+            projections.extend(p + r for r in ("latent", "query_a", "query_b", "output"))
+        elif perf:
+            recipe.assign(
+                tuple(prefix + "kda/" + r for r in ("query", "key", "value", "output")),
+                format=FP8,
+                method=quantize_fp8_row,
+                activation_policy="AllowA8",
+            )
+        if mlp == "sparse":
+            _glm_hf_experts(model, recipe, prefix + "moe/experts/", placement, perf=perf)
+        ffn = prefix + ("moe/shared/" if mlp == "sparse" else "mlp/")
+        projections.extend(ffn + r for r in ("gate", "up", "down"))
+
+    for name in projections:
+        if model.parameters[name].source.encoding() != FP8_BLOCK_FP32:
+            raise ValueError(f"{name}: expected HF block FP8 with FP32 multipliers")
+    recipe.assign(
+        projections,
+        format=FP8 if perf else FP8_BLOCK_FP32,
+        method=quantize_fp8_row if perf else import_encoded,
+        activation_policy="AllowA8",
+    )
+
+    if perf and ("mtp" in model.components or "dflash2" in model.components):
+        add_official_proposal(recipe)
+        recipe.place("proposal/*", (2, 3))
+
+
+def glm5next_fp8_orig(model, recipe, sources):
+    """Preserve HF block FP8 codes, FP32 multipliers and unquantized weights."""
+    _glm5next_recipe(model, recipe, perf=False)
+
+
+def glm5next_f4f8_perf(model, recipe, sources):
+    """Fit routed experts to E2M1 G256 and use FP8 rows for large projections."""
+    _glm5next_recipe(model, recipe, perf=True)
 
 
 def glm5next_fp4_local(model, recipe, sources):
@@ -889,79 +997,13 @@ def glm5next_fp4_local(model, recipe, sources):
                 )
 
 
-def inkling2(model, recipe, sources):
-    """Preserve native Inkling-2 BF16/NVFP4_MUL/MXFP8 representations and layouts."""
-    if model.config["architectures"] != ["Inkling2ForCausalLM"]:
-        raise ValueError("inkling2 requires Inkling2 mathematics")
-    cfg = model.config
-    recipe.provenance.update(
-        mapping="inkling2_v1",
-        moe_w13_order="deinterleaved_gate_then_up",
-        vocab_padding="truncated_64_aligned_zero_padded",
-        dspark_fold="offline_fp64_unembed_hidden_out",
-    )
-    recipe.place("text/*", (0,))
-    if "vision" in model.components:
-        recipe.place("vision/*", (1, 0))
-    if "dspark" in model.components:
-        for role in ("token_embedding", "embed_norm", "output_head"):
-            recipe.share("dspark/" + role, "text/" + role)
-        recipe.place("dspark/*", (2, 0))
-
-    h = cfg["hidden_size"]
-    intermediate = cfg["intermediate_size"]
-    experts = cfg["n_routed_experts"]
-    width = h * intermediate
-    for layer in range(cfg["num_hidden_layers"]):
-        p = f"text/layers/{layer}/moe/experts/"
-        gate_param = model.parameters[p + "gate"]
-        fmt = gate_param.direct_format
-        matrices = {
-            role: model.parameters[p + role].source.matrix_sources
-            for role in ("gate", "up", "down")
-        }
-        if any(len(values) != experts for values in matrices.values()):
-            raise ValueError(f"{p}: expert bank must retain individual matrix sources")
-        gu_parts, down_parts = [], []
-        for expert in range(experts):
-            first, last = expert * width, (expert + 1) * width
-            for role in ("gate", "up"):
-                gu_parts.append((p + role, first, last, matrices[role][expert]))
-            down_parts.append((p + "down", first, last, matrices["down"][expert]))
-        if fmt == "nvfp4_mul":
-            method, layout, policy = (
-                import_encoded,
-                "batched_block_scale_k16_m128x4_v1",
-                "A16Only",
-            )
-        elif fmt == "mxfp8":
-            method, layout, policy = import_encoded, "row_group_scale_v1", "AllowA8"
-        elif fmt == "bf16":
-            method, layout, policy = cast_direct, "contiguous_le_v1", "A16Only"
-        else:
-            raise ValueError(f"{p}: unsupported expert format {fmt!r}")
-        for parts, shape, order in (
-            (gu_parts, (experts, 2 * intermediate, h), 0),
-            (down_parts, (experts, h, intermediate), 1),
-        ):
-            recipe.parent(
-                parts,
-                shape=shape,
-                format=fmt,
-                method=method,
-                layout=layout,
-                order=(3, layer, order),
-            )
-        for role in ("gate", "up", "down"):
-            name = p + role
-            for input_name in model.parameters[name].inputs:
-                recipe.use(name, input_name, activation_policy=policy)
-
-
 RECIPES = {
+    "deepseek_v41_spark_exl3": deepseek_v41_spark_exl3,
+    "deepseek_v41_f4f8": deepseek_v41_f4f8,
     "glm5next": glm5next,
+    "glm5next_fp8_orig": glm5next_fp8_orig,
+    "glm5next_f4f8_perf": glm5next_f4f8_perf,
     "glm5next_fp4_local": glm5next_fp4_local,
-    "inkling2": inkling2,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,

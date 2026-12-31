@@ -1,56 +1,60 @@
-#include "models/qwen4/ple/hash.h"
+#include "qwen4/ple/hash.h"
 
 #include <algorithm>
-#include <limits>
+#include <bit>
 #include <stdexcept>
 
 namespace ninfer::models::qwen4::ple {
 
-TokenHasher::TokenHasher(const HashControls& controls) {
-    std::copy(controls.multipliers.begin(), controls.multipliers.end(), multipliers_.begin());
-    for (std::size_t h = 0; h < kHeads; ++h) {
-        if (controls.vocab_sizes[h] <= 0 || controls.offsets[h] < 0 ||
-            std::uint64_t(controls.offsets[h]) > std::numeric_limits<std::uint32_t>::max() ||
-            std::uint64_t(controls.vocab_sizes[h] - 1) >
-                std::numeric_limits<std::uint32_t>::max() - std::uint64_t(controls.offsets[h]))
-            throw std::invalid_argument("PLE hash head exceeds U32 rows");
-        const auto vocab = static_cast<std::uint64_t>(controls.vocab_sizes[h]);
-        // floor(2^64 / vocab) underestimates the unsigned quotient by at most one.
-        heads_[h] = {vocab,
-                     vocab == 1 ? 0 : static_cast<std::uint64_t>((__uint128_t{1} << 64) / vocab),
-                     static_cast<std::uint32_t>(controls.offsets[h])};
+void TokenBatch::validate() const {
+    if (ids.empty() || tails.empty()) throw std::invalid_argument("empty PLE batch");
+    if (!offsets.empty()) {
+        if (offsets.size() != tails.size() + 1 || offsets.front() != 0 ||
+            offsets.back() != ids.size() || !std::ranges::is_sorted(offsets) ||
+            !valid_columns.empty())
+            throw std::invalid_argument("invalid PLE packed sequence offsets");
+    } else if (ids.size() % tails.size() ||
+               (!valid_columns.empty() &&
+                (valid_columns.size() != tails.size() ||
+                 std::ranges::max(valid_columns) > ids.size() / tails.size()))) {
+        throw std::invalid_argument("invalid PLE batch extents");
     }
+    for (const auto& tail : tails)
+        if (tail[0] < -1 || tail[1] < -1) throw std::invalid_argument("invalid PLE token tail");
 }
 
-void TokenHasher::hash(std::span<const std::int32_t> ids, std::array<std::int32_t, 2> tail,
-                       std::int32_t eos, std::span<std::uint32_t> output) const {
-    if (output.size() / kHeads != ids.size() || output.size() % kHeads || eos < 0 || tail[0] < 0 ||
-        tail[1] < 0)
-        throw std::invalid_argument("invalid PLE hash operands");
-    for (auto id : ids)
-        if (id < 0) throw std::invalid_argument("negative PLE token ID");
-    for (std::size_t t = 0; t < ids.size(); ++t) {
-        const auto older = tail[1] == eos ? eos : tail[0];
-        const auto pair =
-            std::uint64_t(ids[t]) * multipliers_[0] ^ std::uint64_t(tail[1]) * multipliers_[1];
-        const auto triple = pair ^ std::uint64_t(older) * multipliers_[2];
-        for (std::size_t h = 0; h < kHeads; ++h) {
-            const auto word      = h < 8 ? pair : triple;
-            const bool negative  = word >> 63;
-            const auto magnitude = negative ? -word : word;
-            const auto& head     = heads_[h];
-            std::uint64_t index  = 0;
-            if (head.vocab != 1) {
-                const auto quotient =
-                    static_cast<std::uint64_t>((__uint128_t{magnitude} * head.reciprocal) >> 64);
-                index = magnitude - quotient * head.vocab;
-                if (index >= head.vocab) index -= head.vocab;
-                if (negative && index) index = head.vocab - index;
-            }
-            output[t * kHeads + h] = head.offset + static_cast<std::uint32_t>(index);
-        }
-        tail = {tail[1], ids[t]};
+TokenHasher::TokenHasher(const HashControls& hash, TokenId eos) : hash_(hash.to_ops()), eos_(eos) {
+    if (eos < 0 || std::ranges::min(hash_.vocab_sizes) == 0)
+        throw std::invalid_argument("invalid PLE EOS or hash modulus");
+}
+
+bool TokenHasher::rows(const TokenBatch& batch, std::size_t column, HeadRows& output) const {
+    std::size_t b, t;
+    if (batch.offsets.empty()) {
+        const auto stride = batch.ids.size() / batch.tails.size();
+        b                 = column / stride;
+        t                 = column % stride;
+        if (!batch.valid_columns.empty() && t >= batch.valid_columns[b]) return false;
+    } else {
+        const auto it = std::ranges::upper_bound(batch.offsets, column);
+        b             = static_cast<std::size_t>(it - batch.offsets.begin() - 1);
+        t             = column - batch.offsets[b];
     }
+    const auto tail  = batch.tails[b];
+    const auto prior = [&](std::size_t i) { return tail[i] == -1 ? eos_ : tail[i]; };
+    const auto x     = batch.ids[column];
+    const auto p     = t ? batch.ids[column - 1] : prior(1);
+    const auto o     = p == eos_ ? eos_ : (t >= 2 ? batch.ids[column - 2] : prior(t));
+    const auto& m    = hash_.multipliers;
+    // Multiply modulo 2^64 before interpreting the XOR as a signed dividend.
+    const auto pair   = std::uint64_t(x) * m[0] ^ std::uint64_t(p) * m[1];
+    const auto triple = pair ^ std::uint64_t(o) * m[2];
+    for (std::size_t h = 0; h < kHeads; ++h) {
+        const std::int64_t vocab = hash_.vocab_sizes[h];
+        const auto rem = std::bit_cast<std::int64_t>(h < kHeads / 2 ? pair : triple) % vocab;
+        output[h]      = hash_.offsets[h] + static_cast<std::uint32_t>(rem < 0 ? rem + vocab : rem);
+    }
+    return true;
 }
 
 } // namespace ninfer::models::qwen4::ple

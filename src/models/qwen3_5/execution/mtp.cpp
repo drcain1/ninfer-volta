@@ -1,368 +1,597 @@
-#include "models/qwen3_5/execution/mtp.h"
+#include "qwen3_5/execution/mtp.h"
+#include "qwen3_5/program/internal.h"
 
-#include "core/layout.h"
-#include "core/nvtx.h"
-#include "models/qwen3_5/execution/attention.h"
-#include "models/qwen3_5/execution/workspace.h"
-#include "models/common/vocabulary.h"
-#include "ninfer/ops/embedding.h"
-#include "ninfer/ops/linear_split.h"
-#include "ninfer/ops/linear_pair.h"
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/transfer.h"
 #include "ninfer/ops/indexing.h"
-#include "ninfer/ops/residual_add.h"
-#include "ninfer/ops/rmsnorm.h"
-#include "ninfer/ops/sigmoid_mul.h"
+#include "ninfer/ops/attention/dense.h"
+#include "ninfer/ops/elementwise.h"
+#include "ninfer/ops/embedding.h"
+#include "ninfer/ops/kv_cache.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
+#include "ninfer/ops/linear/linear_split.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
+#include "ninfer/ops/normalization.h"
+#include "ninfer/ops/rope.h"
+#include "ninfer/ops/sampling.h"
 
+#include <algorithm>
 #include <array>
-#include <cmath>
-#include <initializer_list>
+#include <limits>
 #include <stdexcept>
-#include <string>
-#include <utility>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer::models::qwen3_5 {
 namespace {
 
-void require_tensor(const Tensor& tensor, DType dtype, std::initializer_list<std::int32_t> shape,
-                    Device device, const char* name) {
-    if (tensor.dtype != dtype || tensor.device != device || !tensor.data ||
-        !tensor.is_contiguous()) {
-        throw std::invalid_argument(std::string("MTP: invalid ") + name);
-    }
-    std::size_t axis = 0;
-    for (const auto extent : shape) {
-        if (tensor.ne[axis++] != extent) {
-            throw std::invalid_argument(std::string("MTP: invalid ") + name + " shape");
-        }
-    }
-    for (; axis < 4; ++axis) {
-        if (tensor.ne[axis] != 1) {
-            throw std::invalid_argument(std::string("MTP: invalid ") + name + " shape");
-        }
-    }
+Tensor mtp_dcp_gather_q(comm::CollectiveGroup* dcp_group, const Tensor& q_loc, std::int32_t Hq,
+                        std::int32_t D, std::int32_t T, std::uint32_t dcp_size, WorkspaceArena& ws,
+                        const ExecutionView& exec) {
+    const std::int32_t dcp    = static_cast<std::int32_t>(dcp_size);
+    const std::int32_t Hq_dcp = Hq * dcp;
+    Tensor q_ag               = ws.alloc_tensor(DType::BF16, {Hq * D, T, dcp});
+    group_all_gather(dcp_group, q_loc, q_ag, exec);
+    if (T == 1) { return q_ag.view({D, Hq_dcp, 1}); }
+    Tensor q_out_flat = ws.alloc_tensor(DType::BF16, {Hq_dcp * D, T});
+    ops::concat_outer_to_inner(q_ag, q_out_flat, exec);
+    return q_out_flat.view({D, Hq_dcp, T});
 }
 
-const MtpParameters& require_mtp(const Parameters& parameters) {
-    if (!parameters.mtp) { throw std::logic_error("MTP parameters were not selected"); }
-    return *parameters.mtp;
+template <class Arena>
+Tensor alloc_packed_cp_buffer(Arena& arena, const ops::AttentionCpPackedLayout& layout,
+                              std::int32_t peers) {
+    constexpr std::size_t kMaxI32 =
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    if (layout.peer_stride_bytes <= kMaxI32) {
+        return arena.alloc_tensor(
+            DType::U8, {static_cast<std::int32_t>(layout.peer_stride_bytes), peers});
+    }
+    return arena.alloc_tensor(
+        DType::U8, {16, static_cast<std::int32_t>(layout.peer_stride_bytes / 16U), peers});
 }
 
-std::int32_t validate_inputs(MtpExecutionView state, const MtpInputs& inputs,
-                             const ops::RaggedSequenceView* ragged = nullptr) {
-    const auto& config = state.parameters.profile->config.text;
-    const auto width   = inputs.ids.ne[0];
-    const auto batch   = inputs.ids.ne[1];
-    if (width <= 0 || batch <= 0) {
-        throw std::invalid_argument("MTP: width and batch must be positive");
-    }
-    const auto columns = dimension(static_cast<std::uint64_t>(width) * batch);
-    const auto hidden  = dimension(config.hidden_size);
-    const auto device  = state.execution.device();
-    require_tensor(inputs.ids, DType::I32, {width, batch}, device, "ids");
-    require_tensor(inputs.conditioning, DType::BF16, {hidden, width, batch}, device,
-                   "conditioning");
-    require_tensor(inputs.cache_positions, DType::I32, {width, batch}, device, "cache positions");
-    if (ragged && (batch != 1 || width != ragged->total_tokens() || !ragged->num_seqs()))
-        throw std::invalid_argument("MTP: invalid packed history geometry");
-    const auto rows = ragged ? ragged->num_seqs() : batch;
-    require_tensor(inputs.valid_columns, DType::I32, {rows}, device, "valid columns");
-    require_tensor(inputs.kv_table_rows, DType::I32, {rows}, device, "KV table rows");
-    const auto axes = inputs.rope_positions.ne[1];
-    if (axes != 1 && axes != 3) {
-        throw std::invalid_argument("MTP: RoPE positions require one or three axes");
-    }
-    require_tensor(inputs.rope_positions, DType::I32, {columns, axes}, device, "RoPE positions");
-    if (inputs.input_embeddings) {
-        require_tensor(*inputs.input_embeddings, DType::BF16, {hidden, width, batch}, device,
-                       "input embeddings");
-    }
-    return columns;
-}
+inline constexpr std::size_t kPackedCpTokensMaxOBytes = 64U * 1024U;
 
-workspace::MtpStemRoots mtp_stem(MtpExecutionView state, const MtpInputs& inputs,
-                                 std::int32_t columns) {
-    const auto& parameters = require_mtp(state.parameters);
-    const auto& config     = state.parameters.profile->config.text;
-    auto roots =
-        workspace::mtp_stem(state.workspace, config, columns, inputs.input_embeddings == nullptr);
-    Tensor embedding = roots.embedding;
-    if (inputs.input_embeddings) {
-        embedding = inputs.input_embeddings->view({dimension(config.hidden_size), columns});
+void run_mtp_pcp_allgather_packed_merge(const Tensor& o_loc_3d, const Tensor& lse_loc_2d,
+                                        const Tensor& gate, Tensor& out, std::int32_t D,
+                                        std::int32_t Hq, std::int32_t T, std::uint32_t kv_cp,
+                                        comm::CollectiveGroup* kv_cp_group, WorkspaceArena& ws,
+                                        const ExecutionView& exec) {
+    auto csc              = ws.scope();
+    const std::int32_t cp = static_cast<std::int32_t>(kv_cp);
+    const auto layout_1   = ops::plan_attention_cp_packed_layout(D, Hq, T, 1);
+    if (layout_1.o_bytes_per_peer <= kPackedCpTokensMaxOBytes) {
+        Tensor packed_send = alloc_packed_cp_buffer(ws, layout_1, 1);
+        Tensor packed_recv = alloc_packed_cp_buffer(ws, layout_1, cp);
+        ops::attention_cp_pack_o_lse(o_loc_3d, lse_loc_2d, ops::AttentionCpSplitAxis::Tokens, 1,
+                                     packed_send, exec);
+        group_all_gather(kv_cp_group, packed_send, packed_recv, exec);
+        ops::attention_lse_merge_packed(packed_recv, cp, out, exec, &gate);
     } else {
-        ops::embedding(inputs.ids.view({columns}), state.parameters.text.token_embedding, embedding,
-                       state.execution);
+        Tensor g_outs = ws.alloc_tensor(DType::BF16, {D, Hq, T, cp});
+        Tensor g_lses = ws.alloc_tensor(DType::FP32, {Hq, T, cp});
+        group_all_gather(kv_cp_group, o_loc_3d, g_outs, exec);
+        group_all_gather(kv_cp_group, lse_loc_2d, g_lses, exec);
+        ops::attention_lse_merge(g_outs, g_lses, out, exec, &gate);
     }
-    ops::rmsnorm(embedding, parameters.embedding_norm, config.rms_norm_eps, true,
-                 roots.normalized_embedding, state.execution);
-    ops::rmsnorm(inputs.conditioning.view({dimension(config.hidden_size), columns}),
-                 parameters.hidden_norm, config.rms_norm_eps, true, roots.normalized_hidden,
-                 state.execution);
-    ops::concat_bf16_features(roots.normalized_embedding, roots.normalized_hidden,
-                              roots.packed_input, state.execution);
-    ops::linear(roots.packed_input, parameters.input_projection.weight, roots.residual,
-                parameters.input_projection.policy, state.workspace, state.execution);
-    ops::rmsnorm(roots.residual, parameters.input_norm, config.rms_norm_eps, true,
-                 roots.attention_hidden, state.execution);
-    return roots;
 }
 
-CausalAttentionReadout
-mtp_attention_readout(MtpExecutionView state, const MtpInputs& inputs,
-                      const workspace::MtpAttentionProjectionRoots& projection,
-                      const workspace::MtpAttentionResultRoots& result) {
-    const auto& attention = *state.parameters.profile->config.text.attention;
-    const auto width = inputs.ids.ne[0], batch = inputs.ids.ne[1];
-    const auto head_dim = dimension(attention.head_dim);
-    const auto heads    = dimension(attention.num_attention_heads);
-    const auto kv_heads = dimension(attention.num_key_value_heads);
-    return {result.normalized_query.view({head_dim, heads, width, batch}),
-            result.normalized_key.view({head_dim, kv_heads, width, batch}),
-            projection.value.view({head_dim, kv_heads, width, batch}),
-            inputs.cache_positions,
-            inputs.valid_columns,
-            inputs.kv_table_rows,
-            result.attention.view({head_dim, heads, width, batch}),
-            state.cache,
-            {head_dim, heads, kv_heads},
-            static_cast<float>(1.0 / std::sqrt(double(attention.head_dim))),
-            {}};
-}
-
-} // namespace
-
-std::size_t mtp_projection_workspace_bytes(const MtpProjectionProfile& parameters,
-                                           std::int32_t first, std::int32_t last) {
-    const auto& p = parameters.packed;
-    if (!parameters.rows) {
-        return ops::linear_split_workspace_capacity_bytes(ops::ProjectionProfile{p, {}},
-                                                          parameters.output_rows, first, last);
-    }
-    WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::BF16, {p.n, last});
-    (void)layout.alloc_bytes(
-        ops::linear_workspace_capacity_bytes(p.qtype, p.n, p.k, p.policy, first, last));
-    return layout.peak_bytes(1);
-}
-
-std::size_t mtp_kv_workspace_bytes(const MtpProjectionProfile& parameters,
-                                   const AttentionConfig& config, std::int32_t first,
-                                   std::int32_t last) {
-    if (parameters.rows) {
-        return ops::linear_pair_workspace_capacity_bytes((*parameters.rows)[1],
-                                                         (*parameters.rows)[3], first, last);
-    }
-    WorkspaceLayoutBuilder layout;
-    (void)layout.alloc(DType::BF16, {dimension(config.query_width()), last});
-    (void)layout.alloc(DType::BF16, {dimension(config.query_width()), last});
-    (void)layout.alloc_bytes(mtp_projection_workspace_bytes(parameters, first, last));
-    return layout.peak_bytes(1);
-}
-
-void mtp_projection(const Tensor& hidden, const MtpProjectionParameters& parameters,
-                    const AttentionConfig& config, Tensor& query, Tensor& gate, Tensor& key,
-                    Tensor& value, MemoryArena& workspace, CudaExecutionView execution) {
-    const auto& p = parameters.packed;
-    if (!parameters.rows) {
-        std::array outputs{query, key, gate, value};
-        ops::linear_split(hidden, p, outputs, workspace, execution);
+void run_mtp_dcp_or_hybrid_packed_merge(const Tensor& o_dcp, const Tensor& lse_dcp,
+                                        const Tensor& gate, Tensor& out, std::int32_t D,
+                                        std::int32_t Hq, std::int32_t T, std::uint32_t dcp_size,
+                                        std::uint32_t pcp_size, const ParallelCommBindings& comm,
+                                        WorkspaceArena& ws, const ExecutionView& exec) {
+    auto csc               = ws.scope();
+    const std::int32_t dcp = static_cast<std::int32_t>(dcp_size);
+    const auto layout_d    = ops::plan_attention_cp_packed_layout(D, Hq, T, dcp);
+    if (pcp_size == 1U) {
+        Tensor packed_send = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        Tensor packed_recv = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        ops::attention_cp_pack_o_lse(o_dcp, lse_dcp, ops::AttentionCpSplitAxis::Heads, dcp,
+                                     packed_send, exec);
+        group_all_to_all(comm.dcp_group, packed_send, packed_recv, layout_d.peer_stride_bytes, exec);
+        ops::attention_lse_merge_packed(packed_recv, dcp, out, exec, &gate);
         return;
     }
-    auto scope         = workspace.scope();
-    const auto columns = hidden.ne[1];
-    Tensor packed      = workspace.alloc(DType::BF16, {p.weight.n, columns});
-    ops::linear(hidden, p.weight, packed, p.policy, workspace, execution);
-    Tensor q =
-        query.view({dimension(config.head_dim), dimension(config.num_attention_heads), columns});
-    Tensor k =
-        key.view({dimension(config.head_dim), dimension(config.num_key_value_heads), columns});
-    Tensor g =
-        gate.view({dimension(config.head_dim), dimension(config.num_attention_heads), columns});
-    Tensor v =
-        value.view({dimension(config.head_dim), dimension(config.num_key_value_heads), columns});
-    ops::split_bf16_features(packed, q, k, g, v, execution);
-}
-
-void mtp_kv_projection(const Tensor& hidden, const MtpProjectionParameters& parameters,
-                       const AttentionConfig& config, Tensor& key, Tensor& value,
-                       MemoryArena& workspace, CudaExecutionView execution) {
-    if (parameters.rows) {
-        ops::linear_pair(hidden, hidden, (*parameters.rows)[1].weight, (*parameters.rows)[3].weight,
-                         key, value, execution);
-        return;
+    if (comm.pcp_group == nullptr) {
+        throw std::logic_error("Qwen35MtpExecutor: hybrid PCP x DCP attention requires pcp_group");
     }
-    auto scope   = workspace.scope();
-    Tensor query = workspace.alloc(DType::BF16, {dimension(config.query_width()), hidden.ne[1]});
-    Tensor gate  = workspace.alloc(DType::BF16, {dimension(config.query_width()), hidden.ne[1]});
-    mtp_projection(hidden, parameters, config, query, gate, key, value, workspace, execution);
-}
-
-void mtp_forward(MtpExecutionView state, const MtpInputs& inputs, ops::ContextBucket bucket,
-                 Tensor& hidden, const CausalAttentionSubmit& submit) {
-    const auto& parameters = require_mtp(state.parameters);
-    const auto& config     = state.parameters.profile->config.text;
-    const auto columns     = validate_inputs(state, inputs);
-    const auto width       = inputs.ids.ne[0];
-    const auto batch       = inputs.ids.ne[1];
-    require_tensor(hidden, DType::BF16, {dimension(config.hidden_size), width, batch},
-                   state.execution.device(), "output hidden");
-    nvtx::ScopedRange range(nvtx::Name::MtpForward, nvtx::Category::Mtp,
-                            static_cast<std::uint64_t>(columns));
-    auto scope            = state.workspace.scope();
-    auto stem             = mtp_stem(state, inputs, columns);
-    const auto& attention = *config.attention;
-    auto projection       = workspace::mtp_attention_projection(state.workspace, config, columns);
-    mtp_projection(stem.attention_hidden, parameters.projection, attention, projection.query,
-                   projection.gate, projection.key, projection.value, state.workspace,
-                   state.execution);
-
-    const auto head_dim     = dimension(attention.head_dim);
-    const auto heads        = dimension(attention.num_attention_heads);
-    const auto kv_heads     = dimension(attention.num_key_value_heads);
-    Tensor query            = projection.query.view({head_dim, heads, columns});
-    Tensor key              = projection.key.view({head_dim, kv_heads, columns});
-    auto result             = workspace::mtp_attention_results(state.workspace, config, columns);
-    Tensor normalized_query = result.normalized_query.view({head_dim, heads, columns});
-    Tensor normalized_key   = result.normalized_key.view({head_dim, kv_heads, columns});
-    ops::rmsnorm(query, parameters.query_norm, config.rms_norm_eps, true, normalized_query,
-                 state.execution);
-    ops::rmsnorm(key, parameters.key_norm, config.rms_norm_eps, true, normalized_key,
-                 state.execution);
-    text_rope(inputs.rope_positions, *config.rope_parameters, normalized_query, normalized_key,
-              state.execution);
-
-    auto readout = mtp_attention_readout(state, inputs, projection, result);
-    if (submit)
-        readout.submit(state.workspace, state.execution, submit);
-    else
-        readout.execute(bucket, state.workspace, state.execution);
-    Tensor gated_attention = result.attention;
-    ops::sigmoid_mul(projection.gate, gated_attention, state.execution);
-
-    auto post = workspace::mtp_post_attention(state.workspace, config, columns);
-    ops::linear(gated_attention, parameters.output.weight, post.output, parameters.output.policy,
-                state.workspace, state.execution);
-    ops::residual_add(post.output, stem.residual, state.execution);
-    ops::rmsnorm(stem.residual, parameters.post_attention_norm, config.rms_norm_eps, true,
-                 post.post_mixer_hidden, state.execution);
+    Tensor o_mid   = ws.alloc_tensor(DType::BF16, {D, Hq, T});
+    Tensor lse_mid = ws.alloc_tensor(DType::FP32, {Hq, T});
     {
-        auto mlp_scope = state.workspace.scope();
-        if (const auto* dense = std::get_if<DenseParameters>(&parameters.ffn)) {
-            dense_mlp(post.post_mixer_hidden, *dense, stem.residual, DenseMlpUse::Mtp,
-                      state.workspace, state.execution);
-        } else {
-            const auto& moe = std::get<moe::Parameters>(parameters.ffn);
-            moe::execute(post.post_mixer_hidden, moe, moe.resident, ops::MoeEpilogue::AddResidual,
-                         stem.residual, {inputs.valid_columns, inputs.ids.ne[0]}, state.workspace,
-                         state.execution);
-        }
+        auto s1         = ws.scope();
+        Tensor send_dcp = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        Tensor recv_dcp = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        ops::attention_cp_pack_o_lse(o_dcp, lse_dcp, ops::AttentionCpSplitAxis::Heads, dcp,
+                                     send_dcp, exec);
+        group_all_to_all(comm.dcp_group, send_dcp, recv_dcp, layout_d.peer_stride_bytes, exec);
+        ops::attention_lse_merge_packed(recv_dcp, dcp, o_mid, exec, nullptr, &lse_mid);
     }
-    Tensor output = hidden.view({dimension(config.hidden_size), columns});
-    ops::rmsnorm(stem.residual, parameters.final_norm, config.rms_norm_eps, true, output,
-                 state.execution);
-}
-
-void bind_mtp_attention_readout(MtpExecutionView state, const MtpInputs& inputs,
-                                const CausalAttentionSubmit& submit) {
-    const auto& config = state.parameters.profile->config.text;
-    const auto columns = validate_inputs(state, inputs);
-    auto scope         = state.workspace.scope();
-    (void)workspace::mtp_stem(state.workspace, config, columns, inputs.input_embeddings == nullptr);
-    const auto projection = workspace::mtp_attention_projection(state.workspace, config, columns);
-    const auto result     = workspace::mtp_attention_results(state.workspace, config, columns);
-    auto readout          = mtp_attention_readout(state, inputs, projection, result);
-    readout.submit(state.workspace, state.execution, submit);
-}
-
-namespace {
-
-std::pair<Tensor, Tensor> project_history(MtpExecutionView state, const MtpInputs& inputs,
-                                          int columns) {
-    const auto& parameters = require_mtp(state.parameters);
-    const auto& config     = state.parameters.profile->config.text;
-    const auto& attention  = *config.attention;
-    const auto head_dim    = dimension(attention.head_dim);
-    const auto kv_heads    = dimension(attention.num_key_value_heads);
-    auto stem              = mtp_stem(state, inputs, columns);
-    Tensor key   = state.workspace.alloc(DType::BF16, {dimension(attention.key_width()), columns});
-    Tensor value = state.workspace.alloc(DType::BF16, {dimension(attention.key_width()), columns});
-    mtp_kv_projection(stem.attention_hidden, parameters.projection, attention, key, value,
-                      state.workspace, state.execution);
-    Tensor normalized_key = state.workspace.alloc(DType::BF16, {head_dim, kv_heads, columns});
-    ops::rmsnorm(key.view({head_dim, kv_heads, columns}), parameters.key_norm, config.rms_norm_eps,
-                 true, normalized_key, state.execution);
-    text_rope(inputs.rope_positions, *config.rope_parameters, normalized_key, state.execution);
-    return {normalized_key, value.view({head_dim, kv_heads, columns})};
+    run_mtp_pcp_allgather_packed_merge(o_mid, lse_mid, gate, out, D, Hq, T, pcp_size,
+                                       comm.pcp_group, ws, exec);
 }
 
 } // namespace
 
-void mtp_history(MtpExecutionView state, const MtpInputs& inputs,
-                 ops::KVCacheAppendPrefixExecutionEnvelope envelope) {
-    const auto columns = validate_inputs(state, inputs);
-    const auto width = inputs.ids.ne[0], batch = inputs.ids.ne[1];
-    nvtx::ScopedRange range(nvtx::Name::PrefillMtpChunk, nvtx::Category::Mtp,
-                            static_cast<std::uint64_t>(columns));
-    auto scope              = state.workspace.scope();
-    const auto [key, value] = project_history(state, inputs, columns);
-    ops::kv_cache_append_prefix(key.view({key.ne[0], key.ne[1], width, batch}),
-                                value.view({value.ne[0], value.ne[1], width, batch}),
-                                inputs.cache_positions, inputs.valid_columns, inputs.kv_table_rows,
-                                envelope, state.cache, state.execution);
-}
+Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35ContextLayout& ctx_layout,
+                                     const Qwen35Weights& weights,
+                                     const model::ExecutionTopology& topo, model::RankId rank,
+                                     ParallelCommBindings comm, std::int32_t max_tokens,
+                                     std::int32_t max_batch)
+    : cfg_(cfg), ctx_(ctx_layout), w_(weights), topo_(topo), rank_(rank), comm_(comm) {
+    const auto& rid = topo.rank(rank);
+    tp_size_        = rid.tp.size;
+    vtp_size_       = rid.vocab_tp.size;
+    dcp_size_       = rid.dcp.size;
+    dcp_rank_       = rid.dcp.rank;
+    kv_cp_          = rid.kv_cp.size;
+    ep_size_        = rid.ep.size;
+    etp_size_       = rid.etp.size;
+    ep_sharing_     = model::compute_ep_input_sharing_unsplit(topo, rank, true, true);
+    sp_size_        = rid.sp.size;
 
-void mtp_history(MtpExecutionView state, const MtpInputs& inputs,
-                 const ops::RaggedSequenceView& ragged) {
-    const auto columns = validate_inputs(state, inputs, &ragged);
-    nvtx::ScopedRange range(nvtx::Name::PrefillMtpChunk, nvtx::Category::Mtp,
-                            static_cast<std::uint64_t>(columns));
-    auto scope              = state.workspace.scope();
-    const auto [key, value] = project_history(state, inputs, columns);
-    ops::kv_cache_append(key, value, ragged, inputs.cache_positions.view({columns}),
-                         inputs.kv_table_rows, state.cache, state.execution);
-}
+    vtp_replicas_ = common::resolve_vtp_peer_replicas(topo, rank).distinct_dp_ranks.size();
 
-void mtp_propose(MtpExecutionView state, const Tensor& hidden, Tensor& full_logits, Tensor& ids,
-                 Tensor& confidences) {
-    const auto& parameters = require_mtp(state.parameters);
-    const auto& config     = state.parameters.profile->config.text;
-    const auto columns     = hidden.ne[1];
-    if (columns <= 0) { throw std::invalid_argument("MTP: proposal columns must be positive"); }
-    require_tensor(hidden, DType::BF16, {dimension(config.hidden_size), columns},
-                   state.execution.device(), "proposal hidden");
-    require_tensor(ids, DType::I32, {columns}, state.execution.device(), "proposal ids");
-    nvtx::ScopedRange range(nvtx::Name::MtpProposal, nvtx::Category::Mtp,
-                            static_cast<std::uint64_t>(columns));
-    auto scope = state.workspace.scope();
-    switch (state.proposal_head) {
-    case ProposalHead::Full:
-        require_tensor(full_logits, DType::BF16, {dimension(config.vocab_size), columns},
-                       state.execution.device(), "proposal logits");
-        ops::linear(hidden, parameters.output_head.weight, full_logits,
-                    parameters.output_head.policy, state.workspace, state.execution);
-        Vocabulary{0, state.parameters.profile->public_tokens, state.workspace, state.execution}
-            .propose_greedy(full_logits.view({full_logits.ne[0], 1, columns}), {}, ids,
-                            confidences);
-        return;
-    case ProposalHead::Optimized: {
-        if (!state.parameters.proposal) {
-            throw std::logic_error("MTP: optimized proposal head was not selected");
+    (void)max_batch;
+    if (cfg_.text.is_moe && w_.mtp.loaded) {
+        auto spec = make_qwen35_moe_topology_spec(
+            cfg_, w_.mtp.moe, rid, comm_, MoeTokenLayout(rid, comm_).capacity(max_tokens),
+            w_.mtp.moe.host_experts.has_value(), nullptr, nullptr, ops::EpWireFormat::Bf16, nullptr,
+            ep_sharing_.fully_replicated);
+        for (auto regime : {comm::MoeRegime::Decode, comm::MoeRegime::Prefill}) {
+            if (auto* backend = comm_.mtp_backend(regime)) {
+                spec.regime   = regime;
+                moe_ws_bytes_ = std::max(moe_ws_bytes_, backend->workspace_bytes(spec));
+            }
         }
-        const auto& proposal = *state.parameters.proposal;
-        const auto rows      = dimension(proposal.rows);
-        Tensor logits        = state.workspace.alloc(DType::BF16, {rows, columns});
-        ops::linear(hidden, proposal.head.weight, logits, proposal.head.policy, state.workspace,
-                    state.execution);
-        Vocabulary{0, proposal.token_ids ? proposal.rows : state.parameters.profile->public_tokens,
-                   state.workspace, state.execution}
-            .propose_greedy(logits.view({rows, 1, columns}), {}, ids, confidences);
-        if (proposal.token_ids) {
-            ops::remap_ids_inplace(ids, static_cast<const std::int32_t*>(proposal.token_ids->data),
-                                   rows, state.execution);
+    }
+}
+
+std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
+                                               std::int32_t max_batch) const {
+    if (!w_.mtp.loaded) { return 0; }
+    const auto& tc        = cfg_.text;
+    const std::int32_t H  = static_cast<std::int32_t>(tc.hidden_size);
+    const std::int32_t D  = static_cast<std::int32_t>(tc.head_dim);
+    const std::int32_t Hq = static_cast<std::int32_t>(tc.num_attention_heads / tp_size_);
+    const std::int32_t HqD = Hq * static_cast<std::int32_t>(dcp_size_);
+    const std::int32_t Hk = static_cast<std::int32_t>(ctx_.local_attn_kv_heads);
+
+    SizingArena s;
+    (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {2 * H, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {HqD * D, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {Hk * D, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {Hq * D, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {Hk * D, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {HqD * D, max_tokens});
+    (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
+    if (kv_cp_ > 1U) {
+        const std::uint32_t pcp_size = topo_.rank(rank_).pcp.size;
+        (void)s.alloc_tensor(DType::FP32, {HqD, max_tokens});
+        if (dcp_size_ > 1U) {
+            const std::int32_t dcp = static_cast<std::int32_t>(dcp_size_);
+            (void)s.alloc_tensor(DType::BF16, {Hq * D, max_tokens, dcp}); // q_ag
+            (void)s.alloc_tensor(DType::BF16, {D, Hq, max_tokens});       // q_loc
+            (void)s.alloc_tensor(DType::BF16, {D, Hq, max_tokens});       // attn_out
+            const auto layout_d = ops::plan_attention_cp_packed_layout(D, Hq, max_tokens, dcp);
+            if (pcp_size > 1U) {
+                const std::int32_t pcp = static_cast<std::int32_t>(pcp_size);
+                (void)s.alloc_tensor(DType::BF16, {D, Hq, max_tokens}); // o_mid
+                (void)s.alloc_tensor(DType::FP32, {Hq, max_tokens});    // lse_mid
+                {
+                    auto s1 = s.scope();
+                    (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+                    (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+                }
+                {
+                    auto s2 = s.scope();
+                    const auto layout_1 = ops::plan_attention_cp_packed_layout(D, Hq, max_tokens, 1);
+                    (void)alloc_packed_cp_buffer(s, layout_1, 1);
+                    (void)alloc_packed_cp_buffer(s, layout_1, pcp);
+                }
+            } else {
+                auto csc = s.scope();
+                (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+                (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+            }
+        } else {
+            auto csc              = s.scope();
+            const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
+            const auto layout_1   = ops::plan_attention_cp_packed_layout(D, Hq, max_tokens, 1);
+            (void)alloc_packed_cp_buffer(s, layout_1, 1);
+            (void)alloc_packed_cp_buffer(s, layout_1, cp);
+        }
+    }
+    const ops::AttentionHeadGeometry geom{D, HqD, Hk};
+    std::size_t aux = std::max(
+        ops::causal_paged_attention_workspace_capacity_bytes(geom, ctx_.mtp_kv_format, max_batch, 1,
+                                                             max_tokens),
+        ops::causal_paged_attention_ragged_workspace_capacity_bytes(geom, ctx_.mtp_kv_format, 1,
+                                                                    max_tokens, 1, max_batch));
+
+    aux = std::max(aux, attention_projection_workspace_bytes(w_.mtp.attn, Hq * D, Hk * D,
+                                                             max_tokens, tp_size_ == 1U));
+    aux = std::max(aux, ops::linear_workspace_capacity_bytes(
+                            w_.mtp.input_projection.weight.qtype,
+                            w_.mtp.input_projection.weight.layout, w_.mtp.input_projection.weight.n,
+                            w_.mtp.input_projection.weight.k, w_.mtp.input_projection.policy, 1,
+                            max_tokens));
+    if (!tc.is_moe) {
+        const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
+        (void)s.alloc_tensor(DType::BF16, {local_I, max_tokens});
+        const auto& down = w_.mtp.dense.down;
+        aux              = std::max(aux, ops::linear_workspace_capacity_bytes(
+                                down.weight.qtype, down.weight.layout, down.weight.n, down.weight.k,
+                                down.policy, 1, max_tokens, false, tp_size_ == 1U));
+        aux = std::max(aux, ops::linear_swiglu_workspace_capacity_bytes(
+                                w_.mtp.dense.gate_up.weight.qtype,
+                                w_.mtp.dense.gate_up.weight.layout, w_.mtp.dense.gate_up.weight.n,
+                                w_.mtp.dense.gate_up.weight.k, w_.mtp.dense.gate_up.policy, 1,
+                                max_tokens));
+    }
+    if (w_.mtp_proposal.loaded) {
+        const ops::CandidateSpec cspec{
+            ops::CandidateKind::Top1, 1, w_.mtp_proposal.indexed ? 0 : w_.vocab_shard_begin,
+            static_cast<std::int32_t>(w_.token_domain()),
+            w_.mtp_proposal.indexed ? &w_.mtp_proposal.token_ids : nullptr};
+        aux = std::max(aux, ops::linear_candidates_workspace_capacity_bytes(
+                                w_.mtp_proposal.head.weight.qtype,
+                                w_.mtp_proposal.head.weight.layout, w_.mtp_proposal.head.weight.n,
+                                w_.mtp_proposal.head.weight.k, cspec, w_.mtp_proposal.head.policy,
+                                1, max_batch * static_cast<std::int32_t>(vtp_size_)));
+    }
+    (void)s.alloc_bytes(aux);
+    if (tc.is_moe) {
+        SizingArena ffn;
+        (void)ffn.alloc_tensor(DType::BF16, {H, max_tokens}); // residual
+        const MoeTokenLayout layout(topo_.rank(rank_), comm_);
+        (void)ffn.alloc_bytes(layout.workspace_bytes(H, max_tokens, moe_ws_bytes_));
+        return std::max(ffn.peak_bytes(), s.peak_bytes());
+    }
+    return s.peak_bytes(256);
+}
+
+void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,
+                                     const Tensor& embedding_enabled, const Tensor& positions,
+                                     const Tensor& rope_positions, const Tensor& valid_columns,
+                                     const Tensor& table_rows, const ops::RaggedBatchView* ragged,
+                                     const ops::PagedKvTrackView& mtp_kv, std::int32_t W,
+                                     std::int32_t B, std::int32_t slot_tokens, bool graph_capture,
+                                     bool zero_source, bool kv_only, comm::MoeRegime moe_regime,
+                                     Tensor& norm_out, Tensor* raw_out, WorkspaceArena& ws,
+                                     const ExecutionView& exec,
+                                     std::span<const MtpVisionEmbeddings> vision) const {
+    if (!w_.mtp.loaded) { return; }
+    const auto& tc        = cfg_.text;
+    const auto& m         = w_.mtp;
+    const std::int32_t T  = zero_source ? 0 : (ragged != nullptr ? ragged->total_tokens : (W * B));
+    const std::int32_t T_slot = (slot_tokens > 0) ? slot_tokens : T;
+    if (T <= 0 && !zero_source) { return; }
+
+    const std::int32_t H  = static_cast<std::int32_t>(tc.hidden_size);
+    const std::int32_t D  = static_cast<std::int32_t>(tc.head_dim);
+    const std::int32_t Hq = static_cast<std::int32_t>(tc.num_attention_heads / tp_size_);
+    const std::int32_t Hk = static_cast<std::int32_t>(ctx_.local_attn_kv_heads);
+
+    auto scope = ws.scope();
+
+    const auto regime = (moe_regime != comm::MoeRegime::Unified)
+                            ? moe_regime
+                            : (ragged ? comm::MoeRegime::Prefill : comm::MoeRegime::Decode);
+
+    const auto run_moe = [&](Tensor residual) {
+        MoeTokenLayout(topo_.rank(rank_), comm_)
+            .forward(m.moe, ExpertBankId{tc.num_hidden_layers}, m.post_attention_norm,
+                     tc.rms_norm_eps, *comm_.mtp_backend(regime), moe_ws_bytes_, residual, T,
+                     T_slot, {valid_columns, W}, false, !zero_source && ep_sharing_.fully_replicated,
+                     graph_capture, ws, exec);
+    };
+
+    // ZeroSource under coupled DP2: participate in EP MoE during proposal.
+    if (zero_source) {
+        if (!kv_only && tc.is_moe) {
+            run_moe({});
         }
         return;
     }
+
+    Tensor residual = (raw_out != nullptr && raw_out->data != nullptr)
+                          ? *raw_out
+                          : ws.alloc_tensor(DType::BF16, {H, T});
+
+    // U7: Embedding + paired_rmsnorm_concat(..., unit_offset=true) + input_projection
+    {
+        auto ssc   = ws.scope();
+        Tensor emb = ws.alloc_tensor(DType::BF16, {H, T});
+        ops::embedding(token_ids_flat, w_.mtp_token_embedding, emb, exec);
+
+        for (const auto& v : vision) { ops::scatter(v.features, v.columns, emb, exec); }
+        Tensor packed = ws.alloc_tensor(DType::BF16, {2 * H, T});
+        ops::paired_rmsnorm_concat(emb, conditioning, m.embedding_norm, m.hidden_norm,
+                                   embedding_enabled, tc.rms_norm_eps, packed, exec,
+                                   /*unit_offset=*/true);
+        ops::linear(packed, m.input_projection.weight, residual, m.input_projection.policy, ws,
+                    exec);
     }
-    throw std::invalid_argument("MTP: invalid proposal head policy");
+
+    // Layer 0 Full GQA (unit_offset=true)
+    {
+        auto asc = ws.scope();
+        Tensor h = ws.alloc_tensor(DType::BF16, {H, T});
+        ops::rmsnorm(residual, m.input_norm, h, exec,
+                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+
+        const ops::RopeSpec rspec{
+            .layout            = ops::RopeLayout::SplitHalf,
+            .rotary_dim        = static_cast<std::int32_t>(tc.rotary_dim),
+            .theta             = tc.rope_theta,
+            .mrope_sections    = tc.mrope_section,
+            .mrope_interleaved = tc.mrope_interleaved,
+        };
+        const Tensor& rope_pos = rope_positions.data ? rope_positions : positions;
+
+        if (kv_only) {
+            Tensor k = ws.alloc_tensor(DType::BF16, {Hk * D, T});
+            Tensor v = ws.alloc_tensor(DType::BF16, {Hk * D, T});
+            if (m.attn.split_4_proj) {
+                ops::linear(h, m.attn.k_proj.weight, k, m.attn.k_proj.policy, ws, exec);
+                ops::linear(h, m.attn.v_proj.weight, v, m.attn.v_proj.policy, ws, exec);
+            } else if (m.attn.single_parent) {
+                Tensor q = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                Tensor g = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                const std::array<ops::SplitOutputSlice, 4> outs{
+                    {{q, 0, Hq * D}, {k, 0, Hk * D}, {g, 0, Hq * D}, {v, 0, Hk * D}}};
+                ops::linear_split(h, m.attn.proj0.weight, outs, m.attn.proj0.policy, ws, exec);
+            } else {
+                Tensor q = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                Tensor g = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+                const std::array<ops::SplitOutputSlice, 2> o0{{{q, 0, Hq * D}, {k, 0, Hk * D}}};
+                ops::linear_split(h, m.attn.proj0.weight, o0, m.attn.proj0.policy, ws, exec);
+                const std::array<ops::SplitOutputSlice, 2> o1{{{g, 0, Hq * D}, {v, 0, Hk * D}}};
+                ops::linear_split(h, m.attn.proj1.weight, o1, m.attn.proj1.policy, ws, exec);
+            }
+            const ops::KvAppendOptions kv_opts{
+                .hadamard_k     = ctx_.mtp_kv_format.hadamard_k,
+                .hadamard_v     = ctx_.mtp_kv_format.hadamard_v,
+                .store_v_as_f16 = (mtp_kv.num_planes >= 2U && mtp_kv.planes[1].dtype == DType::FP16),
+            };
+            if (ragged != nullptr) {
+                Tensor k3 = k.view({D, Hk, T});
+                Tensor v3 = v.view({D, Hk, T});
+                ops::rmsnorm_rope(rope_pos, m.attn.key_norm, tc.rms_norm_eps, rspec, k3, exec, true);
+                ops::kv_cache_append(k3, v3, mtp_kv, 0, *ragged, exec, kv_opts);
+            } else {
+                Tensor k4 = k.view({D, Hk, W, B});
+                Tensor v4 = v.view({D, Hk, W, B});
+                ops::rmsnorm_rope(rope_pos, m.attn.key_norm, tc.rms_norm_eps, rspec, k4, exec, true);
+                ops::kv_cache_append_prefix(
+                    k4, v4, positions, valid_columns, table_rows,
+                    ops::KvPrefixEnvelope{0U, static_cast<std::uint32_t>(W)}, mtp_kv, 0, exec,
+                    kv_opts);
+            }
+            return;
+        }
+
+        Tensor q = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+        Tensor k = ws.alloc_tensor(DType::BF16, {Hk * D, T});
+        Tensor g = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+        Tensor v = ws.alloc_tensor(DType::BF16, {Hk * D, T});
+        if (m.attn.split_4_proj) {
+            ops::linear(h, m.attn.q_proj.weight, q, m.attn.q_proj.policy, ws, exec);
+            ops::linear(h, m.attn.k_proj.weight, k, m.attn.k_proj.policy, ws, exec);
+            ops::linear(h, m.attn.g_proj.weight, g, m.attn.g_proj.policy, ws, exec);
+            ops::linear(h, m.attn.v_proj.weight, v, m.attn.v_proj.policy, ws, exec);
+        } else if (m.attn.single_parent) {
+            const std::array<ops::SplitOutputSlice, 4> outs{
+                {{q, 0, Hq * D}, {k, 0, Hk * D}, {g, 0, Hq * D}, {v, 0, Hk * D}}};
+            ops::linear_split(h, m.attn.proj0.weight, outs, m.attn.proj0.policy, ws, exec);
+        } else {
+            const std::array<ops::SplitOutputSlice, 2> o0{{{q, 0, Hq * D}, {k, 0, Hk * D}}};
+            ops::linear_split(h, m.attn.proj0.weight, o0, m.attn.proj0.policy, ws, exec);
+            const std::array<ops::SplitOutputSlice, 2> o1{{{g, 0, Hq * D}, {v, 0, Hk * D}}};
+            ops::linear_split(h, m.attn.proj1.weight, o1, m.attn.proj1.policy, ws, exec);
+        }
+
+        ops::AttentionMathOptions aopts{};
+        aopts.hadamard_k = ctx_.mtp_kv_format.hadamard_k;
+        aopts.hadamard_v = ctx_.mtp_kv_format.hadamard_v;
+
+        const std::uint32_t pcp_size = topo_.rank(rank_).pcp.size;
+        Tensor attn_out              = ws.alloc_tensor(DType::BF16, {Hq * D, T});
+        if (ragged != nullptr) {
+            Tensor q3 = q.view({D, Hq, T}), k3 = k.view({D, Hk, T}), v3 = v.view({D, Hk, T});
+            Tensor g3 = g.view({D, Hq, T}), o3 = attn_out.view({D, Hq, T});
+            ops::rmsnorm_rope(rope_pos, m.attn.query_norm, m.attn.key_norm, tc.rms_norm_eps, rspec,
+                              q3, k3, exec, true);
+            if (kv_cp_ == 1U) {
+                aopts.output_gate = &g3;
+                auto pa_sc        = ws.scope();
+                ops::causal_paged_attention(q3, k3, v3, *ragged, {D, Hq, Hk}, mtp_kv, 0, ws, o3,
+                                            exec, aopts);
+            } else if (dcp_size_ > 1U && comm_.dcp_group != nullptr) {
+                auto cp_sc             = ws.scope();
+                const std::int32_t HqD = Hq * static_cast<std::int32_t>(dcp_size_);
+                Tensor q_dcp   = mtp_dcp_gather_q(comm_.dcp_group, q, Hq, D, T, dcp_size_, ws, exec);
+                Tensor o_dcp   = ws.alloc_tensor(DType::BF16, {D, HqD, T});
+                Tensor lse_dcp = ws.alloc_tensor(DType::FP32, {HqD, T});
+                aopts.lse_out  = &lse_dcp;
+                {
+                    auto pa_sc = ws.scope();
+                    ops::causal_paged_attention(q_dcp, k3, v3, *ragged, {D, HqD, Hk}, mtp_kv, 0, ws,
+                                                o_dcp, exec, aopts);
+                }
+                run_mtp_dcp_or_hybrid_packed_merge(o_dcp, lse_dcp, g3, o3, D, Hq, T, dcp_size_,
+                                                   pcp_size, comm_, ws, exec);
+            } else {
+                auto cp_sc     = ws.scope();
+                Tensor lse_loc = ws.alloc_tensor(DType::FP32, {Hq, T});
+                aopts.lse_out  = &lse_loc;
+                {
+                    auto pa_sc = ws.scope();
+                    ops::causal_paged_attention(q3, k3, v3, *ragged, {D, Hq, Hk}, mtp_kv, 0, ws, o3,
+                                                exec, aopts);
+                }
+                run_mtp_pcp_allgather_packed_merge(o3, lse_loc, g3, o3, D, Hq, T, kv_cp_,
+                                                   comm_.kv_cp_group, ws, exec);
+            }
+        } else {
+            Tensor q4 = q.view({D, Hq, W, B}), k4 = k.view({D, Hk, W, B}), v4 = v.view({D, Hk, W, B});
+            Tensor g4 = g.view({D, Hq, W, B}), o4 = attn_out.view({D, Hq, W, B});
+            ops::rmsnorm_rope(rope_pos, m.attn.query_norm, m.attn.key_norm, tc.rms_norm_eps, rspec,
+                              q4, k4, exec, true);
+            if (kv_cp_ == 1U) {
+                aopts.output_gate = &g4;
+                auto pa_sc        = ws.scope();
+                ops::causal_paged_attention(q4, k4, v4, positions, valid_columns, table_rows,
+                                            {D, Hq, Hk}, mtp_kv, 0, ws, o4, exec, aopts);
+            } else if (dcp_size_ > 1U && comm_.dcp_group != nullptr) {
+                auto cp_sc             = ws.scope();
+                const std::int32_t HqD = Hq * static_cast<std::int32_t>(dcp_size_);
+                Tensor q_dcp   = mtp_dcp_gather_q(comm_.dcp_group, q, Hq, D, T, dcp_size_, ws, exec);
+                Tensor o_dcp   = ws.alloc_tensor(DType::BF16, {D, HqD, W, B});
+                Tensor lse_dcp = ws.alloc_tensor(DType::FP32, {HqD, W, B});
+                aopts.lse_out  = &lse_dcp;
+                {
+                    auto pa_sc = ws.scope();
+                    ops::causal_paged_attention(q_dcp.view({D, HqD, W, B}), k4, v4, positions,
+                                                valid_columns, table_rows, {D, HqD, Hk}, mtp_kv, 0,
+                                                ws, o_dcp, exec, aopts);
+                }
+                Tensor g_flat = g4.view({D, Hq, T});
+                run_mtp_dcp_or_hybrid_packed_merge(o_dcp, lse_dcp, g_flat, o4, D, Hq, T, dcp_size_,
+                                                   pcp_size, comm_, ws, exec);
+            } else {
+                auto cp_sc     = ws.scope();
+                Tensor lse_loc = ws.alloc_tensor(DType::FP32, {Hq, W, B});
+                aopts.lse_out  = &lse_loc;
+                {
+                    auto pa_sc = ws.scope();
+                    ops::causal_paged_attention(q4, k4, v4, positions, valid_columns, table_rows,
+                                                {D, Hq, Hk}, mtp_kv, 0, ws, o4, exec, aopts);
+                }
+                Tensor g_flat = g4.view({D, Hq, T});
+                run_mtp_pcp_allgather_packed_merge(o4.view({D, Hq, T}), lse_loc.view({Hq, T}),
+                                                   g_flat, o4, D, Hq, T, kv_cp_, comm_.kv_cp_group,
+                                                   ws, exec);
+            }
+        }
+
+        if (tp_size_ == 1U) {
+            ops::linear(attn_out, m.attn.output.weight, residual, m.attn.output.policy, ws, exec,
+                        ops::LinearEpilogue{.residual = &residual});
+        } else {
+            Tensor proj_out = ws.alloc_tensor(DType::BF16, {H, T});
+            ops::linear(attn_out, m.attn.output.weight, proj_out, m.attn.output.policy, ws, exec);
+            if (comm_.tp_group != nullptr) {
+                group_all_reduce_sum(comm_.tp_group, proj_out, exec);
+            }
+            ops::residual_add(proj_out, residual, exec);
+        }
+    }
+
+    // Layer 0 FFN (Dense or MoE)
+    if (tc.is_moe) {
+        run_moe(residual);
+    } else {
+        auto fsc = ws.scope();
+        Tensor h = ws.alloc_tensor(DType::BF16, {H, T});
+        ops::rmsnorm(residual, m.post_attention_norm, h, exec,
+                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+        const std::int32_t local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
+        Tensor mid                 = ws.alloc_tensor(DType::BF16, {local_I, T});
+        ops::linear_swiglu(h, m.dense.gate_up.weight, mid, m.dense.gate_up.policy, ws, exec);
+        if (tp_size_ == 1U) {
+            ops::linear(mid, m.dense.down.weight, residual, m.dense.down.policy, ws, exec,
+                        ops::LinearEpilogue{.residual = &residual});
+        } else {
+            Tensor proj_out = ws.alloc_tensor(DType::BF16, {H, T});
+            ops::linear(mid, m.dense.down.weight, proj_out, m.dense.down.policy, ws, exec);
+            if (comm_.tp_group != nullptr) { group_all_reduce_sum(comm_.tp_group, proj_out, exec); }
+            ops::residual_add(proj_out, residual, exec);
+        }
+    }
+
+    if (norm_out.data != nullptr) {
+        ops::rmsnorm(residual, m.final_norm, norm_out, exec,
+                     ops::RmsNormOptions{.epsilon = tc.rms_norm_eps, .unit_offset = true});
+    }
 }
 
-} // namespace ninfer::models::qwen3_5::execution
+void Qwen35MtpExecutor::forward_batched(const MtpStepInput& in, Tensor& norm_out, Tensor* raw_out,
+                                        WorkspaceArena& workspace,
+                                        const ExecutionView& exec) const {
+    const std::int32_t W = in.zero_source ? 1 : in.token_ids.ne[0];
+    const std::int32_t B = in.zero_source ? 0 : in.token_ids.ne[1];
+    run_mtp_core(in.zero_source ? Tensor{} : in.token_ids.view({W * B}), in.conditioning,
+                 in.embedding_enabled, in.positions, in.rope_positions, in.valid_columns,
+                 in.table_rows, nullptr, in.mtp_kv, W, B, in.slot_tokens, in.graph_capture_mode,
+                 in.zero_source, in.kv_only, in.moe_regime, norm_out, raw_out, workspace, exec, {});
+}
+
+void Qwen35MtpExecutor::forward_ragged_history(
+    const Tensor& token_ids, const Tensor& conditioning, const Tensor& embedding_enabled,
+    const Tensor& rope_positions, const ops::RaggedBatchView& batch,
+    const ops::PagedKvTrackView& mtp_kv, WorkspaceArena& workspace, const ExecutionView& exec,
+    std::int32_t slot_tokens, bool zero_source, comm::MoeRegime moe_regime,
+    std::span<const MtpVisionEmbeddings> vision) const {
+    Tensor empty_norm{};
+    run_mtp_core(token_ids, conditioning, embedding_enabled, batch.positions, rope_positions,
+                 Tensor{}, Tensor{}, &batch, mtp_kv, 1, batch.num_seqs, slot_tokens, false,
+                 zero_source, /*kv_only=*/true, moe_regime, empty_norm, nullptr, workspace, exec,
+                 vision);
+}
+
+void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
+                                     const common::CoupledVocabExecutor& vocab,
+                                     const Tensor& live_rows,
+                                     model::ProposalHeadMode proposal_head, Tensor& out_tokens,
+                                     WorkspaceArena& workspace, const ExecutionView& exec) const {
+    if (proposal_head == model::ProposalHeadMode::Main) {
+        auto cfg   = vocab.config();
+        cfg.policy = w_.mtp_output_head.policy;
+        common::CoupledVocabExecutor(cfg).propose_top1(norm_hidden, w_.mtp_output_head.weight,
+                                                       live_rows, out_tokens, workspace, exec);
+        return;
+    }
+
+    if (!w_.mtp_proposal.loaded) {
+        throw std::invalid_argument("Qwen35: dedicated MTP proposal head is missing");
+    }
+    const std::int32_t B = norm_hidden.ne[1];
+    const std::int32_t H = norm_hidden.ne[0];
+    const std::int32_t G = static_cast<std::int32_t>(vtp_size_);
+    auto scope           = workspace.scope();
+    const ops::CandidateSpec cspec{
+        .kind              = ops::CandidateKind::Top1,
+        .k                 = 1,
+        .token_begin       = w_.mtp_proposal.indexed ? 0 : w_.vocab_shard_begin,
+        .token_domain      = static_cast<std::int32_t>(w_.token_domain()),
+        .row_to_global_ids = w_.mtp_proposal.indexed ? &w_.mtp_proposal.token_ids : nullptr,
+    };
+    Tensor gathered_4d{};
+    if (vtp_size_ > 1U && vtp_replicas_ > 1U && comm_.vtp_group != nullptr) {
+        Tensor h_all = workspace.alloc_tensor(DType::BF16, {H, B * G});
+        group_all_gather(comm_.vtp_group, norm_hidden, h_all, exec);
+        Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, B * G});
+        ops::linear_candidates(h_all, w_.mtp_proposal.head.weight, local_keys, cspec,
+                               w_.mtp_proposal.head.policy, workspace, exec);
+        gathered_4d = workspace.alloc_tensor(DType::I64, {1, 1, B, G});
+        group_all_to_all(comm_.vtp_group, local_keys, gathered_4d, static_cast<std::size_t>(B),
+                         exec);
+    } else {
+        Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, B});
+        ops::linear_candidates(norm_hidden, w_.mtp_proposal.head.weight, local_keys, cspec,
+                               w_.mtp_proposal.head.policy, workspace, exec);
+        if (vtp_size_ > 1U && comm_.vtp_group != nullptr) {
+            gathered_4d = workspace.alloc_tensor(DType::I64, {1, 1, B, G});
+            group_all_gather(comm_.vtp_group, local_keys, gathered_4d, exec);
+        } else {
+            gathered_4d = local_keys.reshape({1, 1, B, 1});
+        }
+    }
+    ops::reduce_top1_candidates(gathered_4d, live_rows, out_tokens, exec);
+}
+
+} // namespace ninfer::models::qwen3_5

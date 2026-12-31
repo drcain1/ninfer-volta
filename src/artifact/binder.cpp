@@ -1,6 +1,5 @@
-#include "artifact/binder.h"
-
-#include "artifact/framing.h"
+#include "ninfer/artifact/binder.h"
+#include "ninfer/artifact/framing.h"
 
 #include <bit>
 #include <limits>
@@ -95,7 +94,7 @@ HostValues Binder::values(const Binding& binding, std::optional<QType> format) {
     HostValues out;
     out.elements = binding.elements;
     if (binding.parts.empty()) { throw ArtifactError("value Binding is empty"); }
-    out.format = format.value_or(reader_.geometry(binding.parts.front().object).format);
+    out.format               = format.value_or(reader_.geometry(binding.parts.front().object).format);
     std::uint64_t word_bytes = 0;
     if (out.format == QType::BF16) {
         word_bytes = 2;
@@ -120,8 +119,8 @@ HostValues Binder::values(const Binding& binding, std::optional<QType> format) {
         if (bytes > out.data.size() - destination) {
             throw ArtifactError("Host value coverage exceeds declared size");
         }
-        const auto source = checked_mul(part.begin, word_bytes, "value offset");
-        auto target = std::span(out.data).subspan(destination, static_cast<std::size_t>(bytes));
+        const auto source  = checked_mul(part.begin, word_bytes, "value offset");
+        auto target        = std::span(out.data).subspan(destination, static_cast<std::size_t>(bytes));
         const auto& object = reader_.directory().tensor(part.object);
         reader_.read_into(checked_add(object.offset, source, "value file offset"), target);
         read_bytes_ = checked_add(read_bytes_, bytes, "Host read bytes");

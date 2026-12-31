@@ -1,189 +1,304 @@
 #pragma once
-#include "models/common/graph/suite.h"
-#include "models/common/vocabulary.h"
-#include "models/glm5next/execution/mtp.h"
-#include "models/glm5next/execution/dflash.h"
-#include "models/glm5next/execution/text.h"
-#include "models/glm5next/program/program.h"
+
+#include "common/coupled_vocab.h"
+#include "common/decode_graph_suite.h"
+#include "common/dflash/executor.h"
+#include "common/dflash/pp_relay.h"
+#include "common/memory_setup.h"
+#include "common/stage_program.h"
+#include "common/step_meta.h"
+#include "common/vision/output_pool.h"
+#include "glm5next/config.h"
+#include "glm5next/context_schema.h"
+#include "glm5next/execution/comm_bindings.h"
+#include "glm5next/execution/ffn.h"
+#include "glm5next/execution/mtp.h"
+#include "glm5next/execution/text.h"
+#include "glm5next/program/step_meta.h"
+#include "glm5next/vision/encoder.h"
+#include "glm5next/vision/runner.h"
+#include "glm5next/weights.h"
+#include "ninfer/comm/collective.h"
+#include "ninfer/comm/moe.h"
+#include "ninfer/comm/pipeline_link.h"
+#include "ninfer/comm/transfer.h"
+#include "ninfer/core/buffer.h"
+#include "ninfer/core/context_bridge.h"
+#include "ninfer/core/device.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/model/contract.h"
+#include "ninfer/model/multimodal.h"
+#include "ninfer/model/registry.h"
+#include "ninfer/model/topology.h"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/sampling.h"
-#include "runtime/observability/gpu_timing.h"
+#include "ninfer/text/tokenizer.h"
 
-#include <deque>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
 
-namespace ninfer::models::glm5next::detail {
-class GraphInputs;
+namespace ninfer::models::glm5next {
 
-enum class ComputePhase {
-    Forward,
-    AwaitForward,
-    Decision,
-    AwaitResult,
-    Score,
-    AwaitScore,
-    PendingCommit,
-    Retiring
+using common::align_up;
+using common::analyze_envelope_sync;
+using common::EnvelopeSyncInfo;
+using common::is_ragged_step;
+using common::kMaxGraphWidth;
+using common::kMaxTopLogprobs;
+using common::OutputStagingLayout;
+
+struct Glm5NextInstanceState;
+
+struct BatchedStepBinding {
+    common::SamplingStage sampling_stage{};
+    common::SamplingDecisions decisions{};
+    bool is_zero_src                    = false;
+    bool is_spec                        = false;
+    bool any_lp                         = false;
+    std::int32_t max_top_lp_k           = 0;
+    bool any_spec_grammar               = false;
+    bool split_head_decision            = false;
+    bool use_graph                      = false;
+    bool inline_decision                = false;
+    std::int32_t B_act                  = 0;
+    std::int32_t B                      = 1;
+    std::int32_t B_slot                 = 1;
+    std::int32_t W                      = 1;
+    std::int32_t H                      = 0;
+    std::int32_t T                      = 1;
+    std::int32_t collective_slot_tokens = 0;
+    comm::MoeRegime moe_regime          = comm::MoeRegime::Decode;
+
+    Glm5NextStepView view{};
+    Glm5NextContextViews ctx_views{};
+    Tensor ltok_t;
 };
 
-struct PackedPrefill {
-    execution::PackedPrefillUpdate update;
-    ops::RaggedSequenceView mtp_ragged, dflash_ragged;
-    std::vector<std::uint32_t> sampled_members;
+struct PendingDecisionState {
+    bool active                = false;
+    model::StepId step_id      = 0;
+    model::DecisionStage stage = model::DecisionStage::HeadSampling;
+    BatchedStepBinding binding{};
+    EnvelopeSyncInfo sync_info{};
 };
 
-struct ComputeFrame {
-    runtime::ExecutionRequest<ExecutionTypes> request;
-    runtime::CommandSequence retirement;
-    ComputePhase phase = ComputePhase::Forward;
-    ComputeResult result;
-    std::optional<runtime::DecisionRequest> requested;
-    std::optional<runtime::DecisionInput> decision;
-    std::optional<WorkRow> window;
-    std::optional<PackedPrefill> packed;
-    BatchPlan physical;
-    std::optional<speculative::RoundRoute> graph_route;
-    std::vector<std::uint32_t> draft_visible;
-    std::uint32_t control_row = 0, control_offset = 0, tokens = 0;
-    std::uint32_t score_at = 0, score_count = 0;
-    std::vector<float> logprobs;
-    execution::BatchView batch;
-    Tensor hidden;
-    Tensor sampled_hidden;
-    GpuExecutionObservation gpu;
-    AttentionWorkCounters attention;
-    bool sequence = false, timed_prefill = false, counts_pending = false;
-    bool head_ready     = false;
-    bool release_vision = false;
+struct Glm5NextStepExecutor final : public GpuStepExecutor {
+    Glm5NextInstanceState& st;
 
-    [[nodiscard]] std::span<const std::uint32_t> sampling_members() const noexcept {
-        return packed ? packed->sampled_members : physical.members;
+    // Fixed CUDA-Graph-safe device tensors backed by st.graph_scratch_dev.
+    Tensor g_resolved_tok;
+    Tensor g_norm_h;
+    Tensor g_mtp_cond;     // BF16 [H, T] (1*H post-final_norm conditioning)
+    Tensor g_dflash_cap;   // BF16 [nt*H, T]
+    Tensor g_dflash_relay; // BF16 [H, T, outgoing_slots]
+    Tensor g_pp_in;        // BF16 [4*H, T]
+    Tensor g_pp_out;       // BF16 [4*H, T]
+    Tensor g_out_tokens;
+    Tensor g_sampled_logprobs;
+    Tensor g_top_token_ids;
+    Tensor g_top_logprobs;
+    Tensor g_drafts;
+    Tensor g_verify_ids;
+    Tensor g_verify_pos;
+    Tensor g_licensed_tokens;
+    Tensor g_licensed_counts;
+    Tensor g_commit_col;
+    Tensor g_accept_cnt;
+    Tensor g_df2_cids;
+    Tensor g_df2_pq;
+    Tensor g_df2_conf;
+
+    std::uint32_t local_cp_rank  = 0;
+    std::uint32_t local_cp_size  = 1;
+    std::uint32_t vtp_replicas   = 1;
+    std::int32_t max_active_seqs = 0;
+    CompletionEvent pp_ctrl_ev_a;
+    CompletionEvent pp_ctrl_ev_b;
+    std::vector<bool> slot_had_output;
+    std::vector<OutputStagingLayout> slot_output_layout;
+    std::vector<PendingDecisionState> pending_decisions;
+    std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
+    std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
+    std::vector<CompletionEvent> proposal_ready_events;
+
+    // The next target joins the shared replay arena. Fold inputs belong to their flight.
+    // A stream wait consumes the dependency without retiring the older flight.
+    struct FoldFlight {
+        CompletionEvent done;
+        MemorySpan metadata;
+        mutable bool outstanding = false;
+    };
+    std::optional<DeviceStream> kda_fold_stream_;
+    std::int32_t fold_rows_per_launch_ = 0;
+    CompletionEvent kda_fold_ready_event_;
+    std::vector<FoldFlight> fold_flights_;
+    FoldFlight* pending_fold_ = nullptr;
+    DeviceBuffer fold_metadata_;
+    mutable GpuStepFailure fold_failure_{};
+    static constexpr std::size_t fold_row_bytes =
+        2 * sizeof(std::int64_t) + sizeof(std::int32_t);
+
+    explicit Glm5NextStepExecutor(Glm5NextInstanceState& state);
+    ~Glm5NextStepExecutor() override;
+    void sync_background_state_work(const ExecutionView& compute_stream) override;
+    [[nodiscard]] bool is_step_retired(std::uint32_t flight_slot) const noexcept override;
+
+    [[nodiscard]] static std::size_t
+    required_graph_scratch_bytes(const Glm5NextConfig& cfg, std::int32_t max_graph_b,
+                                 std::int32_t max_w, bool enable_mtp, bool enable_dflash,
+                                 bool enable_pp,
+                                 const common::dflash::DFlashPpRelayPlan& dflash_relay);
+
+    void bind_graph_scratch();
+    [[nodiscard]] MemorySpan arena_span(const ArenaBacking& a) const noexcept;
+    [[nodiscard]] bool is_token_authority() const noexcept;
+    [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
+    void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
+    [[nodiscard]] ops::LogprobOutputs
+    make_batched_logprob_outputs(std::int32_t B, std::int32_t W, bool enabled,
+                                 std::int32_t top_lp_k = kMaxTopLogprobs) const;
+    void enqueue_batched_output_d2h(std::uint32_t flight_slot, const BatchedStepBinding& b,
+                                    MemorySpan staging, const ExecutionView& exec);
+
+    // Prefill / MixedPacked (prefill.cpp)
+    void execute_zero_source_non_spec(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+    StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+
+    // Batched Decode (decode.cpp)
+    [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
+                                                       const EnvelopeSyncInfo& si, bool is_spec);
+    void run_decode_post_trunk_state(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
+                                     const Tensor& tok_b, const Tensor& norm_b,
+                                     const Tensor& mtp_cond, const Tensor& dflash_cap,
+                                     WorkspaceArena& ws, const ExecutionView& exec);
+    void run_decode_split_head(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
+                               WorkspaceArena& ws, const ExecutionView& exec);
+    StepSubmitStatus finish_decode_after_body(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
+                                              const BatchedStepBinding& b);
+    StepSubmitStatus execute_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
+
+    // Speculative Verify (MTP + DFlash2) & 64-Token Checkpoint Folding (speculative.cpp)
+    void run_spec_proposal_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                                 WorkspaceArena& ws, const ExecutionView& exec);
+    void run_spec_prepare_inputs(const BatchedStepBinding& b, const ExecutionView& exec);
+    void run_spec_target_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                               WorkspaceArena& ws, const ExecutionView& exec);
+    void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
+                                 const ExecutionView& exec, std::uint32_t flight_slot,
+                                 bool inline_head = false);
+    StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
+                                              const BatchedStepBinding& b);
+
+    // GpuStepExecutor overrides
+    mutable GpuStepFailure comm_failure{UINT32_MAX, {}};
+    [[nodiscard]] const GpuStepFailure* unrecoverable_error() const noexcept override;
+    StepSubmitStatus execute_step(const GpuStepContext& ctx) override;
+    void on_cancel_step(std::uint32_t flight_slot) noexcept override;
+    [[nodiscard]] std::optional<model::DecisionNeeded>
+    poll_decision(const model::StepCommand& command, std::uint64_t now_ns) override;
+    StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override;
+    std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand& cmd,
+                                                          ConstMemorySpan staging) override;
+};
+
+struct Glm5NextInstanceState {
+    model::ModelLoadOptions config;
+    comm::CommSelectionPolicy comm_policy = comm::CommSelectionPolicy::auto_select();
+    ops::EpWireFormat ep_wire_format      = ops::EpWireFormat::Bf16;
+    std::int32_t max_active_seqs          = 0;
+    std::int32_t max_graph_batch          = 1;
+    std::int32_t max_step_tokens          = 1;
+    std::uint32_t public_vocab_size       = 0;
+    Glm5NextConfig model_cfg;
+    model::ExecutionTopology topo;
+    DeviceContext dev_ctx;
+    Glm5NextContextLayout ctx_layout;
+    Glm5NextWeights weights;
+    std::shared_ptr<const text::Tokenizer> tok;
+
+    std::shared_ptr<std::atomic<bool>> comm_stop = std::make_shared<std::atomic<bool>>(false);
+    std::vector<std::unique_ptr<comm::CollectiveGroup>> comm_groups;
+    comm::CollectiveGroup* pp_prev_group = nullptr;
+    comm::CollectiveGroup* pp_next_group = nullptr;
+    std::unique_ptr<comm::PpStageLink> pp_prev_link;
+    std::unique_ptr<comm::PpStageLink> pp_next_link;
+    std::unique_ptr<common::StageProgramRuntime> stage_rt;
+    std::optional<ExecutionView> pipeline_exec_storage;
+
+    std::vector<std::unique_ptr<comm::MoeBackend>> moe_pool;
+    common::EplbModelHost eplb_host;
+    ParallelCommBindings comm_bindings{};
+
+    std::unique_ptr<Glm5NextTextExecutor> text_exec;
+    std::unique_ptr<Glm5NextMtpExecutor> mtp_exec;
+    std::unique_ptr<common::dflash::DFlashExecutor> dflash_exec;
+    common::dflash::DFlashPpRelayPlan dflash_relay{};
+    std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
+    GlmVisionItemStore vision_store;
+    models::vision::VisionPoolPlan vision_pool_plan{};
+    DeviceBuffer vision_output_dev;
+    std::optional<models::vision::VisionOutputPool> vision_output_pool;
+    std::optional<GlmVisionStagingRing> vision_staging_ring;
+    std::unique_ptr<Glm5NextVisionRunner> vision_runner;
+    std::vector<PinnedHostBuffer> slot_vision_cols_pinned;
+    common::DecodeGraphSuite graph_suite;
+    common::GraphCapturePlan graph_capture_plan;
+
+    std::uint32_t max_flight_slots = 4U;
+    DeviceBuffer aux_dev;
+    FixedAuxPool aux_pool;
+    DeviceBuffer ws_dev;
+    DeviceBuffer pp_alternate_ws;
+    WorkspaceArena pp_alternate_arena;
+    WorkspaceArena pp_seed_arena;
+    bool direct_prefill = false;
+    std::uint32_t next_pp_slot = 0;
+    bool shared_ws_used = false;
+    WorkspaceArena ws_arena;
+    Glm5NextReplayRecordLayout replay_layout{};
+    DeviceBuffer replay_backing;
+    DeviceBuffer last_tokens_dev;
+    common::VtpPeerTopology vtp_peers;
+    std::optional<common::ShardedPenaltyState> penalties;
+    std::unique_ptr<Glm5NextStepMeta> step_meta;
+    DeviceBuffer graph_scratch_dev;
+    ArenaBacking zone3_device_arena;
+    std::optional<ArenaBacking> zone3_host_arena;
+    std::optional<StartupMemoryPlanner> mem_planner;
+    DeviceMemorySnapshot post_zone3_snap{};
+    std::size_t warmup_scratch_bytes           = 0;
+    std::uint32_t model_max_pos                = 0;
+    common::ContextCapacitySummary capacity_summary{};
+    std::uint32_t effective_max_context_tokens = 0;
+
+    std::unique_ptr<Glm5NextStepExecutor> step_executor;
+    std::unique_ptr<comm::PdTransferHub> pd_hub;
+    std::unique_ptr<GpuExecutionBackend> gpu_backend;
+    std::shared_ptr<model::MultimodalPreprocessor> mm_preprocessor;
+    model::ModelRuntimeDescriptor runtime_desc{};
+
+    [[nodiscard]] bool inline_spec_decision() const noexcept {
+        return (dev_ctx.properties().prefer_eager_light_heads ||
+                vtp_peers.distinct_dp_ranks.size() > 1U) &&
+               config.speculative != model::SpeculativeKind::None &&
+               topo.rank(config.rank).pp.size == 1U;
     }
+
+    explicit Glm5NextInstanceState(model::ModelLoadOptions opt);
+    ~Glm5NextInstanceState();
+
+    void init_comm_groups();
+    void init_moe_backends(std::int32_t max_tok);
+    void build_runtime_descriptor(std::uint32_t max_seqs);
+    [[nodiscard]] model::ModelWarmupReport warmup_once(const model::ModelWarmupOptions& opts,
+                                                       const common::GraphCapturePlan& graphs);
+    [[nodiscard]] model::ModelWarmupReport warmup(const model::ModelWarmupOptions& opts);
 };
 
-struct ContextFrame {
-    runtime::ExecutionRequest<ExecutionTypes> request;
-    bool submitted = false;
-};
-
-class RankProgramImpl {
-public:
-    RankProgramImpl(const execution::Parameters&, std::unique_ptr<Resources>, DeviceContext&,
-                    ParallelBinding);
-    ~RankProgramImpl();
-    void validate_work(const Work&, runtime::FrameKind) const;
-    void start(runtime::ExecutionRequest<ExecutionTypes>&&);
-    void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
-    void supply(runtime::ExecutionTicket, runtime::CommandSequence, runtime::DecisionInput&&);
-    void prepare_commit(runtime::ExecutionTicket, const Commit&) const;
-    void commit(runtime::ExecutionTicket, runtime::CommandSequence, Commit&&);
-    void discard(runtime::ExecutionTicket, runtime::CommandSequence);
-    bool can_discard(runtime::ExecutionTicket) const;
-    std::optional<runtime::ExecutionEvent<ExecutionTypes>> poll();
-    void drain();
-    void advance_compute();
-    void advance_context();
-    [[nodiscard]] std::optional<models::vision::EmbeddingView>
-    prepare_vision(const std::optional<vision::Work>&, std::uint32_t begin, std::uint32_t tokens);
-    void collect_vision_timing();
-    void retire_vision(runtime::ResidencyId) noexcept;
-    void forward();
-    void forward_packed_prefill(const ForwardWork&);
-    GraphPreparationSample prepare_graphs(GraphPreparationMode);
-    void release_graphs();
-    void execute_proposal(const execution::BatchView&, std::span<const std::uint32_t> draft_bounds,
-                          int head_columns, bool read_drafts);
-    void begin_proposal(const execution::BatchView&, bool capture);
-    void readback_drafts(const Tensor& drafts);
-    void prepare_verify_inputs(const execution::BatchView&, const Tensor& drafts);
-    void execute_target(const execution::BatchView&, bool head, bool forced_control = false);
-    void begin_target(const execution::BatchView&, bool capture);
-    [[nodiscard]] Tensor target_hidden(const execution::BatchView&);
-    [[nodiscard]] execution::StateUpdate target_update(int width);
-    void target_forward(const execution::BatchView&, Tensor hidden, bool forced_control,
-                        const execution::MlaSubmit& = {});
-    [[nodiscard]] execution::TextRun text_run(const execution::BatchView&, execution::StateUpdate);
-    [[nodiscard]] execution::MtpRun mtp_run(std::uint32_t step, const execution::BatchView&);
-    [[nodiscard]] execution::MlaSelection mtp_selection(std::uint32_t step, int local);
-    void copy_result(int rows, bool verify, SampleKind kind = SampleKind::NextToken);
-    void prepare_speculative();
-    void mtp_forward(std::uint32_t step, const execution::BatchView&,
-                     const execution::MlaSubmit& = {});
-    void main_forward(const execution::BatchView&, execution::StateUpdate, Tensor hidden,
-                      std::optional<models::vision::EmbeddingView> = {},
-                      const execution::MlaSubmit&                  = {});
-    void project_head(Tensor hidden);
-    void accept_mtp(int rows, int width);
-    void accept_dflash(int rows, int width, int head_columns);
-    void accept_speculative(int rows, int width, int head_columns);
-    [[nodiscard]] execution::DFlashRun dflash_run(int rows, ops::ContextBucket, int head_columns);
-    void dflash_forward(int rows, ops::ContextBucket, int head_columns,
-                        const execution::DraftSubmit& = {});
-    [[nodiscard]] Tensor draft_features(const execution::BatchView&, bool packed = false);
-    void append_dflash_context(const execution::BatchView&, const Tensor& counts,
-                               ops::ContextKVMaterializeExecutionEnvelope);
-    void append_packed_dflash_context(const execution::BatchView&, const ops::RaggedSequenceView&);
-    void execute_speculative_commit(const execution::BatchView&, bool repair_history,
-                                    bool count_tokens, const SectionRecorder& repair = {},
-                                    const SectionRecorder& counts = {});
-    [[nodiscard]] Vocabulary vocabulary();
-    void commit_speculative(const Commit&);
-    void repair_mtp_history(const execution::BatchView&, bool repair,
-                            const SectionRecorder& record_repair = {});
-    void stage_conditioning(std::int32_t rows);
-    void gather_decode_state(const execution::BatchView&);
-    execution::BatchView decode_batch(int tokens, int rows, int local_rows, std::uint32_t visible);
-    void fill_local_metadata(const BatchLayout&, int tokens, int rows);
-    [[nodiscard]] Tensor draft_proposals(int batch, int columns);
-    [[nodiscard]] Tensor mtp_output_ids(int step, int batch);
-    void align_history(const execution::BatchView&, Tensor hidden, std::int32_t width);
-    void align_packed_history(const execution::BatchView&, const PackedPrefill&, const Tensor&);
-    void prepare_history_metadata(std::span<const WorkRow>);
-    [[nodiscard]] execution::BatchView batch(const BatchLayout&, int tokens, int rows,
-                                             int attention_rows, std::uint32_t visible,
-                                             std::optional<std::uint32_t> sequence_owner = {});
-    void select_frame(PhysicalBatchShape);
-    [[nodiscard]] Tensor row(const TensorRegion&, int rows);
-    [[nodiscard]] MemorySpan output(const TensorRegion&);
-    void finish_forward();
-    void request_decision();
-    void decide();
-    void sample(std::int32_t rows, SampleKind);
-    void score();
-    void result();
-    void prepare_inputs(std::span<const WorkRow>, const BatchPlan&, std::uint32_t tokens,
-                        std::span<const std::uint32_t> valid_columns = {});
-    void prepare_packed_inputs(const ForwardWork&);
-    [[nodiscard]] ops::RaggedSequenceView upload_ragged(const RaggedLayout&, int segments);
-    void set_sampling_config(const WorkRow&, int slot);
-    void upload_sampling();
-    void control_counts();
-    [[nodiscard]] MemorySpan host_region(const LayoutRegion&);
-    [[nodiscard]] Tensor host(const TensorRegion&);
-    void upload_region(const LayoutRegion&, std::size_t bytes);
-    [[nodiscard]] WorkContract contract() const;
-    [[nodiscard]] RankExecutionObservation observation() const;
-    [[nodiscard]] RankMemoryUsage memory() const;
-    [[nodiscard]] RankMemoryBudget budget() const;
-    void reset_peaks();
-
-    const execution::Parameters& parameters;
-    DeviceContext& device;
-    CudaExecutionView cuda;
-    std::unique_ptr<Resources> owner;
-    Resources& resources;
-    const ExecutionShape shape;
-    FrameLayout frame;
-    std::optional<ParallelExecution> parallel;
-    std::unique_ptr<GraphInputs> graph_inputs;
-    std::unique_ptr<models::DecodeGraphSuite> graphs;
-    GraphMemorySummary graph_memory;
-    std::unique_ptr<ComputeFrame> compute;
-    std::unique_ptr<ContextFrame> context;
-    std::vector<std::optional<runtime::ExecutionMember>> bindings;
-    std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
-    runtime::ExecutionGpuTimer timer;
-    std::optional<CudaEventTimer> prefill_timer;
-    CudaCompletionEvent compute_done, context_done, drafts_done;
-    std::size_t lifetime_peak = 0;
-    bool drained              = false;
-};
-} // namespace ninfer::models::glm5next::detail
+} // namespace ninfer::models::glm5next

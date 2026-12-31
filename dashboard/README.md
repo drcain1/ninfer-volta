@@ -1,159 +1,170 @@
-# NInfer Monitor
+# NInfer Web Dashboard
 
-A standalone dashboard for NInfer's monitoring API. The collector runs continuously,
-including when no browser is open. Browsers share the same history.
+Monitor one or more NInfer services from a standalone Node.js server. It collects
+metrics, requests, and events over HTTP and serves the built UI from the same port.
+No CMake build is required.
 
-## Docker
+Switch targets in the top bar. The dashboard detects the service and adapts its tabs.
 
-Requires Docker with the Compose plugin. From `dashboard/`:
+- **Direct `ninfer-serve`** shows execution, latency, throughput, and memory pressure.
+- **Cluster `ninfer-router`** shows routing and topology. In **Live → Topology**,
+  select a connected worker to fetch its details through the router on demand.
+  Worker drill-down is live only.
+- **History** groups data by target and service session. SQLite uses write-ahead
+  logging (WAL) and stores individual samples plus minute and hourly aggregates.
 
-```bash
+## Local quick start
+
+Use Node.js 22.12 or newer. Run these commands from the repository root.
+
+```sh
+cd dashboard
+npm ci && npm run build
 cp config.example.json config.local.json
-mkdir -p data
-# Set engine_url in config.local.json to the engine host's reachable address.
-docker build -t ninfer-dashboard:local .
-docker compose up -d
+# Edit targets and remove "host" for a localhost-only listener.
+npm start
 ```
 
-Open `http://localhost:8899`, or use the dashboard host's address. The image includes
-the production web application, API and collector. It runs without a GPU or host Node.js.
-Builds use the dashboard directory as their context and install dependencies from the lockfile.
+Open <http://localhost:8899>. The [example](config.example.json) explicitly binds
+all interfaces. Keep only the targets you use and check their ports. For a single
+local server on port 8000 you can skip the copy and run with the built-in defaults.
 
-Keep `host`, `port` and `database` at their example values for the supplied Compose file.
-It mounts `config.local.json` read-only at `/app/config.local.json` and `data/` at `/app/data`.
-The container runs as UID/GID 1000; `data/` must be writable by that user.
-Use an engine address reachable from the container, such as the engine host's LAN address.
+For development, stop `npm start` and run `npm run dev:server` and `npm run dev`
+in separate terminals in `dashboard/`. Open the URL printed by Vite. Its `/api`
+proxy expects the dashboard server at `http://localhost:8899`.
 
-Compose accepts two optional settings through the shell or a local `.env` file:
+## Docker and Compose
 
-| Setting                  | Default                  | Meaning                                            |
-| ------------------------ | ------------------------ | -------------------------------------------------- |
-| `NINFER_DASHBOARD_IMAGE` | `ninfer-dashboard:local` | Image to run; may use a release or commit tag      |
-| `NINFER_DASHBOARD_PORT`  | `8899`                   | Published host port; the container listens on 8899 |
+Run the following from `dashboard/`. The [image](Dockerfile) runs as the non-root
+`node` user and defaults to a host service at `http://host.docker.internal:8000`.
 
-After updating the source, rebuild and replace the container:
-
-```bash
-docker build --pull -t ninfer-dashboard:local .
-docker compose up -d
-docker compose logs --tail=100 -f
+```sh
+docker build -t ninfer-dashboard .
+docker run --rm -p 127.0.0.1:8899:8899 \
+  --add-host host.docker.internal:host-gateway \
+  -v dashboard-data:/data ninfer-dashboard
 ```
 
-The host data directory survives container replacement and `docker compose down`.
-After changing `config.local.json`, use `docker compose restart dashboard` to reload it.
-The container uses `unless-stopped` restart policy, a 30-second shutdown grace period and
-rotated logs. Its health check probes the dashboard API; engine availability is reported
-inside the dashboard and does not determine container health.
+For [Compose](compose.yaml), save this configuration as `config.local.json`
+before startup to monitor the same host service.
 
-## Run without Docker
-
-Requires Node.js 22.12 or newer. From this directory:
-
-```bash
-npm ci
-npm run build
-cp config.example.json config.local.json
-# Set engine_url to the ninfer-serve coordinator URL.
-npm start -- --config config.local.json
+```json
+{
+  "host": "0.0.0.0",
+  "port": 8899,
+  "database": "/data/monitor.sqlite",
+  "target_url": "http://host.docker.internal:8000"
+}
 ```
 
-Open `http://localhost:8899`. A distributed engine needs only its coordinator URL.
-The dashboard can run on a different machine from the engine.
-
-The dashboard reads `/monitor/info`, `/monitor/snapshot`, and `/monitor/events`.
-It has no authentication or engine-control actions. GPU timing details are available
-when GPU timing is enabled in the engine; missing measurements appear as `—`.
-The collector sends no API credentials; use a Serve endpoint it can access without authentication.
-The engine endpoints are described in the [monitoring API](../docs/serving.md#monitoring-api).
-
-Configuration paths are relative to the configuration file. Defaults in the example:
-
-| Setting                | Meaning                                                       |
-| ---------------------- | ------------------------------------------------------------- |
-| `engine_url`           | NInfer Serve HTTP endpoint                                    |
-| `host`, `port`         | Dashboard listening address, `0.0.0.0:8899`                   |
-| `database`             | Local SQLite file, `data/monitor.sqlite`                      |
-| `sampling_interval_ms` | Snapshot polling interval, 1000 ms; at least 1000 ms          |
-| `fine_history_hours`   | Retention of individual samples, 24 hours                     |
-| `history_days`         | Retention of minute aggregates, 30 days                       |
-| `default_theme`        | Initial theme, `paper`; a browser preference takes precedence |
-
-`config.local.json`, `.env`, `data/`, `dist/`, and `node_modules/` are ignored by Git. Keep the
-database and its SQLite sidecar files together on the collector's local filesystem.
-Metric payloads use lossless compression; time and instance keys remain indexed in SQLite.
-Hour summaries accelerate wide queries while minute observations remain available for zooming.
-Completed request summaries and events expire after `history_days`, with additional
-limits of 100,000 completed requests and 500,000 events. These limits do not shorten
-the metric history. Retention cleanup runs every ten minutes.
-
-## Use
-
-- **Live:** throughput numbers show the latest five seconds. Resource and request
-  observations update each second. Window distributions refresh every ten seconds,
-  or every minute for ranges longer than an hour.
-- **History:** choose a range or drag across a chart. Curves and summaries describe
-  the selected interval. The footer identifies the stored resolution and observed time.
-- **Pause:** freezes the page; collection continues.
-- **Requests:** click a row for its observed lifecycle and summary.
-- **Details:** actual-batch decode timings, execution phases, per-rank GPU intervals,
-  resources, and effective configuration.
-- **Instance selector:** inspect history from earlier engine runs.
-
-Rates use counter deltas and the actual observed interval. Decode throughput counts
-tokens committed by decode rounds; the first token produced by prefill is excluded.
-Prefill throughput in the main chart is work per wall second; execution efficiency is
-shown separately in Details. Work is recorded at its engine publication boundary.
-
-Speculative telemetry shows accepted / drafted tokens and mean draft depth (verified drafts
-per decode step, including bypass and fallback). A policy bypass step has a grant and zero
-verified drafts. A fallback step has no grant. Details shows verified / proposed drafts, the
-startup backend, length policy, draft window, target widths, and calibration counts and duration
-when available.
-
-Latency percentiles are estimates from the engine's histogram buckets. A percentile
-falling in the unbounded overflow bucket is shown as `—`; bucket counts remain visible.
-Charts use wall-clock-aligned averages, from 1s at a 1m range to 5s at 15m and 5m at 24h.
-Throughput is weighted by observed time; decode step latency is weighted by step count.
-Faint bands and hover readouts show sampled minima and maxima. Live updates use the same
-aggregation as history, and zooming restores detail within the stored resolution.
-Window summaries preserve counts, elapsed totals, histogram bins and time-weighted gauges.
-Queries select complete stored observations by their end time.
-
-The Context headline shows request/execution use divided by pool capacity. Bars distinguish
-`in use`, cache-only records, reservations and retirement/layout space; hover shows their
-KV/State breakdown. Shared records count once, with request use taking precedence over cache
-ownership. Free space includes assigned and unassigned free capacity. Token capacity is the
-engine's estimate. The underlying accounting is defined in
-[observability](../docs/maintainer/observability.md#资源的边界).
-GPU intervals can overlap. Communication payload is the quantity passed to collectives, not
-measured network traffic.
-
-Engine restarts create separate histories. Connection gaps stay unobserved, and live
-events have no upstream replay. Request fields that were not observed remain unknown.
-Request traces retain the latest 60 uninterrupted sampled rates; histories do not store prompts or
-generated text.
-
-## Development
-
-```bash
-npm run dev:server -- --config config.local.json
-# In another terminal; proxies /api to port 8899:
-npm run dev
+```sh
+DASHBOARD_PORT=127.0.0.1:8899 docker compose up -d --build
+docker compose ps
 ```
 
-`npm run check` checks TypeScript and Vue types. `npm run format` formats source files.
-`npm test` runs the unit test suite.
+Open <http://localhost:8899>. Run `docker compose down` to stop the service.
+Compose sets `NINFER_DASHBOARD_CONFIG` to the read-only mount `/config/config.json`
+and persists `/data` in a named volume. **Relative database paths resolve beside
+the config file.**
+Use `/data/monitor.sqlite` so SQLite and its WAL stay on the volume. Make the
+config readable by `node`. Inside the container, `localhost` refers to the container.
+Compose maps `host.docker.internal` to the host gateway on Linux. The host service
+must listen on an address reachable from that gateway.
 
-`server/` owns collection, statistics and SQLite. `web/` owns presentation and
-interaction. `shared/types.ts` is the dashboard's browser/server contract. The engine's
-JSON representation is adapted in `server/ninfer.ts`.
+Keep the container listening on `0.0.0.0:8899`. `DASHBOARD_PORT` controls the
+published address and port. If omitted, Compose publishes 8899 on all interfaces.
+The example above restricts access to the local machine.
+
+## Configuration
+
+The server reads JSON at startup. `npm start -- --config <path>` takes precedence
+over `NINFER_DASHBOARD_CONFIG`, then `config.local.json` in the working directory.
+If no path is specified and that file is absent, the local server uses
+`{"target_url":"http://localhost:8000"}`. Restart after editing the file.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `host` | `localhost` | HTTP bind address. |
+| `port` | `8899` | HTTP port, 1–65535. |
+| `database` | `./data/monitor.sqlite` | SQLite file relative to the config directory, or `:memory:` for temporary history. |
+| `targets` | Required unless using shorthand | Nonempty array of objects with `id`, `url` and optional `name` (defaults to `id`). |
+| `target_url` | Unset | Single target with ID `local` and name `Local Engine`. `engine_url` is an alias. Use exactly one of these keys or `targets`. |
+| `sampling_interval_ms` | `1000` | Snapshot and metrics interval, minimum 500 ms. |
+| `request_poll_interval_ms` | Effective sampling interval | Request ledger interval, minimum 500 ms. An explicit global value applies unless overridden per target. |
+| `request_history_mode` | `all` | Select `all`, `errors_and_slow`, or `off` for storage of terminal requests. |
+| `slow_request_ms` | `2000` | In `errors_and_slow`, retain requests whose time to first token or end-to-end latency meets or exceeds this nonnegative threshold. |
+| `fine_history_hours` | `24` | Hours of individual samples, limited by total retention. |
+| `history_days` | `30` | Retention in days for metrics, requests, and events. |
+| `default_theme` | `paper` | Theme ID used when the browser has no valid saved selection. Unknown IDs fall back to `paper`. |
+| `themes_dir` | Unset | Directory of JSON theme files relative to the config directory. |
+| `themes` | `[]` | Inline array of theme definitions. |
+
+Use unique target IDs containing only letters `A–Z` or `a–z`, digits, `.`, `_`,
+and `-`. The IDs `.` and `..` are reserved. Supply HTTP(S) base URLs without
+credentials, query strings, or fragments. Each target can override the four
+sampling and request settings. All numeric settings are integers. Millisecond
+values are capped at 2,147,483,647. Retention values must be positive.
+
+**High-QPS clusters.** Monitor the router and drill into workers as needed.
+Set `request_history_mode` to `"errors_and_slow"` to keep slow requests,
+failures, rejections, cancellations, and HTTP errors. Use `"off"` to skip
+request storage. Live polling continues in both modes. Increase `request_poll_interval_ms`
+(for example, to `5000`) to reduce polling traffic. Longer intervals can miss
+requests as the upstream ledger rotates. Periodic pruning keeps up to 100,000
+terminal requests and 500,000 events per target.
+
+## Access and diagnostics
+
+The dashboard has no built-in authentication or TLS. Use a VPN or an
+authenticated HTTPS reverse proxy for off-host access. Protect both the UI
+and `/api`. `GET /api/health` checks the dashboard and SQLite connection.
+Check `GET /api/targets` for upstream connectivity.
+
+Monitoring is read-only except for the **Step Timing** switch in **Live → Execution**
+on a direct server or a selected worker. It calls the diagnostic `step-timing`
+endpoint without interrupting inference. Each change resets the timing window.
+Turn it off after diagnosis to avoid profiling overhead.
 
 ## Themes
 
-Copy `web/themes/paper.json` or `ember.json`, choose a unique `id` and `name`, and change
-the semantic color values. Rebuild; the new theme appears in the selector. Components
-and charts use those same colors. Layout geometry lives separately in
-`web/styles/split.css` and `web/layouts/SplitLayout.vue`.
+Choose **Paper** (light) or **Ember** (dark) in the top bar. The browser remembers
+your choice. To add a theme, set `"themes_dir": "./themes"` and save a file such
+as `themes/slate.json` alongside the config, or put the same object in `themes`.
+Use a theme ID with letters, digits, `.`, `_`, or `-`, a display name, a `light`
+or `dark` scheme, and all 18 color tokens.
 
-Instrument Sans and IBM Plex Mono are bundled locally under their accompanying SIL
-Open Font Licenses in `public/fonts/`.
+```json
+{
+  "id": "slate",
+  "name": "Slate",
+  "scheme": "dark",
+  "colors": {
+    "bg": "#121923", "surface": "#1b2532", "plot": "#16202c",
+    "ink": "#f0f6fc", "secondary": "#c8d5e2", "muted": "#a2b1c2",
+    "faint": "#8193a7", "rule": "#39495d", "grid": "#2b394a",
+    "decode": "#69d6c0", "decode-fill": "#69d6c026",
+    "prefill": "#ffb572", "prefill-fill": "#ffb57226",
+    "transfer": "#adabff", "transfer-fill": "#adabff26",
+    "ok": "#91d488", "alert": "#ff8b83", "hover": "#28394d"
+  }
+}
+```
+
+The server loads [built-ins](shared/default_themes.ts), then `.json` files in
+filename order, then inline themes. Later definitions replace matching IDs.
+Invalid themes produce warnings and are skipped.
+
+## Frontend guide
+
+| To change | Edit |
+|---|---|
+| Fonts, spacing, and layout | [web/styles/tokens.css](web/styles/tokens.css) and [web/styles/layout.css](web/styles/layout.css) |
+| Chart labels, units, colors, and ranges | [web/charts/series.ts](web/charts/series.ts) |
+| Tabs per service | [web/tabs.ts](web/tabs.ts) |
+| Metric labels, values, and worker summaries | [web/metrics.ts](web/metrics.ts) |
+| Shared controls, panels, and charts | [web/components/](web/components/) |
+| Page layout and panel composition | [web/views/](web/views/) |
+
+The locally bundled [Instrument Sans](public/fonts/Instrument-Sans-OFL.txt)
+and [IBM Plex Mono](public/fonts/IBM-Plex-Mono-OFL.txt) fonts are licensed
+under the SIL Open Font License 1.1.

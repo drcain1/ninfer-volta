@@ -1,57 +1,79 @@
-# Compile policy is owned here; each semantic family explicitly contributes sources.
-add_library(ninfer_ops SHARED)
-ninfer_internal_includes(ninfer_ops)
-ninfer_cuda_library(ninfer_ops)
-target_link_libraries(ninfer_ops PUBLIC ninfer_core)
-if(NINFER_TARGET STREQUAL "v100")
-  # Each Op translation unit owns its device code. Keep separate CUDA modules
-  # so preparing the model does not retain one large device-linked image in RAM.
-  set_target_properties(ninfer_ops PROPERTIES
-    CUDA_SEPARABLE_COMPILATION OFF
-    CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
-  # Some public Ops are self-contained non-RDC units. Retain their entry points
-  # even when no other object inside this shared library calls them.
-  target_link_libraries(ninfer_ops PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,ninfer_ops_non_rdc>"
-                        CUDA::cublas)
-  # CMake invokes the host linker directly, bypassing NVCC's large-fatbin
-  # layout. Keep CUDA payloads after ordinary host code/data so x86-64
-  # relative references remain in range even when device images exceed 2 GiB.
-  set(ninfer_ops_linker_script "${PROJECT_SOURCE_DIR}/cmake/CudaFatbin.ld")
-  target_link_options(ninfer_ops PRIVATE
-    "$<HOST_LINK:LINKER:-T,${ninfer_ops_linker_script}>")
-  set_property(TARGET ninfer_ops APPEND PROPERTY LINK_DEPENDS "${ninfer_ops_linker_script}")
-  unset(ninfer_ops_linker_script)
-else()
-  target_link_libraries(ninfer_ops PRIVATE ninfer_ops_non_rdc)
+# 100% pure-CPU shared validation, geometry math, and physics cost models.
+add_library(ninfer_ops_common STATIC
+  common/linear/operands.cpp
+  common/base/operands.cpp
+  common/attention/operands.cpp
+  common/attention/indexer_operands.cpp
+  common/attention/qsa_operands.cpp
+  common/attention/kpool_mla_operands.cpp
+  common/attention/csa2_operands.cpp
+  common/residual/operands.cpp
+  common/residual/mhc_operands.cpp
+  common/residual/engram_operands.cpp
+  common/linear_attention/operands.cpp
+  common/linear_attention/replay_layout.cpp
+  common/moe/operands.cpp
+  common/moe/planner.cpp)
+target_include_directories(ninfer_ops_common
+  PUBLIC "${PROJECT_SOURCE_DIR}/src/ops")
+target_link_libraries(ninfer_ops_common
+  PUBLIC ninfer_headers ninfer_weight_meta ninfer_artifact)
+ninfer_apply_warnings(ninfer_ops_common)
+
+# Pure-CPU FP64 reference & test/bench support library (linked ONLY by tests/ and bench/).
+add_library(ninfer_ops_test_support STATIC
+  common/testing/linear/reference.cpp
+  common/testing/base/reference.cpp
+  common/testing/attention/reference.cpp
+  common/testing/attention/kpool_mla_reference.cpp
+  common/testing/attention/csa2_reference.cpp
+  common/testing/linear_attention/reference.cpp
+  common/testing/moe/reference.cpp
+  common/testing/residual/mhc_reference.cpp
+  common/testing/residual/engram_reference.cpp
+  common/testing/residual/reference.cpp)
+target_link_libraries(ninfer_ops_test_support
+  PUBLIC ninfer_ops_common)
+ninfer_apply_warnings(ninfer_ops_test_support)
+
+
+# Pure-CPU MoE Offload engine (runtime AVX2/AVX512 dispatch on x86-64, portable fallback on ARM64).
+add_library(ninfer_ops_moe_cpu STATIC
+  cpu/moe/dispatch.cpp
+  cpu/moe/scalar_kernels.cpp
+  cpu/moe/avx2_kernels.cpp
+  cpu/moe/avx512_kernels.cpp
+  cpu/moe/avx512_bf16_kernels.cpp)
+target_include_directories(ninfer_ops_moe_cpu
+  PRIVATE "${PROJECT_SOURCE_DIR}/src/ops")
+target_link_libraries(ninfer_ops_moe_cpu
+  PUBLIC ninfer_base
+  PRIVATE ninfer_ops_common)
+ninfer_apply_warnings(ninfer_ops_moe_cpu)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+  set_source_files_properties(cpu/moe/avx2_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  set_source_files_properties(cpu/moe/avx512_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mf16c")
+  set_source_files_properties(cpu/moe/avx512_bf16_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512bf16;-mf16c")
 endif()
 
-# Non-RDC kernels keep instruction and register-allocation choices within one translation unit.
-# This private PIC archive joins the shared library through host launchers.
-add_library(ninfer_ops_non_rdc STATIC)
-ninfer_internal_includes(ninfer_ops_non_rdc)
-ninfer_cuda_non_rdc_archive(ninfer_ops_non_rdc)
-target_link_libraries(ninfer_ops_non_rdc PRIVATE ninfer_core CUDA::cudart CUDA::cuda_driver)
+if(NINFER_HAS_GPU)
+  set(NINFER_OPS_TARGET_DIR "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}")
+  if(EXISTS "${NINFER_OPS_TARGET_DIR}/CMakeLists.txt")
+    add_subdirectory("targets/${NINFER_TARGET}")
+  else()
+    message(FATAL_ERROR "No ops target implementation for NINFER_TARGET=${NINFER_TARGET}")
+  endif()
+endif()
 
-target_sources(ninfer_ops PRIVATE weight_input.cpp)
-include("${CMAKE_CURRENT_LIST_DIR}/collective/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/common/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/elementwise/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/indexing/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/embedding/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/reduction/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/sampling/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/sequence/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/dynamic_grouped_conv/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/gated_residual/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/loop_message/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/mhc/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/block_attn_res/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/short_conv/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/kv_cache/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/linear/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/ple/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/normalization/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/rope/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/moe/sources.cmake")
+# The offline optimizer loads only C++ host scheduling and arithmetic.
+set(NINFER_LINEAR_COST_CAPI_SOURCE "shared/sm12x/linear/core/cost_capi.cpp"
+    CACHE STRING "Source file implementing the linear cost C ABI")
+add_library(ninfer_linear_cost_capi SHARED "${NINFER_LINEAR_COST_CAPI_SOURCE}")
+target_include_directories(ninfer_linear_cost_capi PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ninfer_linear_cost_capi PUBLIC ninfer_headers)
+set_target_properties(ninfer_linear_cost_capi PROPERTIES
+  OUTPUT_NAME ninfer_linear_cost LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ninfer_apply_warnings(ninfer_linear_cost_capi)

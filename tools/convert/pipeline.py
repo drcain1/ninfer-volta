@@ -23,7 +23,23 @@ from .recipe import Recipe, WeightJob
 def _json_default(value):
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, torch.Tensor):
+        return {"type": "tensor", "shape": list(value.shape), "dtype": str(value.dtype)}
     raise TypeError(f"conversion report cannot serialize {type(value).__name__}")
+
+
+def _report_parameters(parameters: dict) -> dict:
+    summary = {}
+    for key, value in parameters.items():
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) > 32
+            and all(isinstance(v, (int, float)) for v in value)
+        ):
+            summary[key] = {"type": "vector", "length": len(value)}
+        else:
+            summary[key] = value
+    return summary
 
 
 def convert(
@@ -48,15 +64,21 @@ def convert(
     chosen_device = torch.device(device)
     if chosen_device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA conversion requested but CUDA is unavailable")
-    with ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="ninfer-convert-read"
-    ) as reader:
+    with (
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ninfer-convert-read"
+        ) as reader,
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ninfer-convert-write"
+        ) as writer_pool,
+    ):
         start = time.perf_counter()
         prepared = recipe.prepare(
             device=str(chosen_device),
             rows_per_chunk=rows_per_chunk,
             source_cache_bytes=source_cache_bytes,
             reader=reader,
+            writer=writer_pool,
         )
         preparation_seconds = time.perf_counter() - start
         metadata = {} if name is None else {"name": name}
@@ -93,7 +115,7 @@ def convert(
                     "parameters": job.parameters,
                     "sources": job.sources,
                     "method": job.method_name,
-                    "method_parameters": job.method_parameters,
+                    "method_parameters": _report_parameters(job.method_parameters),
                     "format": job.spec.format,
                     "layout": job.spec.layout,
                     "shape": job.spec.shape,
@@ -128,6 +150,10 @@ def convert(
                         f"{label} [{job.method_name}/{job.spec.format}]: {error}"
                     ) from error
                 report["methods"][index]["seconds"] = time.perf_counter() - job_start
+                if job.prepared.statistics is not None:
+                    stats = job.prepared.statistics
+                    report["methods"][index]["quantization"] = stats.report()
+                    stats.release_unit_arrays()
             report["artifact_id"] = writer.artifact_id.hex()
             report["files"] = [
                 {
@@ -137,6 +163,36 @@ def convert(
                 for i, file in enumerate(writer.directory.files)
             ]
             report["payload_bytes"] = writer.directory.payload_bytes
+        diag_counts = Counter()
+        alerts, warnings = [], []
+        for entry in report["methods"]:
+            q = entry.get("quantization")
+            if isinstance(q, dict) and "status" in q:
+                status = q["status"]
+                diag_counts[status] += 1
+                summary_item = {
+                    "object": entry["object"],
+                    "parameters": list(entry["parameters"]),
+                    "format": entry["format"],
+                    "eta_p95": q["eta_p95"],
+                    "top01_rel": q["top01_rel"],
+                    "top01_mse_share": q["top01_mse_share"],
+                    "peak_chop_p95": q["peak_chop_p95"],
+                }
+                if status == "alert":
+                    alerts.append(summary_item)
+                elif status == "warn":
+                    warnings.append(summary_item)
+        if diag_counts:
+            report["quantization_diagnostics"] = {
+                "counts": {
+                    "ok": diag_counts["ok"],
+                    "warn": diag_counts["warn"],
+                    "alert": diag_counts["alert"],
+                },
+                "alerts": alerts,
+                "warnings": warnings,
+            }
         report["seconds"] = time.perf_counter() - start
         temporary = Path(str(report_path) + ".tmp")
         try:

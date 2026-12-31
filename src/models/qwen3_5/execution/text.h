@@ -1,130 +1,333 @@
 #pragma once
 
-#include "core/gdn_replay_records.h"
-#include "core/linear_attention_state.h"
-#include "models/common/moe/schedule.h"
-#include "models/qwen3_5/execution/attention.h"
-#include "models/qwen3_5/state/decoder_state.h"
+#include "common/decode_graph_suite.h"
+#include "common/dflash/executor.h"
+#include "common/stage_program.h"
+#include "qwen3_5/config.h"
+#include "qwen3_5/context_schema.h"
+#include "qwen3_5/weights.h"
+#include "ninfer/comm/collective.h"
+#include "ninfer/comm/moe.h"
+#include "ninfer/core/execution_arena.h"
+#include "ninfer/core/tensor.h"
+#include "ninfer/core/transfer.h"
+#include "ninfer/model/topology.h"
+#include "ninfer/ops/linear_attention/types.h"
+#include "ninfer/ops/views.h"
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <span>
-#include <variant>
+#include <unordered_map>
+#include <vector>
 
-namespace ninfer::models::qwen3_5::execution {
+namespace ninfer {
+class ExecutionView;
+} // namespace ninfer
 
-struct TextExecutionView {
-    const Parameters& parameters;
-    MemoryArena& workspace;
-    CudaExecutionView execution;
-    const PagedKVCache& cache;
-    LinearAttentionStateView& states;
-    moe::Schedule* moe = nullptr;
+namespace ninfer::models::qwen3_5 {
+
+inline void group_all_reduce_sum(comm::CollectiveGroup* group, Tensor& tensor,
+                                 const ExecutionView& exec) {
+    if (group == nullptr || tensor.numel() <= 0) { return; }
+    group->enqueue({comm::Collective::AllReduce, tensor.dtype,
+                    static_cast<std::size_t>(tensor.numel()), comm::Reduction::Sum, 0},
+                   tensor.const_memory_span(), tensor.memory_span(), &exec);
+}
+
+inline void group_all_gather(comm::CollectiveGroup* group, const Tensor& src, Tensor& dst,
+                             const ExecutionView& exec) {
+    if (group == nullptr || src.numel() <= 0) { return; }
+    group->enqueue({comm::Collective::AllGather, src.dtype,
+                    static_cast<std::size_t>(src.numel()), comm::Reduction::Sum, 0},
+                   src.const_memory_span(), dst.memory_span(), &exec);
+}
+
+inline void group_all_to_all(comm::CollectiveGroup* group, const Tensor& src, Tensor& dst,
+                             std::size_t elems_per_peer, const ExecutionView& exec) {
+    if (group == nullptr || elems_per_peer == 0U) { return; }
+    group->enqueue({comm::Collective::AllToAll, src.dtype, elems_per_peer, comm::Reduction::Sum, 0},
+                   src.const_memory_span(), dst.memory_span(), &exec);
+}
+
+inline void group_broadcast(comm::CollectiveGroup* group, Tensor& tensor, std::uint32_t root,
+                            const ExecutionView& exec) {
+    if (group == nullptr || tensor.numel() <= 0) { return; }
+    group->enqueue({comm::Collective::Broadcast, tensor.dtype,
+                    static_cast<std::size_t>(tensor.numel()), comm::Reduction::Sum, root},
+                   tensor.const_memory_span(), tensor.memory_span(), &exec);
+}
+
+struct ParallelCommBindings {
+    comm::CollectiveGroup* tp_group      = nullptr;
+    comm::CollectiveGroup* pcp_group     = nullptr;
+    comm::CollectiveGroup* dcp_group     = nullptr;
+    comm::CollectiveGroup* kv_cp_group   = nullptr;
+    comm::CollectiveGroup* sp_group      = nullptr;
+    comm::CollectiveGroup* ep_group      = nullptr;
+    comm::CollectiveGroup* etp_group     = nullptr;
+    comm::CollectiveGroup* vtp_group     = nullptr;
+    comm::CollectiveGroup* pp_prev_group = nullptr;
+    comm::CollectiveGroup* pp_next_group = nullptr;
+    comm::MoeBackend* moe_backend        = nullptr;
+    std::vector<comm::MoeBackend*> layer_moe_backends;
+    std::vector<comm::MoeBackend*> layer_moe_decode_backends;
+    std::vector<comm::MoeBackend*> layer_moe_prefill_backends;
+    comm::MoeBackend* mtp_moe_decode_backend  = nullptr;
+    comm::MoeBackend* mtp_moe_prefill_backend = nullptr;
+
+    [[nodiscard]] comm::MoeBackend* mtp_backend(comm::MoeRegime regime) const noexcept {
+        auto* backend =
+            regime == comm::MoeRegime::Prefill ? mtp_moe_prefill_backend : mtp_moe_decode_backend;
+        return backend ? backend : moe_backend;
+    }
+
+    [[nodiscard]] comm::MoeBackend*
+    moe_backend_for_layer(std::size_t local_idx,
+                          comm::MoeRegime regime = comm::MoeRegime::Unified) const noexcept {
+        if (regime == comm::MoeRegime::Decode && local_idx < layer_moe_decode_backends.size() &&
+            layer_moe_decode_backends[local_idx] != nullptr) {
+            return layer_moe_decode_backends[local_idx];
+        }
+        if (regime == comm::MoeRegime::Prefill && local_idx < layer_moe_prefill_backends.size() &&
+            layer_moe_prefill_backends[local_idx] != nullptr) {
+            return layer_moe_prefill_backends[local_idx];
+        }
+        if (local_idx < layer_moe_backends.size() && layer_moe_backends[local_idx] != nullptr) {
+            return layer_moe_backends[local_idx];
+        }
+        return moe_backend;
+    }
+    common::StageProgramRuntime* stage_rt = nullptr;
+    const ExecutionView* pipeline_exec    = nullptr;
 };
 
-// Contiguous ids/cache_positions I32 [W,B], RoPE positions I32 [W*B] or [W*B,3],
-// valid_columns/kv_table_rows I32 [B], and State byte offsets I64 [B]. SequenceUpdate
-// uses Host byte offsets; ReplayRecords only reads source records. Embeddings, when supplied,
-// are immutable BF16 [H,W,B] with visual replacements already applied.
-struct TextInputs {
-    Tensor ids;
-    Tensor cache_positions;
-    Tensor rope_positions;
-    Tensor valid_columns;
-    Tensor kv_table_rows;
-    Tensor state_source_offsets;
-    Tensor state_destination_offsets;
-    std::optional<Tensor> input_embeddings;
-    std::uint32_t active_tokens = 0;
+using model::EpInputSharing;
+using model::compute_ep_input_sharing;
+
+inline comm::MoeTopologySpec make_qwen35_moe_topology_spec(
+    const Qwen35Config& cfg, const MoeFfnWeights& moe, const model::RankIdentity& rid,
+    const ParallelCommBindings& comm, std::int32_t max_tokens,
+    bool host_offload = false, const DeviceContext* dev_ctx = nullptr,
+    ExpertCache* expert_cache = nullptr,
+    ops::EpWireFormat wire_fmt = ops::EpWireFormat::Bf16,
+    std::atomic<bool>* host_offload_busy = nullptr,
+    bool ep_input_replicated = false,
+    comm::MoeRegime regime = comm::MoeRegime::Unified) {
+    comm::MoeTopologySpec mspec{};
+    mspec.num_global_experts   = cfg.text.num_experts;
+    mspec.top_k                = cfg.text.num_experts_per_tok;
+    mspec.hidden_size          = cfg.text.hidden_size;
+    mspec.intermediate_size    = cfg.text.moe_intermediate_size / rid.etp.size;
+    mspec.ep_rank              = rid.ep.rank;
+    mspec.ep_size              = rid.ep.size;
+    mspec.etp_rank             = rid.etp.rank;
+    mspec.etp_size             = rid.etp.size;
+    mspec.host_offload_enabled = host_offload;
+    mspec.max_tokens_per_step  = static_cast<std::uint32_t>(max_tokens);
+    mspec.min_tokens_per_step  = 1U;
+    mspec.weight_qtype         = moe.device_experts.gate_up.format;
+    mspec.down_weight_qtype    = moe.device_experts.down.format;
+    mspec.weight_layout        = moe.device_experts.gate_up.layout;
+    mspec.down_weight_layout   = moe.device_experts.down.layout;
+    mspec.gate_up_policy       = moe.gate_up_policy;
+    mspec.down_policy          = moe.down_policy;
+    mspec.epilogue             = ops::MoeEpilogue::AddResidual;
+    mspec.ep_wire_format       = wire_fmt;
+    mspec.ep_group             = comm.ep_group;
+    mspec.etp_group            = comm.etp_group;
+    mspec.shared_tp_group      = (rid.ep.size > 1U ? comm.etp_group : comm.tp_group);
+    mspec.device_context       = dev_ctx;
+    mspec.expert_cache         = expert_cache;
+    mspec.host_offload_busy    = host_offload_busy;
+    mspec.regime               = regime;
+    mspec.ep_input_replicated  = ep_input_replicated;
+    mspec.calibrated_gate_up   = (moe.calibration.gate_up_scales != nullptr ||
+                                  (moe.calibration.gate_up_scalar != 0.0F &&
+                                   moe.calibration.gate_up_scalar != 1.0F));
+
+    mspec.routing.kind            = ops::MoeRoutingKind::TopKSoftmax;
+    mspec.routing.experts         = static_cast<std::int32_t>(cfg.text.num_experts);
+    mspec.routing.top_k           = static_cast<std::int32_t>(cfg.text.num_experts_per_tok);
+    mspec.routing.renormalize     = true;
+    mspec.routing.has_shared_gate = (cfg.text.shared_expert_intermediate_size > 0U);
+
+    if (cfg.text.shared_expert_intermediate_size > 0U) {
+        mspec.shared.kind               = ops::SharedExpertKind::Scaled;
+        mspec.shared.ffn.hidden         = static_cast<std::int32_t>(cfg.text.hidden_size);
+        mspec.shared.ffn.intermediate   = static_cast<std::int32_t>(
+            cfg.text.shared_expert_intermediate_size /
+            (rid.ep.size > 1U ? rid.etp.size : rid.tp.size));
+        mspec.shared.ffn.gate_up_qtype  = moe.shared_gate_up.weight.qtype;
+        mspec.shared.ffn.down_qtype     = moe.shared_down.weight.qtype;
+        mspec.shared.ffn.gate_up_layout = moe.shared_gate_up.weight.layout;
+        mspec.shared.ffn.down_layout    = moe.shared_down.weight.layout;
+        mspec.shared.ffn.gate_up_policy = moe.shared_gate_up.policy;
+        mspec.shared.ffn.down_policy    = moe.shared_down.policy;
+    }
+    return mspec;
+}
+
+// Scratch for the input projection(s) and the output projection used by both main and MTP.
+std::size_t attention_projection_workspace_bytes(const FullAttnLayerWeights& attn, int query_width,
+                                                 int kv_width, int max_tokens, bool add_residual);
+
+struct RaggedTextStepInput {
+    Tensor token_ids;       // Device I32 [N]
+    Tensor positions;       // Device I32 [N] or 3D M-RoPE [N, 3]
+    Tensor previous_rope;   // Device I32 [3, S] for the continuation at the final PP stage
+    ops::RaggedBatchView batch{};
+    ops::PagedKvTrackView main_kv{};
+    ops::StateImageBatchView state{};
+    // Optional multimodal vision feature injection (scattered after embedding):
+    Tensor vision_features; // Empty or Device BF16 [H, V_feat]
+    Tensor vision_dst_cols; // Empty or Device I32 [V_feat]
+    // Optional DFlash target-layer feature capture (Device BF16 [NT * H, T_eff]):
+    Tensor dflash_captures;
+    // Optional cross-stage DFlash relay buffer [H, T_eff, outgoing_slots] & clipped SWA window:
+    Tensor dflash_relay_buf;
+    const common::dflash::DFlashRaggedRelayDeviceWindow* dflash_relay_window = nullptr;
+    std::uint64_t microbatch_id = 0;
+    std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2 collectives (0 = N)
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Prefill;
+    bool zero_source            = false;
 };
 
-// SequenceUpdate publishes a complete B=1 sequence with the chunked recurrence; its sole
-// valid extent is W. StepUpdate publishes one transition per row, all with valid extent one.
-// ReplayRecords leaves master state unchanged and records every valid transition for the
-// caller's later accepted-prefix fold. Missing valid_columns means every column is valid.
-struct SequenceUpdate {
-    std::int64_t source_offset;
-    std::int64_t destination_offset;
+struct BatchedTextStepInput {
+    Tensor token_ids;       // Device I32 [W, B]
+    Tensor positions;       // Device I32 [W, B] (logical KV-cache sequence index)
+    Tensor rope_positions;  // Optional Device I32 [W, B] (M-RoPE phase index; empty => positions)
+    Tensor valid_columns;   // Empty or Device I32 [B]
+    Tensor table_rows;      // Device I32 [B]
+    ops::PagedKvTrackView main_kv{};
+    ops::StateImageBatchView state{};
+    // Optional ReplaySSM records (non-null when W > 1 SpecVerify -> read-only state + record!)
+    const ops::LinearReplayRecordView* replay_records = nullptr;
+    // Optional DFlash target-layer feature capture (Device BF16 [NT * H, W * B]):
+    Tensor dflash_captures;
+    // Optional cross-stage DFlash relay buffer [H, W * B, outgoing_slots]:
+    Tensor dflash_relay_buf;
+    // Optional PP > 1 Graph-boundary I/O buffers (PpStageLink stays outside CUDA Graph capture):
+    Tensor external_hidden_in;
+    Tensor external_hidden_out;
+    bool external_pp_io = false;
+    // Optional pre-norm final residual output (BF16 [H, W * B], for MTP/DFlash conditioning):
+    Tensor residual_out;
+    std::uint64_t microbatch_id = 0;
+    std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2 collectives (0 = W*B)
+    comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
+    bool graph_capture_mode     = false;
+    bool zero_source            = false;
 };
 
-// One flat token axis, with KV rows and State offsets indexed by positive-length segment.
-// Packed prefill has no per-row valid_columns mask.
-struct PackedPrefillUpdate {
-    ops::RaggedSequenceView ragged;
-};
-
-struct StepUpdate {};
-
-struct ReplayRecords {
-    const GdnReplayRecords& records;
-};
-
-using TextStateUpdate =
-    std::variant<SequenceUpdate, StepUpdate, ReplayRecords, PackedPrefillUpdate>;
-
-// Selected post-layer residuals concatenate along the feature axis. With residency_slots,
-// features is BF16 [H*layers,W,Slots], and valid row prefixes scatter to absolute residency
-// slots. Otherwise features is BF16 [H*layers,W*B] and optional positions is I32 [W*B].
-// The caller owns storage, the stable layer selection and any later draft context append or
-// normalization. Layer IDs are distinct and refer to the model's selected draft configuration.
-struct DFlashFeatureSink {
-    Tensor features;
-    Tensor positions;
-    Tensor residency_slots;
-    std::span<const std::uint32_t> layers;
-};
-
-// One mathematical Main traversal. All borrowed storage stays live through completion or
-// cancellation. The arena's residual and pending post-mixer scope remain reserved across
-// readiness yields; destroy the traversal before reusing that arena for subsequent work.
-class TextRun {
+class Qwen35TextExecutor {
 public:
-    [[nodiscard]] std::uint32_t active_tokens() const noexcept { return inputs_.active_tokens; }
+    Qwen35TextExecutor(const Qwen35Config& cfg, const Qwen35ContextLayout& ctx_layout,
+                       const Qwen35Weights& weights, const model::ExecutionTopology& topo,
+                       model::RankId rank, ParallelCommBindings comm, std::int32_t max_tokens,
+                       std::int32_t max_batch,
+                       common::dflash::DFlashPpRelayPlan dflash_relay = {});
 
-    TextRun(TextExecutionView execution, TextInputs inputs, TextStateUpdate update,
-            ops::ContextBucket bucket, Tensor hidden, const DFlashFeatureSink* features = nullptr);
-    ~TextRun();
-    TextRun(const TextRun&)            = delete;
-    TextRun& operator=(const TextRun&) = delete;
+    [[nodiscard]] std::size_t workspace_bytes(std::int32_t max_tokens,
+                                              std::int32_t max_batch) const;
 
-    // True means the complete output chain was submitted, not that the GPU has retired.
-    [[nodiscard]] bool start();
-    [[nodiscard]] bool poll();
-    void cancel();
+    void forward_ragged(const RaggedTextStepInput& in, Tensor& norm_hidden_out,
+                        Tensor* raw_hidden_out, WorkspaceArena& workspace,
+                        const ExecutionView& exec) const;
 
-    // Explicit mathematical segments for rank-owned capture. These do not start an MoE
-    // activity or acquire offloaded weights. A supplied GPU call binds the captured MoE body.
-    void prefix();
-    void mixer(std::uint32_t layer, const CausalAttentionSubmit& = {});
-    void bind_attention_readout(std::uint32_t layer, const CausalAttentionSubmit&);
-    void post_mixer(std::uint32_t layer, const moe::GpuCall* call = nullptr);
-    void capture_features(std::uint32_t layer);
-    void finish();
+    void forward_batched(const BatchedTextStepInput& in, Tensor& norm_hidden_out,
+                         WorkspaceArena& workspace, const ExecutionView& exec) const;
 
-    [[nodiscard]] Tensor& residual() noexcept { return residual_; }
+    void forward_batched_offload_segmented(
+        const BatchedTextStepInput& in, Tensor& norm_hidden_out,
+        common::DecodeGraphSuite& graph_suite, const common::DecodeGraphKey& base_key,
+        std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
+                           common::DecodeGraphKeyHash>& offload_stages,
+        WorkspaceArena& workspace, const ExecutionView& exec) const;
+
+    void fold_speculative_state(const ops::LinearReplayRecordView& records,
+                                const ops::StateImageBatchView& state, const Tensor& commit_columns,
+                                const ExecutionView& exec) const;
+
+    void fold_speculative_state_rows(const ops::LinearReplayRecordView& records,
+                                     MemorySpan arena_base,
+                                     std::span<const ops::LinearReplayFoldRow> rows,
+                                     const ExecutionView& exec,
+                                     std::int32_t record_row_begin) const;
+
+    [[nodiscard]] std::int32_t local_attn_q_heads() const noexcept {
+        return static_cast<std::int32_t>(cfg_.text.num_attention_heads / tp_size_);
+    }
+    [[nodiscard]] std::int32_t local_attn_kv_heads() const noexcept {
+        return static_cast<std::int32_t>(ctx_.local_attn_kv_heads);
+    }
+    [[nodiscard]] std::int32_t local_gdn_key_width() const noexcept {
+        return static_cast<std::int32_t>(ctx_.local_gdn_key_heads * cfg_.text.linear_key_head_dim);
+    }
+    [[nodiscard]] std::int32_t local_gdn_val_width() const noexcept {
+        return static_cast<std::int32_t>(ctx_.local_gdn_value_heads *
+                                         cfg_.text.linear_value_head_dim);
+    }
 
 private:
-    enum class Stage : std::uint8_t { Idle, Layer, PostMixer, Done, Cancelled };
+    void run_layer_gdn_ragged(std::size_t local_idx, std::uint32_t gdn_ord, Tensor& residual,
+                              const RaggedTextStepInput& in, bool sp_active, bool pcp_split_active,
+                              std::int32_t n_pad, WorkspaceArena& ws,
+                              const ExecutionView& exec) const;
+    void run_layer_gdn_batched(std::size_t local_idx, std::uint32_t gdn_ord, Tensor& residual,
+                               std::int32_t W, std::int32_t B, const BatchedTextStepInput& in,
+                               bool sp_active, WorkspaceArena& ws, const ExecutionView& exec) const;
+    void run_layer_attn_ragged(std::size_t local_idx, std::uint32_t full_ord, Tensor& residual,
+                               const RaggedTextStepInput& in, bool sp_active, bool pcp_split_active,
+                               std::int32_t n_pad, WorkspaceArena& ws,
+                               const ExecutionView& exec) const;
+    void run_layer_attn_batched(std::size_t local_idx, std::uint32_t full_ord, Tensor& residual,
+                                std::int32_t W, std::int32_t B, const BatchedTextStepInput& in,
+                                bool sp_active, WorkspaceArena& ws,
+                                const ExecutionView& exec) const;
+    void run_layer_ffn(std::size_t local_idx, Tensor& residual, std::int32_t tokens,
+                       std::int32_t slot_tokens, ops::TokenValidity validity, bool sp_active,
+                       bool pcp_split_active, bool graph_capture, bool zero_source,
+                       comm::MoeRegime regime, WorkspaceArena& ws, const ExecutionView& exec,
+                       std::int32_t sp_live_total = -1) const;
+    void finish_layer(std::size_t local_idx, const Tensor& active, Tensor& residual,
+                      const Tensor& captures, Tensor& relay_buf,
+                      const common::dflash::DFlashRaggedRelayDeviceWindow* relay_window,
+                      std::int32_t padded_tokens, comm::CollectiveGroup* partition,
+                      WorkspaceArena& workspace, const ExecutionView& exec) const;
+    void maybe_capture_dflash(std::uint32_t global_layer, const Tensor& residual,
+                              const Tensor& captures, Tensor& relay_buf,
+                              const common::dflash::DFlashRaggedRelayDeviceWindow* relay_window,
+                              std::int32_t tokens, const ExecutionView& exec) const;
 
-    void attention(const BlockParameters&, std::uint32_t compact_layer,
-                   const CausalAttentionSubmit&);
-    void gdn(const BlockParameters&, std::uint32_t compact_layer);
-    [[nodiscard]] ops::MoeExecutionHints next_projection_hints(std::uint32_t layer) const;
-    void complete_layer();
+    const Qwen35Config& cfg_;
+    const Qwen35ContextLayout& ctx_;
+    const Qwen35Weights& w_;
+    const model::ExecutionTopology& topo_;
+    model::RankId rank_ = 0;
+    ParallelCommBindings comm_{};
 
-    TextExecutionView view_;
-    TextInputs inputs_;
-    TextStateUpdate update_;
-    ops::ContextBucket bucket_;
-    Tensor hidden_;
-    std::optional<DFlashFeatureSink> features_;
-    MemoryArena::Scope traversal_scope_;
-    Tensor residual_;
-    std::optional<moe::Schedule::Activity> activity_;
-    std::optional<MemoryArena::Scope> post_mixer_scope_;
-    Tensor post_mixer_hidden_;
-    std::uint32_t layer_ = 0;
-    Stage stage_         = Stage::Idle;
+    std::uint32_t tp_size_      = 1;
+    std::uint32_t pcp_size_     = 1;
+    std::uint32_t pcp_rank_     = 0;
+    std::uint32_t dcp_size_     = 1;
+    std::uint32_t dcp_rank_     = 0;
+    std::uint32_t kv_cp_        = 1;
+    std::uint32_t sp_size_      = 1;
+    std::uint32_t sp_rank_      = 0;
+    std::uint32_t ep_size_      = 1;
+    EpInputSharing ep_sharing_{};
+    EpInputSharing ep_sharing_unsplit_{};
+    std::uint32_t etp_size_     = 1;
+    std::uint32_t gdn_shard_sz_ = 1;
+    comm::CollectiveGroup* gdn_group_ = nullptr;
+    std::size_t moe_ws_bytes_   = 0;
+
+    std::vector<std::uint32_t> local_gdn_ordinals_;
+    std::vector<std::uint32_t> local_full_ordinals_;
+    std::vector<std::int32_t> layer_to_dflash_slot_;
+    common::dflash::DFlashPpRelayPlan dflash_relay_{};
 };
 
-} // namespace ninfer::models::qwen3_5::execution
+} // namespace ninfer::models::qwen3_5

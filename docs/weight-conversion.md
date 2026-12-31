@@ -1,641 +1,142 @@
-# Weight conversion
+# Weight Quantization, Offline Conversion & Quantizer ABI
 
-NInfer's converter creates `.ninfer` artifacts from local weights and a Python recipe. A recipe
-can reuse an official conversion, change selected layers or projections, combine sources, or call
-your own conversion method. The artifact contains the resulting configuration, encoded weights,
-logical bindings and frontend resources.
+NInfer separates offline weight preparation (`tools/convert/`) from runtime execution: all platform-independent mathematics, quantization search, static folding, and resource bundling run once offline to emit a portable `.ninfer v3` artifact. Hardware-specific memory swizzling never enters disk files—L1 `WeightStoragePreparer` performs target-private device packing at load time.
 
-Ready-to-use artifacts, including Flash Next and GLM, are listed in the
-[download table](../README.md#get-weights). Use this guide to create or customize weights.
-Run the commands below from the repository root.
+This guide covers hardware-class format selection and target capability boundaries, the `python3 -m tools.convert` CLI and programmable `Recipe` API, the precision-monotone gate, built-in methods, and source-structure preservation rules, the mathematical and empirical design principles behind NInfer's quantization policies, single-pass streaming diagnostics, and the hardware-neutral `quant_abi.h` backend and plugin contract. For the `.ninfer v3` binary container specification see [artifact-format.md](artifact-format.md); for adding new model adapters see [architecture/model-onboarding.md](architecture/model-onboarding.md); and for target hardware capability profiles see [architecture/op-and-platform-extension.md](architecture/op-and-platform-extension.md).
 
-## Start with an official recipe
+---
 
-Source-weight conversion requires a Python 3.11 environment with PyTorch and NumPy. It uses CUDA
-by default; `--device cpu` selects CPU conversion. The input paths below are placeholders for your
-local checkpoint directories.
+## 1. Format Selection by Hardware Class & Support Boundary
 
-For Qwen3.6-27B floating-point source weights:
+Weight formats should match the compute-to-vector ratio and native tensor-core instructions of the target accelerator class:
+
+- **Native Block-Scaled FP4/FP8 Tensor Cores with Abundant Vector Units (e.g., NVIDIA SM12x)**:
+  - Use `nvfp4` / `nvfp4_mul` and `mxfp8` for compute-rich projections and expert banks where native block-scaled MMA balances throughput and dynamic range.
+  - Small-batch decode is often weight-bandwidth bound; abundant vector units absorb dequantization cleanly, making `q4_g64_fp16` and `q8_g32_fp16` effective for linear layers and experts, and `nf4_g16_e4m3fn` effective for paged lookup tables (`q5_g64_fp16` and `q6_g64_fp16` remain supported for existing artifacts).
+  - For very large MoE checkpoints (500B+ parameters) where resident expert capacity gates deployment, 2/3/4-bit EXL3 trellis encodings (`exl3_mul1_b2`, `exl3_mul1_b3`, `exl3_mul1_b4`) trade extra decode compute for minimal footprint; `exl3_tile_nmajor_v1` vs. `exl3_tile_kmajor_v1` must match the matrix sharding direction.
+- **High TCU/VALU-Ratio FP8/INT8 Accelerators Without Native Block-Scaled FP4 MMA**:
+  - When matrix-unit throughput greatly exceeds vector-unit throughput, per-element unpacking and fine-grained rescaling bottleneck GEMM throughput.
+  - Keep numerically sensitive layers in `bf16`; use row-scaled `fp8_e4m3fn_row_bf16` or block-scaled `fp8_e4m3fn_block128x128_bf16` / `fp8_e4m3fn_block128x128_fp32` (preserving native source block scales) for low-precision projections.
+  - Prefer `fp4_e2m1_g256_fp32` as the primary 4-bit format (one FP32 multiplier per 256 K-elements amortizes group decode into FP8 matrix math). Even when optimally tuned, `int4_row_fp32` retains roughly `2.4×`–`2.7×` the end-to-end KL divergence of `fp4_e2m1_g256_fp32` under W4A8, making `int4_row_fp32` a secondary high-speed path when row-wise accuracy suffices.
+  - Use `int8_row_fp32` for embeddings and KV materialization; weight quantization and KV-cache quantization contracts remain fully independent.
+- **Authoritative Support Matrix**: Each target's `hw_profile` and production operator pools jointly define executable `(QType, QuantLayout)` combinations per usage domain. Production recipes must emit only combinations backed by at least one target's real operator pool—format registration alone never implies runtime support.
+
+---
+
+## 2. Offline Conversion CLI & Programmable `Recipe` API
+
+Install converter dependencies via `pip install -r tools/convert/requirements.txt` and run `python3 -m tools.convert --list-recipes` to inspect built-in official recipes. Model adapters construct a declarative `Model` of logical `Parameter`s backed by lazy `LogicalSource` streams (with MoE experts composed into `[E, N, K]` banks preserving per-expert scalars). Recipes assign formats, methods, packing, and activation policies in ordinary Python without executing quantization until `convert` streams the artifact to disk:
 
 ```bash
+python3 -m tools.convert --list-recipes
+
 python3 -m tools.convert \
-  --model /path/to/Qwen3.6-27B \
-  --recipe qwen3_6_27b \
+  --model /path/to/checkpoint \
+  --recipe <official_name | path/to/recipe.py[:function]> \
   --components text,vision,mtp \
-  --resource chat_template.jinja=tools/chat_templates/qwen3_6.jinja \
-  --proposal \
-  --name qwen3.6-27b \
-  --out models/qwen3_6_27b.ninfer
+  --out /path/to/model.ninfer \
+  [--override path/to/override.py[:function]] \
+  [--source NAME=PATH ...] [--resource ROLE=PATH ...] [--chat-template PATH] \
+  [--proposal --proposal-rows 131072 --ranking /path/to/counts.npy] \
+  [--device cuda] [--rows-per-chunk N] [--cpu-threads N] \
+  [--source-cache-mib 2048] [--max-file-bytes BYTES]
 ```
 
-`--components` defaults to `text`. Include only the optional components you want to distribute.
-`--proposal` adds the architecture's optimized proposal head. Qwen3.5-based models use the
-repository's token ranking and default to a 131,072-row shortlist; Qwen4 (Qwen4-35B-A3B and Flash Next)
-and GLM5Next keep the complete vocabulary and quantize an additional Q4 A16 head. The ordinary target output head is retained.
+Built-in official recipes (`tools/convert/official_recipes.py`):
+- **Qwen4**: `qwen4_35b_a3b`, `qwen4_35b_a3b_a16`, `qwen4_ngram_q8`, `qwen4_ngram_bf16`
+- **Qwen3.6 / 3.8**: `qwen3_6_27b`, `qwen3_6_27b_nvfp4`, `qwen3_8_27b`, `qwen3_8_27b_nvfp4`, `qwen3_6_35b_a3b`, `qwen3_8_flash_next`
+- **GLM-5.3-Flash (`glm5next`)**: `glm5next`, `glm5next_fp8_orig`, `glm5next_f4f8_perf`, `glm5next_fp4_local`
+- **DeepSeek-V4.1-Flash (`deepseek_v41`)**: `deepseek_v41_spark_exl3`, `deepseek_v41_f4f8`
 
-The built-in recipes are ordinary Python functions in
-[`official_recipes.py`](../tools/convert/official_recipes.py):
+- **Named Sources & Components**: Optional `--source NAME=PATH` inputs (such as `quantized`, `exl3`, `dflash`, or `dflash2`) open lazily only when requested by the recipe or selected `--components`. Passing `--components ngram_table` builds a standalone table-override artifact without reading backbone weights.
+- **Declarative `Recipe` Primitives**:
+  - `Recipe.assign(selectors, format=..., layout=..., method=..., source=..., parameters=..., activation_policy=..., rows=...)`: Selects encoding, optional row subranges, and per-parameter activation policy using exact names or glob patterns.
+  - `Recipe.use(parameter, input_name, activation_policy=..., auxiliaries=...)` and `Recipe.auxiliary_tensor`: Bind call-site `activation_policy` (`A16Only`, `AllowA8`, `AllowA4`) and calibration auxiliaries (`activation_input_divisor` / `activation_input_multiplier`).
+  - `Recipe.group`, `Recipe.separate`, `Recipe.parent`, `Recipe.share`, and `Recipe.place`: Control physical parent packing, explicit alias sharing (while preserving independent `Use` calibration records), and deterministic output ordering.
+- **Bounded Streaming Execution**: `convert` overlaps an I/O prefetch thread, device compute, and a bounded async write thread. Default row chunking budgets `256 MiB` of FP32 work on GPU (`CUDA_CHUNK_BYTES`) or `16 MiB` on CPU (`CHUNK_BYTES`), aligning block formats to 128 rows and whole-matrix paths to complete experts. Two-pass stored-scale jobs cache up to `source_cache_bytes` (`2 GiB` default, `0` to stream both passes) while determining matrix scalars.
 
-| Recipe | Main representation choices | Additional source |
-|---|---|---|
-| `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
-| `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
-| `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
-| `qwen3_6_27b_nvfp4` | Imported NVFP4, selected BF16 projections, Q8 vocabulary weights | `quantized` |
-| `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
-| `qwen3_8_flash_next` | Q8 main projections, NVIDIA NVFP4 experts, block-FP8 MTP experts, NF4 PLE, BF16 auxiliary projections/Vision | `nvidia` |
-| `qwen4_35b_a3b` / `qwen4_35b_a3b_a16` | Calibrated NVFP4 routed experts (`AllowA4` / `A16Only`), row-scaled FP8 linear/shared/vocabulary, NF4 PLE, Q4/Q5/Q6/Q8 Vision, Q4 full-vocab proposal head, optional Q8/BF16 DFlash2 | Optional DFlash2 companion (`--dflash-model`); offline W4A4 activation calibration via `qwen4_35b_a3b_a16` → calibrate |
-| `qwen4_ngram_q8` / `qwen4_ngram_bf16` | Standalone Qwen4 / Flash Next n-gram table override in 4 KiB paged `q8_g32_fp16` (`row_paged_g32_4k_v1`) or lossless contiguous `bf16` (`contiguous_le_v1`) | None (`--components ngram_table`, reads only the source n-gram shards and hash controls) |
-| `glm5next` | NVIDIA NVFP4 Main experts/dense MLP, Q8 KDA and MLA output/shared projections, block-FP8 MTP experts; BF16 Main head, embedding and Vision | None; NVIDIA checkpoint is the primary source |
-| `glm5next_fp4_local` | Native multiplier NVFP4/CSF, MXFP8 and block-FP8 with FP32 scales; retained floating-point parameters | None; NVIDIA FP4 Local checkpoint is the primary source |
-| `inkling2` | Native `nvfp4_mul` (layers 0–19) and `mxfp8` (layers 20–23) routed MoE experts; BF16/FP32 backbone, PE-Lang Vision and 3-layer DSpark | None (`mtp.safetensors` from `--model` or `--source dspark=PATH`) |
+---
 
-These names select conversion choices. Runtime execution is selected from the architecture,
-configuration and actual bindings stored in the artifact. `--name` sets the public model name;
-it does not select kernels.
+## 3. Precision-Monotone Gate, Built-In Methods & Source Preservation
 
-For a Qwen3.8-27B NVFP4/FP8 artifact with DFlash2:
+`SourceStream` decouples `M` source encodings from `N` target formats in `O(M + N)` paths and enforces `validate_source_to_target` during preparation before any payload is written:
 
-```bash
-python3 -m tools.convert \
-  --model /path/to/Qwen3.8-27B \
-  --recipe qwen3_8_27b_nvfp4 \
-  --source quantized=/path/to/Qwen3.8-27B-NVFP4 \
-  --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
-  --components text,vision,mtp,dflash2 \
-  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
-  --proposal \
-  --name qwen3.8-27b \
-  --out models/qwen3_8_27b_nvfp4.ninfer
-```
+- **Precision Monotonicity & EXL3 Rule**: Every `quantize_*` method enforces `target_bits <= source_bits` on code-word bit width (refusing, for example, 4-bit MXFP4/NVFP4 up-quantization to 8-bit, Q6, or Q5). Only explicit `cast_direct` may dequantize encoded sources to `bf16` or `fp32`. EXL3 sources support only lossless native `import_encoded` and cannot be dequantized or re-quantized.
 
-MTP and Vision use the main source. DFlash and DFlash2 use the corresponding named source, supplied
-as `--source dflash=PATH` or `--source dflash2=PATH`. An artifact may contain several optional
-components; the Engine loads only the ones selected at startup, including at most one speculative
-backend. Component availability and startup selection are independent.
-
-### Qwen3.8-Flash-Next
-
-For Qwen3.8-Flash-Next, select the complete NVIDIA checkpoint for Main experts and MTP:
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/Qwen3.8-Flash-Next/base-hf-bf16 \
-  --recipe qwen3_8_flash_next \
-  --source nvidia=/path/to/Qwen3.8-Flash-Next/nvidia-nvfp4 \
-  --components text,vision,mtp \
-  --proposal \
-  --name qwen3.8-flash-next \
-  --out out/qwen3_8_flash_next.ninfer
-```
-
-The Qwen4Exp adapter selects the dedicated
-[`qwen3_8_flash_next.jinja`](../tools/chat_templates/qwen3_8_flash_next.jinja) by default;
-`--resource chat_template.jinja=PATH` explicitly replaces it. The 27B template is independent.
-
-The Qwen4Exp adapter and Engine support Text, Vision and native MTP. For this architecture,
-`--proposal` converts an additional full-vocabulary Q4 head from the BF16 main head, with
-`A16Only` activation policy. It does not read the ranking or use `--proposal-rows`.
-Select it at startup with `--spec mtp --draft-tokens 3 --proposal-head optimized`.
-The default `--proposal-head full` shares the main BF16 head and leaves the Q4 object unloaded.
-DFlash/DFlash2 and indexed proposal execution are unsupported for Qwen4Exp.
-
-The recipe keeps imported NVFP4/block-FP8 codes and calibration values. PLE is converted from the
-BF16 source to NF4 with bounded batches. The complete recipe, including the optimized head,
-is written as a multi-part artifact.
-See the [Qwen4 architecture reference](maintainer/qwen4_exp-model.md) for its representation choices.
-
-### Qwen4-35B-A3B
-
-The unified Qwen4 adapter converts `Qwen/Qwen4-35B-A3B` directly from the BF16 Hugging Face
-checkpoint into a single ~31.9 GiB v3 artifact containing Text, Vision, native 1-layer MTP, the
-optimized full-vocabulary Q4 proposal head, and optionally the 5-layer causal sliding-window
-DFlash2 companion (`RadixArk/Qwen4-35B-A3B-Dflash2`):
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/Qwen4-35B-A3B \
-  --dflash-model /path/to/Qwen4-35B-A3B-Dflash2 \
-  --recipe qwen4_35b_a3b_a16 \
-  --components text,vision,mtp,dflash2 \
-  --proposal \
-  --name Qwen4-35B-A3B \
-  --out models/qwen4_35b_a3b.ninfer
-```
-
-`qwen4_35b_a3b` marks the 40 Main + 1 MTP routed MoE expert banks (`nvfp4`, `g16_fp64_exhaustive_e4m3fn_v1`)
-with `AllowA4` for Blackwell W4A4 execution once offline activation calibration objects are attached;
-`qwen4_35b_a3b_a16` produces the same encoded weights with `A16Only` before calibration. Linear
-projections, shared experts, token embedding, and the Main output head use row-scaled FP8
-(`fp8_e4m3fn_row_bf16`); the 10M-row n-gram PLE table uses paged NF4 (`nf4_g16_e4m3fn`, ~10.7 GiB,
-placed in Host RAM on RTX 5090 or Device memory on DGX Spark via `--ple-placement auto`); `--proposal` adds an extra full-vocabulary Q4 A16 draft head without modifying the FP8
-Main head. When `--dflash-model` and `dflash2` are included, the 5-layer causal sliding-window draft
-model is stored in mixed `q8_g32_fp16` (attention/MLP projections, ~410 MiB total) and BF16/FP32,
-sharing the Main token embedding and FP8 output head (`--spec dflash2 --draft-tokens 7
---proposal-head full`). The adapter defaults to the maintained
-[`qwen4.jinja`](../tools/chat_templates/qwen4.jinja) chat template. See the
-[Qwen4 architecture reference](maintainer/qwen4_exp-model.md) for layout and placement details.
-
-### Standalone n-gram table overrides (Qwen4 / Flash Next)
-
-To export an optional higher-precision companion n-gram table (`NInferTableOverride`,
-`override_kind = "ngram_table"`) without reading or re-encoding the backbone weights, pass
-`--components ngram_table` with `qwen4_ngram_q8` or `qwen4_ngram_bf16`:
-
-```bash
-# Q8 (q8_g32_fp16 / row_paged_g32_4k_v1, 0.39% padding at W=128 and W=160)
-python3 -m tools.convert \
-  --model /path/to/Qwen4-35B-A3B \
-  --recipe qwen4_ngram_q8 \
-  --components ngram_table \
-  --name Qwen4-35B-A3B-Ngram-Q8 \
-  --out models/qwen4_35b_a3b.ngram-q8.ninfer
-
-# Lossless BF16 (bf16 / contiguous_le_v1)
-python3 -m tools.convert \
-  --model /path/to/Qwen4-35B-A3B \
-  --recipe qwen4_ngram_bf16 \
-  --components ngram_table \
-  --name Qwen4-35B-A3B-Ngram-BF16 \
-  --out models/qwen4_35b_a3b.ngram-bf16.ninfer
-```
-
-Both recipes work for `Qwen4`, `Qwen4Moe` (`Qwen4-35B-A3B`), and `Qwen4Exp` (`Qwen3.8-Flash-Next`).
-The companion artifact embeds the 280-byte `ple_hash_controls` for startup validation and replaces
-only the static n-gram lookup table (leaving `key`/`value` projections, norms, and `conv1d` in the
-base model untouched). Load it explicitly with `--ngram-table FILE` or `model.ngram_table` (and
-per-node `distributed.nodes[].ngram_table` on multi-node deployments). Under the default smart file
-splitting policy below, Qwen4-35B-A3B Q8 (21.85 GB) and BF16 (40.96 GB) remain single files, while
-Flash Next Q8 (54.61 GB, 2 files) and BF16 (102.40 GB, 3 files) split cleanly within 50 GB per file.
-
-### GLM-5.3-Flash
-
-Choose the recipe matching the primary checkpoint. Both recipes preserve that source's configuration
-and frontend resources, and can include Vision, MTP and a separate DFlash2 companion.
-
-For the NVFP4 checkpoint with additional Q8 projections:
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/GLM-5.3-Flash-NVFP4 \
-  --recipe glm5next \
-  --components text,vision,mtp \
-  --proposal \
-  --name glm5.3-flash \
-  --out out/glm5_3_flash.ninfer
-```
-
-The recipe imports Main NVFP4 experts and dense MLP weights, converts KDA Q/K/V/O, MLA O and
-shared-expert projections to Q8, and converts MTP experts to block-FP8. Main head, embedding,
-Vision and other BF16 parameters remain BF16; source FP32 KDA controls retain their precision.
-`--proposal` adds a full-vocabulary Q4 A16 draft head without changing the BF16 Main head.
-`--ranking` and `--proposal-rows` do not crop the GLM or Flash Next draft vocabulary.
-
-GLM frontend resources come from the primary checkpoint; do not substitute a Qwen template.
-
-For native FP4 Local, including a DFlash2 companion:
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/GLM-5.3-Flash-FP4-Local \
-  --recipe glm5next_fp4_local \
-  --source dflash2=/path/to/GLM-5.3-Flash-DFlash2 \
-  --components text,vision,mtp,dflash2 \
-  --proposal \
-  --name glm5.3-flash \
-  --out out/glm5_3_flash_fp4_local.ninfer
-```
-
-`glm5next_fp4_local` imports multiplier NVFP4, compressed CSF scale planes, MXFP8 and block-FP8
-with FP32 scales in their source representations. CSF stays compressed through artifact storage,
-rank slicing and GPU loading; the production kernels consume it directly. Main NVFP4 uses the
-source activation multipliers with `AllowA4`; MXFP8 uses `AllowA8`. MTP expert weights retain
-their source NVFP4 representation with `A16Only`.
-
-Either recipe accepts `--source dflash2=PATH` with `dflash2` in `--components`. DFlash2's own
-parameters retain the companion's original floating-point representation. Its embedding and full
-head share the current primary model's bindings. `--proposal` derives the optional Q4 head from
-that primary source head; choosing it changes the proposal head, not the DFlash2 decoder.
-
-At runtime, choose `--spec mtp` or `--spec dflash2`; only the selected backend and proposal head are
-loaded. `full` uses the artifact's Main head representation and `optimized` selects its Q4 head.
-After conversion, keep the entry and every part together on both Sparks and use the
-[GLM deployment example](../examples/configs/spark2-glm5_3-flash.toml).
-The [GLM5Next reference](maintainer/glm5next-model.md) records the model's representation choices.
-
-### Inkling-2-Mini
-
-The `inkling2` recipe supports both non-looped (`Inkling2For*`) and looped (`Inkling2LoopFor*`)
-checkpoints under the unified `Inkling2ForCausalLM` artifact schema, with optional `vision`
-(PE-Lang ViT) and `dspark` (`mtp.safetensors`) components:
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/Inkling-2-Mini \
-  --recipe inkling2 \
-  --components text,vision,dspark \
-  --name inkling2-mini \
-  --out models/inkling2_mini.ninfer
-```
-
-When `dspark` is selected, the converter reads `mtp.safetensors` inside `--model` by default, or
-from `--source dspark=PATH`. Native `nvfp4_mul` (layers 0–19) and `mxfp8` (layers 20–23) routed
-MoE experts are imported directly without requantization, with `gate+up` deinterleaved into one
-bank parent and `down` into a second parent. Vocabulary weights are zero-padded to a 64-row
-alignment while keeping `unpadded_vocab_size` exact; DSpark shares `token_embedding`, `embed_norm`
-and `output_head` with Text and pre-folds its Markov RNN unembed projection offline in FP64.
-
-The base `inkling2` recipe emits `A16Only` for `nvfp4_mul` uses (because the upstream checkpoint
-carries no activation multipliers) and `AllowA8` for `mxfp8` uses. The published
-[Inkling-2-Mini artifact](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) additionally
-attaches offline `max`-calibrated FP32 `activation_input_multiplier` tensors (`per_expert_down`)
-promoting layers 0–19 to `AllowA4` W4A4 execution on RTX 5090. `--proposal` is not used because
-DSpark runs with `--proposal-head full`. Start from the
-[Inkling-2-Mini deployment example](../examples/configs/rtx5090-inkling2-mini.toml); see the
-[Inkling2 architecture reference](maintainer/inkling2-model.md) for representation details.
-
-## Conversion resources
-
-CUDA self-quantization compiles its encoder on first use and needs a CUDA toolkit, a C++ compiler
-and Ninja. Use a CUDA-enabled PyTorch build for the selected GPU architecture. The same converter
-runs on RTX 5090 and Spark; no inference service is needed.
-
-Built-in methods size batches by row width to target about 16 MiB of working input or output,
-with alignment where the encoding requires it. One reader prefetches the next source batch while
-the current batch is converted and written. CUDA conversion performs grouped-integer and
-row-FP8 quantization on the GPU; encoded imports retain their codes, stored scales and matrix scale
-semantics. Native CSF import streams its compressed planes.
-
-| Option | Default | Behavior |
-|---|---:|---|
-| `--rows-per-chunk` | Automatic | Override row batching; methods align rows to their encoding boundaries. |
-| `--cpu-threads` | `1` | Set PyTorch CPU intra-op threads; the source reader is a separate worker. |
-| `--source-cache-mib` | `2048` | Maximum FP32 source size retained on the conversion device for one multi-pass object. Larger objects stream both passes; `0` disables this cache. |
-
-`stored_scale_mse` first finds the whole object's maximum, then selects stored scales/codes.
-Its cache avoids rereading eligible objects between these passes. CUDA candidate pruning uses
-conservative error bounds and retains the FP64 selection and tie rules defined in the
-[stored-scale implementation](../tools/convert/quantization/stored_scale.py).
-The conversion report records resource settings and per-object conversion times.
-
-## Change part of a recipe
-
-Save the following as `my_recipe.py`:
-
-```python
-from tools.convert.official_recipes import qwen3_6_27b
-
-
-def configure(model, recipe, sources):
-    qwen3_6_27b(model, recipe, sources)
-    recipe.assign(
-        "text/layers/0/mlp/down",
-        format="q6_g64_fp16",
-        method="grouped_mse",
-    )
-```
-
-Run it with the same source and component selection:
-
-```bash
-python3 -m tools.convert \
-  --model /path/to/Qwen3.6-27B \
-  --recipe my_recipe.py \
-  --components text,vision,mtp \
-  --proposal \
-  --out models/my_qwen.ninfer
-```
-
-The default entry function is `configure`; `--recipe my_recipe.py:customize` selects another
-function. Alternatively, use an official `--recipe` and put only the changes in an `--override`
-file. Overrides run after the base recipe and optional proposal-head setup.
-
-`model.parameters` maps logical names to their shape, source and mathematical inputs. To see the
-available names for your selected components, a recipe can print them:
-
-```python
-for name, parameter in model.parameters.items():
-    print(name, parameter.shape, parameter.inputs)
-```
-
-`recipe.assign` accepts one name, a list of names, or shell-style patterns such as
-`text/layers/*/mlp/down`. A selector that matches nothing fails. Assignments run in Python order;
-later assignments replace only the explicitly supplied choices. Changing `format` does not
-automatically change `method`. Use `layout="auto"` to select the registered layout for the format
-when overriding an earlier explicit layout choice.
-
-The principal choices are:
-
-| Argument | Meaning |
+| Built-In Method | Target Formats & Key Defaults |
 |---|---|
-| `format` | Persistent numeric format |
-| `layout` | Physical encoding; inferred from format unless explicitly set |
-| `method` | Built-in method name or Python callable |
-| `source` | Logical values or encoded rows from the selected source |
-| `parameters` | JSON-serializable numerical parameters passed to the method |
-| `rows=(begin, end)` | Override complete leading-axis rows in a half-open range |
-| `activation_policy` | Permission for activation precision at the parameter's mathematical inputs |
+| `cast_direct` | Direct `bf16`, `fp32`, or `int32` output (allows explicit dequantization from encoded sources) |
+| `import_encoded` | Exact validated passthrough of matching codes, scales, matrix scalars, and native `csf_32x2_v1` planes |
+| `quantize_fp8_row` | `fp8_e4m3fn_row_bf16` (E4M3FN codes + BF16 row scales), `phase_mode="auto"` |
+| `quantize_fp8_block` | `128×128` E4M3FN blocks with BF16 or FP32 scales, `phase_mode="auto"` |
+| `quantize_mxfp8` | `mxfp8` (K32 E4M3FN codes + ceiling power-of-two UE8M0 scale) |
+| `quantize_fp4_g256` | `fp4_e2m1_g256_fp32` (K256 E2M1 + FP32 scale); default `lp=3.0` (`2.0` for MSE), `maxabs_only=False` |
+| `quantize_int4_row` | `int4_row_fp32`; default `lp=0.0` (auto 3-tier: `K<=2048 -> 3.0`, `<=8192 -> 3.5`, `>8192 -> 4.0`) + `heavy_tail_bump=True` (`+0.5` capped at `4.0` when row `eta > 2.2`) |
+| `quantize_int8_row` | `int8_row_fp32`; zero-clipping asymmetric max-abs over full rows |
+| `quantize_stored_scale` | `nvfp4`, `nvfp4_mul`, or `nf4_g16_e4m3fn`; G16 exhaustive FP64 MSE search over stored E4M3FN scales |
+| `quantize_grouped` | `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, or `q8_g32_fp16` (incl. `row_paged_g32_4k_v1`); exhaustive signed FP16 MSE search |
 
-For example, `rows=(0, 128)` can give the first 128 rows a different format. This creates multiple
-physical parts when necessary. The container can represent that result; the intended Op must also
-support consuming those parts. Current native projections generally require a contiguous parent
-region, so arbitrary splits of one projection are not automatically executable.
+- **Integer & Channel-Weighted Options**: Both `quantize_int4_row` and `quantize_int8_row` default to `symmetric=False` and `allow_neg_scale=True` (evaluating both signs of the FP32 scale to orient two's-complement asymmetry). `quantize_fp4_g256` and `quantize_int4_row` accept optional positive per-column FP32 `channel_weights` directly or via a `calibration` JSON file (`{"parameters": {"<name>": {"channel_weights": [...]}}}`), enabling future activation-weighted calibration without changing method or container contracts.
+- **Four Source-Structure Preservation Paths**:
+  1. **Exact Passthrough & Lossless Widening**: Matching FP8 row, FP8 block, MXFP8, and NVFP4 (`nvfp4` / `nvfp4_mul`) inputs copy encoded words directly when `phase_mode="auto"`; FP8 block targets also permit lossless BF16-to-FP32 scale widening. Explicit FP8 `phase_mode` forces re-encoding.
+  2. **FP8 Grid-Phase Preservation**: Under `phase_mode="auto"`, MXFP8-to-FP8 row/block uses `pow2_zero_clip`; 128-row-aligned block FP8-to-FP8 row uses `src_block_zero_clip` (selecting among power-of-two multiples of source block scales plus power-of-two/ceiling BF16 scales); other inputs use `maxabs`. Explicit `src_block` requires complete 128-row source blocks.
+  3. **MXFP4-to-FP4 G256 Scale Injection**: MXFP4 inputs inject their eight G32 source scales directly into the candidate set; other inputs generate eight sub-group peak candidates.
+  4. **MXFP4-to-NVFP4 Lossless Rebasing**: `mxfp4_to_nvfp4_aligned` preserves E2M1 codes per expert and rebases G32 UE8M0 scales to G16 E4M3FN in constant work per scale; if an expert's active groups span more than 17 octaves (`ScaleSpanError`), only that matrix falls back to native stored-scale search.
 
-## Formats, methods and activation precision
+---
 
-The converter currently writes these formats:
+## 4. Empirical Quantization Principles & Eliminated False Optimizations
 
-| Format | Built-in method for floating-point input | Import of already encoded input |
+NInfer's default quantization policies are grounded in cross-architecture ablation across dense, MoE, and pre-quantized checkpoints rather than naive weight-space MSE:
+
+- **Grid-Phase Preservation Law (Avoiding the Prime-Factor-7 Trap)**: When a source checkpoint is already floating-point quantized (`MXFP4`, `MXFP8`, or `FP8 Block128`), naive `maxabs` scaling (`amax / 448` where `448 = 7 * 2^6`, or `2688 / amax` where `2688 = 6 * 7 * 2^6`) injects a factor of `7` into the scale, knocking exact source grid points off-grid and inventing `2.5%`–`4.7%` spurious re-quantization error. Aligning scale phase eliminates this at zero runtime cost: `mxfp4_to_nvfp4_aligned` exploits E4M3FN's 18-octave exact power-of-two window (`[2^-9, 2^8]`) for bit-exact `MXFP4`-to-`NVFP4` rebasing; `pow2_zero_clip` shifts `MXFP8` exponents with zero mantissa rounding; and `src_block_zero_clip` cuts `FP8 Block128`-to-`FP8 Row` re-quantization error by `65%`–`74%` while halving top-0.1% outlier error.
+- **Weight-MSE vs. End-to-End Fidelity Inversion & $L_p$ Tail Protection**: On coarse 4-bit formats (`fp4_e2m1_g256_fp32` and `int4_row_fp32`), minimizing pure weight L2 (`p = 2.0`) improves bulk Rel-RMSE while clipping the top-0.1% largest weights by `26%`–`31%`, severely degrading end-to-end distributions when clipped weights multiply high-variance activations (on `int4_row_fp32`, L2 clipping degrades end-to-end KL by roughly `2.5×` relative to `maxabs`). Minimizing the $L_p$ norm acts as data-free outlier protection:
+  - `fp4_e2m1_g256_fp32` defaults to `lp=3.0` (cubic error, IRLS weight `|r|`, zero transcendental calls), forming the unified dense/MoE Pareto optimum under both W4A16 and W4A8-FP8.
+  - `int4_row_fp32` scales its exponent analytically across row width `K` (`3.0` / `3.5` / `4.0`) because expected row extremes grow with `sqrt(2 * ln(K))`, adds `+0.5` on heavy-tailed rows (`eta > 2.2`), and evaluates `±scale` to orient two's-complement asymmetry (`[-8, 7]` vs. `[-7, 8]`) at zero runtime cost—cutting end-to-end KL by `43%`–`45%` vs. symmetric `maxabs` and `74%`–`76%` vs. L2 clipping.
+- **Four Intentionally Eliminated False Optimizations**:
+
+| Target Format | Evaluated Complexity | Empirical Result & Deliberate Policy |
 |---|---|---|
-| `bf16`, `fp32`, `int32` | `cast_direct` | Direct words through the source reader |
-| `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | `grouped_mse` (`q8_g32_fp16` also supports `row_paged_g32_4k_v1` for n-gram tables) | Supply a custom method/source if needed |
-| `fp8_e4m3fn_row_bf16` | `fp8_row_maxabs` | `import_encoded` |
-| `fp8_e4m3fn_block128x128_bf16`, `fp8_e4m3fn_block128x128_fp32` | None | `import_encoded` |
-| `nvfp4` | `stored_scale_mse` | `import_encoded` |
-| `nvfp4_mul` | None | `import_encoded`, including native CSF planes |
-| `mxfp8` | None | `import_encoded` |
-| `nf4_g16_e4m3fn` | `stored_scale_mse` | Supply encoded words through `TensorOutput` |
+| `mxfp8` | UE8M0 downward exponent search | Matches `ceil_pow2` to 5 decimal places on BF16 and breaks lossless UE8M0 passthrough → fixed `ceil_pow2`. |
+| `nvfp4` / `nf4_g16_e4m3fn` (BF16 source) | Multi-point outer matrix divisor search | `< 0.02%`–`0.15%` RMSE delta while worsening top-0.1% tail error → fixed `maxabs` scalar + exact G16 B&B (`mxfp4_to_nvfp4_aligned` reserved for `MXFP4`). |
+| `int8_row_fp32` | Row-level L2 clipping search | `~1%` RMSE reduction at the cost of `~3×` worse `top01_rel` → zero-clipping `±scale` max-abs (`1%`–`6%` free gain). |
+| `fp8_e4m3fn_row_bf16` / `fp8_e4m3fn_block128x128_*` (BF16 source) | Clipping MSE search | `< 1.2%` RMSE gain while hurting outliers → zero-clipping `maxabs`, always preserving FP32 decoded inputs for encoded sources (never truncating through BF16). |
 
-`grouped_mse` stores one signed finite FP16 scale per group and signed integer codes (including
-full two's-complement `[-128, 127]` codes for `q8_g32_fp16`), selecting the globally optimal
-discrete FP16 scale per group under exact FP64 pairwise SSE with deterministic tie-breaking across
-both CPU and CUDA extension paths. `fp8_row_maxabs` first
-rounds input values to BF16, then produces E4M3FN codes and one BF16 multiplier per row.
-`import_encoded` preserves compatible code and scale words. `nvfp4` uses a matrix divisor;
-`nvfp4_mul` preserves a multiplier. MXFP8 has one UE8M0 multiplier per K32 group; block-FP8 preserves
-the declared BF16 or FP32 scale words. Import does not dequantize and requantize the weights.
-Rank-three divisor NVFP4 targets select `batched_block_scale_k16_m128x4_v1`; native multiplier
-weights can also use `csf_32x2_v1`. Each bank matrix owns its scale domain. Block-FP8 uses
-`block_scale_m128_k128_v1` for matrices and banks.
+---
 
-`stored_scale_mse` computes one FP32 divisor from the complete parent amax, then searches stored
-E4M3FN scales per G16 group using FP64 reconstruction error. NF4 uses the fixed codebook;
-NVFP4 uses E2M1. The method provides no activation calibration. ModelOpt import into `nvfp4`
-converts FP32 global multipliers to stored reciprocals; native `nvfp4_mul` import keeps them as
-multipliers. The recipe selects which numerical representation to preserve.
+## 5. Single-Pass Streaming Quantization Diagnostics
 
-The exact numeric and packing rules are in [numeric formats](../tools/artifact/formats.py) and
-[storage layouts](../src/core/weight_view.cpp). Source format names alone do not establish
-compatibility: scale direction, granularity, code meaning and axis order must also match.
+Every quantized tensor estimates one chunk-invariant top-0.1% magnitude threshold (`estimate_top01_threshold`) before streaming. Native kernels accumulate FP64 reconstruction moments and per-unit `eta` / `peak_chop` vectors in a single pass; `QuantizationStats` aggregates across chunks, records percentiles into `<out>.conversion.json`, and releases per-unit arrays immediately. Lossless passthrough records zero error, and infinite or undefined `sqnr_db` serializes as JSON `null`. Top-level `quantization_diagnostics` summarizes `counts` (`ok` / `warn` / `alert`), `alerts`, and `warnings`:
 
-Activation permissions are independent of the stored weight format:
+| Metric | Definition | `warn` Threshold | `alert` Threshold |
+|---|---|---|---|
+| `eta_p95` | 95th percentile of unit peak-to-spread ratio `peak / (sigma * sqrt(2 * ln(m)))` | None | `> 2.2` |
+| `top01_rel` | Relative L2 reconstruction error over top-0.1% magnitude elements | `> 0.15` | `> 0.22` |
+| `top01_mse_share` | Share of total squared error contributed by top-0.1% magnitude elements | `> 0.04` | `> 0.08` |
+| `peak_chop_p95` | 95th percentile of relative error at each unit's peak element | `> 0.35` | `> 0.45` |
 
-| Policy | Permitted activation paths |
-|---|---|
-| `A16Only` | A16 |
-| `AllowA8` | A16, A8 |
-| `AllowA4` | A16, A8, A4 |
+- **Reading Diagnostics & End-to-End Validation**: Bulk `sqnr_db` alone rewards harmful over-clipping, so `top01_rel`, `top01_mse_share`, and `peak_chop_p95` serve as the true guards against tail-chopping distortion. An isolated `eta_p95 > 2.2` alert with low `top01_rel` and `peak_chop_p95` simply reflects an inherently heavy-tailed source weight (and can trigger even on lossless passthrough). When validating quantized checkpoints end-to-end, rank candidates primarily by full-vocabulary KL divergence rather than short-window perplexity, which can fluctuate noisily even below the reference model while KL rises across every domain.
 
-They permit choices; they do not force a kernel to use the lowest precision. A fused operation that
-shares one activation across several projections must respect the intersection of their
-permissions. `recipe.use(parameter, input_name, ...)` can set one mathematical input independently;
-the names are available in `parameter.inputs`.
+---
 
-An `nvfp4` A4 input requires a positive finite `activation_input_divisor`; `nvfp4_mul` uses
-`activation_input_multiplier`. `import_encoded` obtains the appropriate value from the selected
-source, or the recipe supplies it through `recipe.use(..., auxiliaries={...})`. Expert-indexed
-calibration can reference a range in a shared auxiliary tensor. Shared weights retain separate
-Use records; sharing weights does not share calibration implicitly.
+## 6. Hardware-Neutral Quantization C ABI & Accelerator Plugins
 
-## Fused parents and logical projections
+`tools/convert/quantization/quant_abi.h` defines a pure C11/C++17 ABI with zero framework C++ extension headers and zero vendor macros. `tools/convert/quantization/backend.py` loads compiled shared libraries via `ctypes`, verifies memory-space compatibility (`ninfer_quant_memory_space`), logs backend identity (`ninfer_quant_backend_name`), and binds only the operators advertised in the 64-bit `ninfer_quant_capabilities` bitmask across all eight native kernels (`fp4_g256`, `int4_row`, `int8_row`, `fp8_row`, `fp8_block128`, `mxfp8`, `stored_scale`, `grouped_fp16`):
 
-The Qwen adapter exposes Q, K, gate and V separately, even when they came from fused source tensors.
-It also supplies finite packing groups for attention, GDN, MLP and MoE. Compatible selections are
-packed into a shared parent automatically by the built-in methods.
+```mermaid
+flowchart LR
+    PY["tools/convert/quantization/backend.py\nctypes ABI Loader & Capability Dispatch"]
+    ENV["NINFER_QUANT_BACKEND_LIB\n(Optional Explicit Library Override)"]
+    PLG["plugins/*/plugin.py\nis_available() + get_library_path()\n(Device Accelerator Plugins)"]
+    CUDA["Built-In CUDA JIT Backend\nquant_cuda_lp.cu + quant_cuda_bb.cu\n(All 8 Ops, Device Memory)"]
+    CPU["Built-In C++17 OpenMP Backend\nquant_cpu.cpp\n(All 8 Ops, Host Memory & Fallback)"]
 
-For the Dense groupwise recipe, attention Q/K form one Q4 parent and gate/V form one Q5 parent.
-The native fused Op receives two weights. To use the supported single-parent FP8 form, an override
-can assign all four projections together:
-
-```python
-def configure(model, recipe, sources):
-    for layer, kind in enumerate(model.config["layer_types"]):
-        if kind != "full_attention":
-            continue
-        prefix = f"text/layers/{layer}/attention/"
-        recipe.assign(
-            [prefix + role for role in ("query", "key", "gate", "value")],
-            format="fp8_e4m3fn_row_bf16",
-            layout="auto",
-            method="fp8_row_maxabs",
-            activation_policy="AllowA8",
-        )
+    PY --> ENV
+    PY --> PLG
+    PY --> CUDA
+    PY --> CPU
+    PLG -. "Uncovered Capability Bits Fall Back" .-> CPU
 ```
 
-Use this file as `--override` after `qwen3_6_27b` or `qwen3_8_27b`. It leaves the other parameters
-under that recipe. The adapter handles source Q/gate row order; the override works with logical
-projections. Changing their representation can change numerical results and the physical kernels.
-
-For explicit organization, `recipe.group([names...])` concatenates compatible selections in the
-given order, `recipe.separate(names)` disables automatic grouping for those parameters, and
-`recipe.share(parameter, target)` binds equal-shaped parameters to the same physical data.
-Explicit groups must be disjoint and use unsplit selections with matching format, layout, method
-and method parameters. NVFP4 parents also require a common matrix scale with the format's
-multiplication or division semantics. Automatic grouping is limited to built-in methods;
-custom methods can request explicit groups.
-
-Grouping chooses storage. Model execution code chooses the supported fused implementation.
-Loading can materialize declared rank slices while preserving represented values; execution consumes
-those prepared views. Slicing and backing ownership are described in
-[weights and loading](maintainer/weights-and-loading.md).
-
-## Read another source
-
-`--model` supplies the main config, default resources and the source named `base`. Add other
-Safetensors sources with repeated `--source NAME=PATH`; they are opened when used. Single-file
-Safetensors and indexed shards are supported. Additional tensor-only sources can omit model config;
-sources carrying config are checked against the relevant model geometry.
-
-To replace a logical parameter from another compatible checkpoint in a recipe:
-
-```python
-name = "text/layers/0/mlp/down"
-recipe.assign(
-    name,
-    source=model.source(name, sources["alternate"]),
-    format="q6_g64_fp16",
-    method="grouped_mse",
-)
-```
-
-Supply `--source alternate=/path/to/alternate-checkpoint`. `model.source` applies the architecture's
-source-name and axis mapping, including Q/gate extraction. The built-in compressed-tensors reader
-understands the implemented per-row FP8 and NVFP4 code/scale conventions. It can expose decoded
-values for another quantizer or encoded rows for exact import.
-
-For another file format or quantization convention, provide a `LogicalSource`. Its value reader
-accepts flat C-order element bounds and returns exactly that range. For example, a recipe can read
-a logical matrix from a NumPy file stored beside the recipe:
-
-```python
-from pathlib import Path
-import numpy as np
-import torch
-from tools.convert.sources.logical import LogicalSource
-
-
-def configure(model, recipe, sources):
-    name = "text/layers/0/mlp/down"
-    path = Path(__file__).with_name("mlp-down.npy")
-    data = np.load(path, mmap_mode="r")
-    if tuple(data.shape) != model.parameters[name].shape or not data.flags.c_contiguous:
-        raise ValueError("mlp-down.npy must have the logical shape and C-order storage")
-
-    def read_values(begin, end):
-        values = data.reshape(-1)[begin:end].astype(np.float32, copy=True)
-        return torch.from_numpy(values)
-
-    source = LogicalSource(tuple(data.shape), str(path), read_values)
-    recipe.assign(name, source=source, format="q6_g64_fp16", method="grouped_mse")
-```
-
-Use this as an override. The NumPy file must already follow the logical row/column order. For an
-unfamiliar quantized source, its reader performs the corresponding decoding before returning
-values. To preserve existing compatible encoded words, also provide `encoded_format` (a format
-name or metadata-only resolver), `read_encoded` returning `EncodedRows`, and the format's required
-weight-scale and activation-scale accessors. CSF sources additionally expose their native planes.
-Their definitions are in
-[`sources/logical.py`](../tools/convert/sources/logical.py).
-
-For a logical bank spread across several physical parents, `recipe.parent(parts, shape=...,
-format=..., method=..., order=...)` accepts `(parameter, begin, end, source)` fragments.
-`begin/end` are C-order logical element bounds; the supplied `LogicalSource` covers that fragment.
-Explicit parents must cover every affected parameter completely without overlap. This permits
-one gate/up matrix per expert while retaining separate logical gate and up banks.
-
-`recipe.place(selectors, order)` controls the physical ordering of ordinary parents; an explicit
-parent's `order` takes precedence. Binding parts remain in logical order. Shared calibration uses
-`recipe.auxiliary_tensor(name, AuxiliaryValue(...))` and an `AuxiliaryReference(name, element)`
-passed to `recipe.use(..., auxiliaries=...)`, so several Uses can reference one FP32 element.
-These functions are used directly by the Flash-Next recipe.
-
-## Write a conversion method
-
-A method receives a `PrepareRequest` and returns `request.job(produce=...)`. Preparation validates
-the target and determines auxiliary values. The `produce` function reads bounded source regions
-and writes values or codes/scales through `TensorOutput`; the writer owns placement and file I/O.
-
-This example adds explicit clipping before the existing grouped quantizer. It demonstrates the
-method interface; the clipping threshold is a numerical choice made by the recipe author.
-
-```python
-import math
-import torch
-from tools.artifact.formats import QuantFormat, get_format
-from tools.convert.quantization.groupwise import quantize_matrix
-
-
-def clipped_grouped(request):
-    if len(request.target.shape) != 2 or not isinstance(
-        get_format(request.target.format), QuantFormat
-    ):
-        raise ValueError("clipped_grouped requires a grouped-integer matrix")
-    limit = float(request.parameters["clip"])
-    if not math.isfinite(limit) or limit <= 0:
-        raise ValueError("clip must be positive and finite")
-    n, k = request.target.shape
-    chunk = request.chunk_rows(k * 4)
-
-    def produce(output):
-        for begin, end, values in request.read_chunks(request.values, n * k, chunk * k):
-            values = values.reshape((end - begin) // k, k)
-            if not bool(torch.isfinite(values).all()):
-                raise ValueError("source contains non-finite values")
-            encoded = quantize_matrix(
-                values.clamp(-limit, limit),
-                request.target.format,
-                device=request.device,
-            )
-            output.write_codes(begin // k, encoded.codes, encoded.scales)
-
-    return request.job(produce=produce)
-
-
-def configure(model, recipe, sources):
-    recipe.assign(
-        "text/layers/0/mlp/down",
-        format="q6_g64_fp16",
-        method=clipped_grouped,
-        parameters={"clip": 1.0},
-    )
-```
-
-Use this as an override. `request.values` traverses the prepared logical inputs in parent order,
-including explicit groups. `output.write_codes` performs the registered packing and validates
-codes/scales; the method should not duplicate that byte-layout logic. Direct output uses
-`output.write_values`. Keep source blocks and temporary device tensors bounded to the method's
-working set. `--rows-per-chunk` defaults to 512; custom methods own how they use it.
-For an encoded bank, `output.write_codes(..., matrix=e)` writes rows within matrix e. NVFP4
-checks divisor consistency within that matrix; block-FP8 writes complete 128-row scale blocks.
-
-## Resources, files and inspection
-
-Text includes `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja` and
-`generation_config.json`. Vision adds the processor resources used by that architecture. Resources come from
-`--model`, except that Qwen4 defaults to [`qwen4.jinja`](../tools/chat_templates/qwen4.jinja) for
-Qwen4-35B-A3B and [`qwen3_8_flash_next.jinja`](../tools/chat_templates/qwen3_8_flash_next.jinja)
-for Flash Next. `--resource ROLE=PATH` replaces a selected resource:
-
-```text
---resource chat_template.jinja=/path/to/chat_template.jinja
-```
-
-The official conversion examples select these maintained templates:
-
-| Model | Template | Defaults |
-|---|---|---|
-| Qwen3.6 Dense/MoE | [qwen3_6.jinja](../tools/chat_templates/qwen3_6.jinja) | thinking on; closed-turn reasoning omitted |
-| Qwen3.8 27B | [qwen3_8.jinja](../tools/chat_templates/qwen3_8.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
-| Qwen3.8 Flash Next | [qwen3_8_flash_next.jinja](../tools/chat_templates/qwen3_8_flash_next.jinja) | thinking on; effort `xhigh`; closed-turn reasoning retained |
-| Qwen4-35B-A3B | [qwen4.jinja](../tools/chat_templates/qwen4.jinja) | thinking on; effort `high`; `preserve_thinking=true`; `off`/`low`/`high`/`xhigh` (`none`→`off`, `minimal`→`low`, `medium`→`high`, `max`→`xhigh`) |
-| GLM-5.3-Flash | Primary checkpoint template | thinking enabled; effort and history defaults from that template |
-| Inkling-2-Mini | Primary checkpoint template | thinking on; effort `high` (`0.9`); closed-turn reasoning retained |
-
-The Flash Next template maps `minimal` to `low`, `high`/`max` to `xhigh`, and `none` to disabled
-thinking. Final-assistant continuation preserves its content, including trailing whitespace.
-
-Use your own Jinja file to change the artifact's default template. A startup
-[`--chat-template FILE`](cli.md#text-input) overrides the stored template.
-`generation_config.json` is preserved; sampling presets remain determined by the architecture
-and explicit application/request settings.
-
-By default, artifacts target 32,000,000,000 bytes per file (including framing) and merge a small
-trailing part (`< 30%` of the 32 GB target) into the preceding file when the merged file stays
-within 50,000,000,000 bytes. Artifacts within that limit remain one file; larger artifacts use an
-entry such as `models/my_qwen.ninfer` plus `my_qwen.ninfer.part-0001`, `my_qwen.ninfer.part-0002`,
-and so on in the same directory. Pass only the entry path to NInfer and keep all its recorded parts
-together. Passing `--max-file-bytes` explicitly enforces that byte count as a strict per-file
-ceiling without tail merging.
-
-Conversion writes `models/my_qwen.ninfer.conversion.json` alongside the artifact, recording sources,
-methods, formats, component configs, files and timing. Existing output files are not overwritten.
-The report is useful for reproducing a recipe; the Engine reads the artifact itself.
-
-```bash
-python3 -m tools.artifact.inspect models/my_qwen.ninfer --objects --bindings
-python3 -m tools.artifact.inspect models/my_qwen.ninfer --json
-```
-
-Inspection reads directory facts without running inference. Conversion rejects missing logical
-coverage, invalid source geometry, unsupported encodings and invalid method output. Actual Op
-support is checked by consumers during preparation, resource queries, warmup or execution. A
-valid file may need additional Op support before its chosen combination can run. Exercise the
-phases and optional components you intend to use through the normal [CLI](cli.md) or
-[serving](serving.md) route.
-
-## Upgrade an existing v2 artifact
-
-The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int and NVFP4 artifacts,
-and Qwen3.6-35B-A3B groupwise-int. Update your checkout to the current `master` and
-[rebuild NInfer](../README.md#build), then run with Python 3.11:
-
-```bash
-python3 tools/upgrade_ninfer_v2_to_v3.py \
-  models/qwen3_8_27b_nvfp4.ninfer \
-  models/qwen3_8_27b_nvfp4.v3.ninfer
-```
-
-The output must use a new path. After upgrading, use it directly or rename it to replace the
-original file. Stored weight values and formats are preserved. The upgrade also installs the
-matching template from `tools/chat_templates/`. Published SHA-256 checksums apply only to
-downloaded files.
+- **Built-In JIT-Cached Backends & Numerical Exactness**: `quant_cpu.cpp` (C++17 + OpenMP) implements all eight operators on host memory. On CUDA, `quant_cuda_lp.cu` fuses multi-step `Lp` grid search and IRLS in registers/shared memory (6 operators, eliminating repeated global traffic so whole-model conversion becomes I/O-bound), while `quant_cuda_bb.cu` (`stored_scale` and `grouped_fp16`) compiles separately with `--fmad=false` to preserve mathematically exact directed-rounding branch-and-bound pruning and bit-identical discrete outputs across backends. Both compile lazily into one cached `.so` under `~/.cache/ninfer/quant_backends/` keyed by compiler version, target flags/architecture, and SHA-256 hashes of all sources and headers (`quant_abi.h` and `quant_common.h`).
+- **External Accelerator Plugins**: Third-party or target-specific accelerators plug in under `tools/convert/quantization/plugins/<name>/plugin.py` (exporting `is_available` and `get_library_path`) or via `NINFER_QUANT_BACKEND_LIB`. A plugin may implement any subset of `ninfer_quant_capabilities`; operators omitted from its bitmask fall back transparently to the host OpenMP backend with identical tie-breaking, analytical `lp` selection, and single-pass diagnostics.

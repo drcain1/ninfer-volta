@@ -1,200 +1,242 @@
-#include "models/qwen4/execution/qsa.h"
-#include "models/qwen4/execution/workspace.h"
-#include "ninfer/ops/linear_split.h"
+#include "qwen4/execution/qsa.h"
+
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
 
 #include <algorithm>
 
-namespace ninfer::models::qwen4::execution {
+namespace ninfer::models::qwen4 {
+namespace {
+ops::AttentionHeadGeometry geometry(const QsaConfig& c, const QsaLayerWeights& w) {
+    const int d = int(c.head_dim);
+    const int kv =
+        w.packing == QsaProjPacking::Individual
+            ? w.k_proj.weight.n
+            : (w.history_kv_proj.weight.n - int(c.index_key_width()) -
+               (w.packing == QsaProjPacking::Split2And4 ? int(c.index_query_width()) : 0)) /
+                  2;
+    return {d, w.output.weight.k / d, kv / d};
+}
 
-QsaRun::QsaRun(const Tensor& input, const QsaConfig& c, const QsaParameters& p, BatchView batch,
-               ops::QsaTailStateView before, std::optional<ops::QsaTailStateView> after,
-               ops::QsaCacheView cache, ops::QsaRawRecordWriteView records, Tensor output,
-               MemoryArena& arena, CudaExecutionView cuda, const PackedPrefillState* packed)
-    : input_(input), output_(output), config_(c), parameters_(p), batch_(batch), before_(before),
-      after_(after), cache_(cache), records_(records), arena_(arena), cuda_(cuda), packed_(packed),
-      scope_(arena.scope()), buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch)) {}
+ops::SparseBlockIndexerGeometry index_geometry(const QsaConfig& c) {
+    return {int(c.index_dim), int(c.index_heads), int(c.compression), int(c.block_budget)};
+}
 
-void QsaRun::prepare() {
-    const auto d = dimension(config_.head_dim), qh = dimension(config_.query_heads),
-               kh = dimension(config_.kv_heads);
-    const auto id = dimension(config_.index_dim), ih = dimension(config_.index_heads);
-    const auto qw = dimension(config_.query_width()), kw = dimension(config_.kv_width());
-    const auto iq = dimension(config_.index_query_width()),
-               ik = dimension(config_.index_key_width());
-    const auto t = batch_.tokens, b = batch_.batch, m = t * b;
-    {
-        auto scratch = arena_.scope();
-        if (const auto* main = std::get_if<SplitQsaProjection>(&parameters_.input)) {
-            const std::array qg{buffers_.query.view({qw, m}), buffers_.gate.view({qw, m})};
-            ops::linear_split(input_, main->query_gate, qg, arena_, cuda_);
+struct Projections {
+    Tensor q, gate, k, v, iq, ik;
+};
+
+template <class Arena>
+Projections buffers(Arena& a, const QsaConfig& c, const QsaLayerWeights& w, int m, bool history) {
+    const auto g = geometry(c, w);
+    auto bf      = [&](int n) { return a.alloc_tensor(DType::BF16, {n, m}); };
+    const int q = g.query_heads * g.head_dim, kv = g.kv_heads * g.head_dim;
+    const bool iq = !history || w.packing == QsaProjPacking::Split2And4;
+    return {history ? Tensor{} : bf(q),
+            history ? Tensor{} : bf(q),
+            bf(kv),
+            bf(kv),
+            iq ? bf(int(c.index_query_width())) : Tensor{},
+            bf(int(c.index_key_width()))};
+}
+
+// Share the physical segment ordering between the planner and both execution paths.
+template <class Project>
+void project(const QsaLayerWeights& w, const Projections& p, bool history, Project apply) {
+    switch (w.packing) {
+    case QsaProjPacking::Fused6Way:
+        if (history)
+            apply(w.history_kv_proj, {p.k, p.v, p.ik});
+        else
+            apply(w.proj0, {p.k, p.v, p.ik, p.q, p.gate, p.iq});
+        break;
+    case QsaProjPacking::Split2And4:
+        if (!history) apply(w.proj0, {p.q, p.gate});
+        apply(w.proj1, {p.k, p.v, p.iq, p.ik});
+        break;
+    case QsaProjPacking::Individual:
+        if (!history) {
+            apply(w.q_proj, {p.q});
+            apply(w.g_proj, {p.gate});
+            apply(w.iq_proj, {p.iq});
+        }
+        apply(w.k_proj, {p.k});
+        apply(w.v_proj, {p.v});
+        apply(w.ik_proj, {p.ik});
+        break;
+    }
+}
+
+template <class Arena>
+ops::QsaRawRecordWriteView tail_buffers(Arena& a, const QsaConfig& c, int t, int b,
+                                        Tensor offsets) {
+    return {a.alloc_tensor(DType::BF16, {int(c.index_dim), t, b}),
+            a.alloc_tensor(DType::I32, {3, t, b}), offsets};
+}
+
+template <class Arena>
+ops::SparseBlockSelection selection(Arena& a, const QsaConfig& c, int t, int b) {
+    return {a.alloc_tensor(DType::I32, {int(c.block_budget), t, b}),
+            a.alloc_tensor(DType::I32, {t, b})};
+}
+
+void execute(const TextConfig& cfg, const QsaLayerWeights& w, const Tensor& x,
+             const TextBatch& step, const QsaCache& cache, ops::QsaRawRecordWriteView records,
+             bool history, comm::CollectiveGroup* group, Tensor output, WorkspaceArena& ws,
+             const ExecutionView& exec) {
+    auto scope    = ws.scope();
+    const auto& c = cfg.qsa;
+    const auto g  = geometry(c, w);
+    const int t = step.width, b = step.batch;
+    const auto p = buffers(ws, c, w, step.tokens(), history);
+    project(w, p, history, [&](const ProjWeight& proj, std::initializer_list<Tensor> parts) {
+        auto scratch = ws.scope();
+        if (parts.size() == 1) {
+            auto dst = *parts.begin();
+            ops::linear(x, proj.weight, dst, proj.policy, ws, exec);
         } else {
-            const std::array all{buffers_.key.view({kw, m}),  buffers_.value.view({kw, m}),
-                                 buffers_.index_key,          buffers_.query.view({qw, m}),
-                                 buffers_.gate.view({qw, m}), buffers_.index_query.view({iq, m})};
-            ops::linear_split(input_, std::get<LinearParameters>(parameters_.input), all, arena_,
-                              cuda_);
+            std::array<ops::SplitOutputSlice, 6> slices{};
+            std::size_t i = 0;
+            for (const auto& part : parts) slices[i++].dst = part;
+            ops::linear_split(x, proj.weight, {slices.data(), i}, proj.policy, ws, exec);
         }
-    }
-    if (const auto* main = std::get_if<SplitQsaProjection>(&parameters_.input)) {
-        auto scratch = arena_.scope();
-        const std::array kv{buffers_.key.view({kw, m}), buffers_.value.view({kw, m}),
-                            buffers_.index_query.view({iq, m}), buffers_.index_key};
-        ops::linear_split(input_, main->kv_index, kv, arena_, cuda_);
-    }
-    auto query       = buffers_.query.view({d, qh, t, b});
-    auto index_query = buffers_.index_query.view({id, ih, t, b});
-    const ops::QsaProjectionView projected{query, buffers_.key.view({d, kh, t, b}),
-                                           buffers_.value.view({d, kh, t, b}), index_query,
-                                           buffers_.index_key.view({ik, t, b})};
-    if (packed_) {
-        auto scratch = arena_.scope();
-        ops::qsa_prepare_update(
-            projected, parameters_.prepare, {packed_->ragged, batch_.positions, batch_.table_rows},
-            batch_.rope_positions, before_, cache_, *after_, query, index_query, arena_, cuda_);
-        return;
-    }
-    const ops::QsaBatchView metadata{batch_.positions, batch_.valid_columns, batch_.table_rows};
-    if (after_) {
-        ops::qsa_prepare_update(projected, parameters_.prepare, metadata, batch_.rope_positions,
-                                before_, cache_, *after_, query, index_query, cuda_,
-                                batch_.live_rows);
-        return;
-    }
-    ops::qsa_prepare(projected, parameters_.prepare, metadata, batch_.rope_positions, before_,
-                     cache_, records_, query, index_query, cuda_);
-}
-
-QsaReadout QsaRun::bind_readout() const {
-    const int t = batch_.tokens, b = batch_.batch, d = dimension(config_.head_dim);
-    const int qh = dimension(config_.query_heads);
-    return {buffers_.query.view({d, qh, t, b}),
-            buffers_.gate.view({d, qh, t, b}),
-            buffers_.index_query.view(
-                {dimension(config_.index_dim), dimension(config_.index_heads), t, b}),
-            buffers_.output.view({d, qh, t, b}),
-            cache_.index,
-            cache_.main,
-            {batch_.positions, batch_.valid_columns, batch_.table_rows},
-            {buffers_.selection.view({dimension(config_.block_budget), t, b}),
-             buffers_.counts.view({t, b})},
-            {nullptr, 0, cuda_.device()},
-            cuda_.multiprocessor_count()};
-}
-
-QsaReadout QsaRun::readout(ops::ContextBucketRange buckets) {
-    auto call   = bind_readout();
-    const int t = call.query.ne[2], b = call.query.ne[3];
-    const auto bytes = std::max(ops::qsa_indexer_workspace_capacity_bytes(buckets, b, t, t),
-                                ops::qsa_sparse_gqa_workspace_capacity_bytes(
-                                    call.cache.storage, call.query.ne[1], call.cache.num_kv_heads,
-                                    buckets, b, t, t, call.multiprocessor_count));
-    if (bytes) {
-        auto scope   = arena_.scope();
-        call.scratch = arena_.alloc_bytes(bytes, 256);
-    }
-    return call;
-}
-
-ops::OpGraphProfile QsaReadout::index_profile(ops::ContextBucket bucket) const {
-    return ops::qsa_indexer_graph_profile(bucket, query.ne[3], query.ne[2], multiprocessor_count);
-}
-
-ops::OpGraphProfile QsaReadout::attention_profile(ops::ContextBucket bucket, int sms) const {
-    return ops::qsa_sparse_gqa_graph_profile(cache.storage, query.ne[1], cache.num_kv_heads, bucket,
-                                             query.ne[3], query.ne[2], sms);
-}
-
-void QsaReadout::indexer(ops::ContextBucket bucket, CudaExecutionView cuda) const {
-    MemoryArena arena(scratch);
-    indexer(bucket, arena, cuda);
-}
-
-void QsaReadout::indexer(ops::ContextBucket bucket, MemoryArena& arena,
-                         CudaExecutionView cuda) const {
-    auto scope    = arena.scope();
-    auto selected = selection;
-    ops::qsa_indexer(index_query, index, batch, bucket, arena, selected, cuda);
-}
-
-void QsaReadout::attention(ops::ContextBucket bucket, CudaExecutionView cuda) const {
-    MemoryArena arena(scratch);
-    attention(bucket, arena, cuda);
-}
-
-void QsaReadout::attention(ops::ContextBucket bucket, MemoryArena& arena,
-                           CudaExecutionView cuda) const {
-    auto scope = arena.scope();
-    auto out   = output;
-    ops::qsa_sparse_gqa(query, gate, cache, batch, selection, bucket, arena, out, cuda);
-}
-
-void QsaReadout::execute(ops::ContextBucket bucket, MemoryArena& arena,
-                         CudaExecutionView cuda) const {
-    indexer(bucket, arena, cuda);
-    attention(bucket, arena, cuda);
-}
-
-void QsaRun::finish() {
-    ops::linear(
-        buffers_.output.view({dimension(config_.query_width()), batch_.tokens * batch_.batch}),
-        parameters_.output.weight, output_, parameters_.output.policy, arena_, cuda_);
-}
-
-void QsaRun::execute(const QsaSubmit& submit) {
-    prepare();
-    if (packed_) {
-        const auto bucket = ops::select_context_bucket(batch_.max_visible_tokens);
-        const auto call   = bind_readout();
-        const ops::QsaRaggedBatchView batch{packed_->ragged, batch_.positions, batch_.table_rows};
-        auto selected = call.selection;
-        auto output   = call.output;
-        {
-            auto scratch = arena_.scope();
-            ops::qsa_indexer(call.index_query, call.index, batch, bucket, arena_, selected, cuda_);
-        }
-        {
-            auto scratch = arena_.scope();
-            ops::qsa_sparse_gqa(call.query, call.gate, call.cache, batch, selected, bucket, arena_,
-                                output, cuda_);
-        }
-    } else if (submit) {
-        const auto pages =
-            static_cast<std::uint32_t>(cache_.main.k_pages.records.page_offsets.ne[0]);
-        submit(readout(ops::ContextBucketRange::through(pages * kPagedKVPageSize)));
-    } else {
-        const auto bucket = ops::select_context_bucket(std::max(1U, batch_.max_visible_tokens));
-        bind_readout().execute(bucket, arena_, cuda_);
-    }
-    finish();
-}
-
-void qsa_history(const Tensor& input, const QsaConfig& c, const QsaHistoryParameters& p,
-                 const BatchView& batch, const ops::QsaTailStateView& before,
-                 ops::QsaTailStateView after, ops::QsaCacheView cache, MemoryArena& arena,
-                 CudaExecutionView cuda, const ops::RaggedSequenceView* ragged) {
-    auto scope   = arena.scope();
-    const auto t = batch.tokens, b = batch.batch, m = t * b;
-    const auto d = dimension(c.head_dim), kh = dimension(c.kv_heads);
-    const auto kw = dimension(c.kv_width()), ik = dimension(c.index_key_width());
-    auto buffers = workspace::qsa_history(arena, c, m);
+    });
+    auto heads = [&](Tensor part, int n) { return part.view({g.head_dim, n, t, b}); };
+    const ops::QsaKvProjectionView kv{heads(p.k, g.kv_heads), heads(p.v, g.kv_heads),
+                                      p.ik.view({int(c.index_dim), t, b})};
+    const ops::QsaKvPrepareParameters params{w.key_norm,        w.index_key_norm, cfg.rms_norm_eps,
+                                             c.rope_theta,      c.rotary_dim,     c.rope_sections,
+                                             c.rope_interleaved};
+    Tensor q, iq;
     {
-        auto scratch = arena.scope();
-        const std::array outputs{buffers.key.view({kw, m}), buffers.value.view({kw, m}),
-                                 buffers.index_key};
-        ops::linear_split(input, p.input, outputs, arena, cuda);
+        auto scratch       = ws.scope();
+        const bool publish = !records.raw_keys.data;
+        if (publish) records = tail_buffers(ws, c, t, b, step.offsets);
+        const auto& rope = step.rope_positions;
+        if (history) {
+            if (step.ragged) {
+                ops::qsa_prepare_kv(kv, params, *step.ragged, rope, cache.tail, cache.kv,
+                                    cache.index, cache.layer, records, exec);
+            } else {
+                ops::qsa_prepare_kv(kv, params, step.positions, step.valid_columns, step.table_rows,
+                                    rope, cache.tail, cache.kv, cache.index, cache.layer, records,
+                                    exec);
+            }
+        } else {
+            q  = heads(p.q, g.query_heads);
+            iq = p.iq.view({int(c.index_dim), int(c.index_heads), t, b});
+            const ops::QsaProjectionView proj{q, kv.key, kv.value, iq, kv.index_key};
+            const ops::QsaPrepareParameters prepare{params, w.query_norm, w.index_query_norm};
+            if (step.ragged) {
+                ops::qsa_prepare(proj, prepare, *step.ragged, rope, cache.tail, cache.kv,
+                                 cache.index, cache.layer, records, q, iq, exec);
+            } else {
+                ops::qsa_prepare(proj, prepare, step.positions, step.valid_columns, step.table_rows,
+                                 rope, cache.tail, cache.kv, cache.index, cache.layer, records, q,
+                                 iq, exec);
+            }
+        }
+        if (publish) {
+            if (step.ragged) {
+                ops::qsa_tail_extract(cache.tail, records.raw_keys, records.rope_positions,
+                                      *step.ragged, cache.tail, exec);
+            } else {
+                fold_qsa(cache.tail, records, step.base_positions, step.valid_columns,
+                         step.valid_columns, exec);
+            }
+        }
     }
-    const ops::QsaKvProjectionView projected{buffers.key.view({d, kh, t, b}),
-                                             buffers.value.view({d, kh, t, b}),
-                                             buffers.index_key.view({ik, t, b})};
-    if (ragged) {
-        ops::qsa_prepare_kv_update(projected, p.prepare,
-                                   {*ragged, batch.positions, batch.table_rows},
-                                   batch.rope_positions, before, cache, after, arena, cuda);
-        return;
+    if (history) return;
+    auto out = ws.alloc_tensor(DType::BF16, {w.output.weight.k, step.tokens()});
+    {
+        auto scratch  = ws.scope();
+        auto selected = selection(ws, c, t, b);
+        auto gate     = heads(p.gate, g.query_heads);
+        auto attn     = heads(out, g.query_heads);
+        if (step.ragged) {
+            {
+                auto index = ws.scope();
+                ops::sparse_block_indexer(iq, {}, cache.index, cache.layer, *step.ragged,
+                                          index_geometry(c), ws, selected, exec);
+            }
+            ops::qsa_sparse_gqa(q, gate, cache.kv, cache.layer, *step.ragged, selected, g, ws, attn,
+                                exec);
+        } else {
+            {
+                auto index = ws.scope();
+                ops::sparse_block_indexer(iq, {}, cache.index, cache.layer, step.positions,
+                                          step.valid_columns, step.table_rows, index_geometry(c),
+                                          ws, selected, exec);
+            }
+            ops::qsa_sparse_gqa(q, gate, cache.kv, cache.layer, step.positions, step.valid_columns,
+                                step.table_rows, selected, g, ws, attn, exec);
+        }
     }
-    ops::qsa_prepare_kv_update(projected, p.prepare,
-                               {batch.positions, batch.valid_columns, batch.table_rows},
-                               batch.rope_positions, before, cache, after, cuda, batch.live_rows);
+    ops::linear(out, w.output.weight, output, w.output.policy, ws, exec);
+    group_all_reduce_sum(group, output, exec);
+}
+} // namespace
+
+std::size_t qsa_workspace_bytes(const TextConfig& cfg, const QsaLayerWeights& w,
+                                ops::AttentionKvFormat format, int m, int batch) {
+    SizingArena a;
+    const auto& c  = cfg.qsa;
+    const auto g   = geometry(c, w);
+    const auto idx = index_geometry(c);
+    const auto p   = buffers(a, c, w, m, false);
+    auto plan      = [&](const ProjWeight& proj, std::initializer_list<Tensor> parts) {
+        auto scratch       = a.scope();
+        const auto& weight = proj.weight;
+        if (parts.size() == 1) {
+            (void)a.alloc_bytes(ops::linear_workspace_capacity_bytes(
+                weight.qtype, weight.layout, weight.n, weight.k, proj.policy, 1, m));
+        } else {
+            std::array<int, 6> rows{};
+            std::size_t i = 0;
+            for (const auto& part : parts) rows[i++] = part.ne[0];
+            (void)a.alloc_bytes(ops::linear_split_workspace_capacity_bytes(
+                weight.qtype, weight.layout, {rows.data(), i}, weight.k, proj.policy, 1, m));
+        }
+    };
+    project(w, p, false, plan);
+    if (w.packing == QsaProjPacking::Fused6Way) project(w, p, true, plan);
+    {
+        auto scratch = a.scope();
+        (void)tail_buffers(a, c, m, 1, {});
+    }
+    (void)a.alloc_tensor(DType::BF16, {w.output.weight.k, m});
+    plan(w.output, {p.q});
+    (void)selection(a, c, m, 1);
+    std::size_t peak =
+        std::max(ops::sparse_block_indexer_ragged_workspace_capacity_bytes(idx, 1, m, 1, batch),
+                 ops::qsa_sparse_gqa_ragged_workspace_capacity_bytes(g, format, 1, m, 1, batch));
+    for (int b = 1; b <= std::min(batch, m); ++b) {
+        peak = std::max({peak, ops::sparse_block_indexer_workspace_capacity_bytes(idx, b, 1, m / b),
+                         ops::qsa_sparse_gqa_workspace_capacity_bytes(g, format, b, 1, m / b)});
+    }
+    (void)a.alloc_bytes(peak);
+    return a.peak_bytes();
 }
 
-} // namespace ninfer::models::qwen4::execution
+void run_qsa(const TextConfig& cfg, const QsaLayerWeights& w, const Tensor& input,
+             const TextBatch& step, const QsaCache& cache, ops::QsaRawRecordWriteView records,
+             comm::CollectiveGroup* group, Tensor output, WorkspaceArena& ws,
+             const ExecutionView& exec) {
+    execute(cfg, w, input, step, cache, records, false, group, output, ws, exec);
+}
+
+void run_qsa_history(const TextConfig& cfg, const QsaLayerWeights& w, const Tensor& input,
+                     const TextBatch& step, const QsaCache& cache,
+                     ops::QsaRawRecordWriteView records, WorkspaceArena& ws,
+                     const ExecutionView& exec) {
+    execute(cfg, w, input, step, cache, records, true, nullptr, {}, ws, exec);
+}
+
+void fold_qsa(const ops::QsaTailStateView& tail, const ops::QsaRawRecordWriteView& records,
+              const Tensor& base, const Tensor& valid, const Tensor& commit,
+              const ExecutionView& exec) {
+    ops::qsa_tail_extract(tail, {records.raw_keys, records.rope_positions, base, valid}, commit,
+                          tail, commit, exec);
+}
+
+} // namespace ninfer::models::qwen4

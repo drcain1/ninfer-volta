@@ -1,14 +1,19 @@
 #pragma once
 
-#include "models/qwen4/execution/batch.h"
-#include "models/qwen4/execution/parameters.h"
+#include "qwen4/execution/text.h"
 
-namespace ninfer::models::qwen4::execution {
+namespace ninfer::models::qwen4 {
 
-void ple(const Tensor& embedding, const TextConfig& c, const PleParameters&, const BatchView&,
-         const ops::PleConvStateView& before, std::optional<ops::PleConvStateView> after,
-         ops::PleConvRecordWindowView records, const HcParameters& next, Tensor& residual,
-         Tensor& normalized, MemoryArena&, CudaExecutionView,
-         const PackedPrefillState* packed = nullptr);
+[[nodiscard]] std::size_t ple_workspace_bytes(const TextConfig&, const PleLayerWeights&, int tokens,
+                                              int batch);
 
-} // namespace ninfer::models::qwen4::execution
+void run_ple(const TextConfig&, const Qwen4ContextLayout&, const PleLayerWeights&,
+             const HcWeights& next, const TextBatch&, const ops::StateImageBatchView&,
+             const Tensor& ids, const Tensor& embedding, const ParallelCommBindings&,
+             const ops::PleConvRecordWindowView* records, ResidualContinuation&, WorkspaceArena&,
+             const ExecutionView&);
+
+void fold_ple(const TextConfig&, const Qwen4ContextLayout&, const ops::StateImageBatchView&,
+              const Qwen4ReplayRecords&, const Tensor& commit_columns, const ExecutionView&);
+
+} // namespace ninfer::models::qwen4

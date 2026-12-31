@@ -1,176 +1,151 @@
 #pragma once
 
-#include "core/device.h"
-#include "core/tensor.h"
-#include "ninfer/ops/ragged.h"
+#include "ninfer/core/tensor.h"
+#include "ninfer/ops/views.h"
+#include "ninfer/types.h"
+
 #include <cstdint>
+
+namespace ninfer {
+class ExecutionView;
+} // namespace ninfer
 
 namespace ninfer::ops {
 
+struct SamplingRowDesc;
+struct ShardedPenaltyTable;
+
 struct CausalPairInputs {
-    Tensor hidden, previous_hidden;
-    Tensor ids, positions;
-    Tensor rope, previous_rope;
-    Tensor prefix, skip_first;
-    Tensor rows;
+    Tensor hidden;          // BF16 [D, W, B], 16B-aligned columns, D % 8 == 0
+    Tensor previous_hidden; // BF16 [D, B]
+    Tensor ids;             // I32 [W, B]
+    Tensor positions;       // I32 [W, B]
+    Tensor rope;            // Optional I32 [W, A, B], A in {1, 3}
+    Tensor previous_rope;   // Optional I32 [A, B]
+    Tensor prefix;          // Contiguous I32 [B]
+    Tensor skip_first;      // Contiguous I32 [B] in {0, 1}
+    Tensor rows;            // Optional contiguous I32 [C] in {-1} U [0, B)
 };
 
 struct CausalPairOutputs {
-    Tensor hidden, ids, positions, lengths;
-    Tensor rope;
+    Tensor hidden;    // BF16 [D, P, C]
+    Tensor ids;       // I32 [P, C]
+    Tensor positions; // I32 [P, C]
+    Tensor lengths;   // Contiguous I32 [C]
+    Tensor rope;      // Optional I32 [P, A, C]
 };
 
-// Pair adopted tokens with their preceding hidden/coordinates, selecting input row b=rows[r]
-// for output row r; absent rows means identity and C=B. For n=max(prefix[b]-skip_first[b],0),
-// j<n, i=j+skip_first[b]: output hidden[:,j,r] is hidden[:,i-1,b] if i>0, previous_hidden[:,b]
-// otherwise; IDs are ids[i,b], positions are positions[i,b]-1, and optional coordinates are
-// rope[i-1,:,b] if i>0, previous_rope[:,b] otherwise. Writes lengths[r]=n. rows[r]=-1 writes an
-// all-zero row without reading input metadata; physical tails j>=n are zero and read no inputs.
-//
-// BF16 hidden[D,W,B], previous_hidden[D,B], output hidden[D,P,C] have contiguous features;
-// bases and outer strides are 16-byte aligned, D>0 is divisible by eight. I32 IDs/positions are
-// [W,B] in, [P,C] out. Optional I32 rope [W,A,B], previous_rope [A,B], output rope [P,A,C]
-// either all exist, A=1 or 3, or are all absent. These tensors have positive, element-aligned,
-// non-overlapping strides. prefix/skip_first[B], optional rows[C], output lengths[C] are
-// contiguous I32. W,P,B,C>=1. Caller supplies rows in {-1} union [0,B), 0<=prefix<=W,
-// skip_first in {0,1}, n<=P, and positive consumed positions. Read-only inputs may alias;
-// output ranges are mutually disjoint and disjoint from all inputs. Copies bits exactly,
-// including coordinates. No workspace or persistent effects; Device controls are read on replay.
 void prepare_causal_pairs(const CausalPairInputs& input, const CausalPairOutputs& output,
-                          CudaExecutionView execution);
+                          const ExecutionView& exec);
 
 struct RaggedCausalPairInputs {
-    RaggedSequenceView ragged; // S_in segments over N_in input tokens.
-    Tensor hidden;             // BF16 [D, N_in].
-    Tensor previous_hidden;    // BF16 [D, B_prev].
-    Tensor ids;                // I32 [N_in].
-    Tensor positions;          // I32 [N_in].
-    Tensor rope;               // Optional I32 [N_in, A], A in {1, 3}.
-    Tensor previous_rope;      // Optional I32 [A, B_prev].
-    Tensor input_segments; // Optional I32 [S_out] in [0, S_in); empty means identity (S_out==S_in).
-    Tensor previous_rows;  // Optional I32 [S_out] in [0, B_prev); empty means input_segments[m].
-    Tensor skip_first;     // I32 [S_out] in {0, 1}.
+    RaggedBatchView ragged{}; // cu_seqlens I32 [S_in + 1], num_seqs = S_in, total_tokens = N_in
+    Tensor hidden;            // BF16 [D, N_in]
+    Tensor previous_hidden;   // BF16 [D, B_prev]
+    Tensor ids;               // I32 [N_in]
+    Tensor positions;         // I32 [N_in]
+    Tensor rope;              // Optional I32 [N_in, A], A in {1, 3}
+    Tensor previous_rope;     // Optional I32 [A, B_prev]
+    Tensor input_segments;    // Optional I32 [S_out] in [0, S_in)
+    Tensor previous_rows;     // Optional I32 [S_out] in [0, B_prev)
+    Tensor skip_first;        // Contiguous I32 [S_out] in {0, 1}
 };
 
 struct RaggedCausalPairOutputs {
-    RaggedSequenceView ragged; // S_out non-empty segments over N_out paired tokens.
-    Tensor hidden;             // BF16 [D, N_out].
-    Tensor ids;                // I32 [N_out].
-    Tensor positions;          // I32 [N_out].
-    Tensor rope;               // Optional I32 [N_out, A].
+    RaggedBatchView ragged{}; // cu_seqlens I32 [S_out + 1], num_seqs = S_out, total_tokens = N_out
+    Tensor hidden;            // BF16 [D, N_out]
+    Tensor ids;               // I32 [N_out]
+    Tensor positions;         // I32 [N_out]
+    Tensor rope;              // Optional I32 [N_out, A]
 };
 
-/**
- * Packed ragged form of prepare_causal_pairs. For output segment m in [0, S_out), let
- * b = input_segments[m] (or m when absent), r = previous_rows[m] (or b when absent),
- * skip = skip_first[m], and output length L_out = out.ragged.segment_length(m) >= 1,
- * requiring L_out == in.ragged.segment_length(b) - skip. The caller guarantees the Device
- * selectors, skip values, and their agreement with the output lengths. For 0 <= j < L_out and i = j
- * + skip, in_col = in.ragged.cu_seqlens[b] + i, out_col = out.ragged.cu_seqlens[m] + j:
- *   out.hidden[:, out_col] = in.hidden[:, in_col - 1] if i > 0 else in.previous_hidden[:, r];
- *   out.ids[out_col]       = in.ids[in_col];
- *   out.positions[out_col] = in.positions[in_col] - 1;
- *   out.rope[out_col, :]   = in.rope[in_col - 1, :] if i > 0 else in.previous_rope[:, r].
- */
 void prepare_causal_pairs(const RaggedCausalPairInputs& input,
-                          const RaggedCausalPairOutputs& output, CudaExecutionView execution);
+                          const RaggedCausalPairOutputs& output, const ExecutionView& exec);
 
-/**
- *   For row b and 0<=j<W:
- *     verify_ids[j,b] = anchors[b]                         when j=0
- *                       drafts[j-1,b]                     when 0<j<=Pcur[b]
- *                       anchors[b]                        otherwise;
- *     positions[j,b]  = base_positions[b] + min(j,Pcur[b]).
- *
- *   All tensors are I32, contiguous except drafts, which permits positive, naturally aligned,
- *   non-overlapping strides. anchors/base_positions/current_extents are [B], drafts is
- *   [D,B] with D,B>=1, and verify_ids/positions are [W,B] with W>=2. The caller provides
- *   current_extents[b] in [0,min(D,W-1)]. Inputs and outputs do not overlap.
- *
- *   Writes every physical output element, including safe invalid-tail values. Inputs remain
- *   unchanged.
- *
- */
+// Speculative target verification input preparation (arbitrary dynamic width W >= 2, D >= 1).
 void prepare_verify_inputs(const Tensor& anchors, const Tensor& drafts,
                            const Tensor& base_positions, const Tensor& current_extents,
-                           Tensor& verify_ids, Tensor& positions, CudaExecutionView execution);
+                           Tensor& verify_ids, Tensor& positions, const ExecutionView& exec);
 
-/**
- * Prepare only the target verification ids when the caller already owns the matching position
- * matrix. Shapes and id semantics are identical to prepare_verify_inputs; the
- * existing positions remain untouched.
- */
 void prepare_verify_ids(const Tensor& anchors, const Tensor& drafts, const Tensor& current_extents,
-                        Tensor& verify_ids, CudaExecutionView execution);
+                        Tensor& verify_ids, const ExecutionView& exec);
 
-/**
- *   For T=K+1 and each row b with A=accepted[b], L=licensed_counts[b]:
- *     alignment_ids[j,b] = verify_ids[j+1,b]  for 0<=j<A
- *                          next_anchors[b]     otherwise;
- *     remaining_after = max(remaining_budgets[b]-L,0);
- *     context_after   = max(max_context-updated_frontiers[b]-1,0);
- *     next_extents[b] = min(K,max(remaining_after-1,0),context_after);
- *     For S=max(K-1,1) and 0<=s<S:
- *       ar_positions[b,s]      = updated_frontiers[b]+s;
- *       ar_rope_positions[b,s] = ar_positions[b,s]+rope_deltas[b];
- *       ar_valid_columns[b,s]  = (s+1 < next_extents[b]).
- *
- *   verify_ids/alignment_ids are distinct contiguous I32 [K+1,B]. ar_positions,
- *   ar_rope_positions, and ar_valid_columns are I32 [B,max(K-1,1)] with contiguous rows and one
- *   shared step stride at least B; this permits an exact-B prefix of a fixed-capacity frame. All
- *   other tensors are contiguous I32 [B]. B>=1, 1<=K<=5, 0<=accepted[b]<=K,
- *   licensed_counts[b]=accepted[b]+1, updated_frontiers and remaining_budgets are non-negative,
- *   and max_context is positive. The Op writes every output slot, including safe invalid-tail
- *   values. Inputs remain unchanged. No workspace or other state is used.
- */
+// Autoregressive speculative round state advancement (supports arbitrary speculative depth K >= 1).
 void prepare_autoregressive_round(const Tensor& verify_ids, const Tensor& next_anchors,
                                   const Tensor& accepted, const Tensor& updated_frontiers,
                                   const Tensor& remaining_budgets, const Tensor& licensed_counts,
                                   const Tensor& rope_deltas, Tensor& alignment_ids,
                                   Tensor& next_extents, Tensor& ar_positions,
                                   Tensor& ar_rope_positions, Tensor& ar_valid_columns,
-                                  std::int32_t max_context, CudaExecutionView execution);
+                                  std::int32_t max_context, const ExecutionView& exec);
 
-/**
- * Op: prepare a batch of finite anchor-and-mask query blocks.
- *
- * anchors, lengths, and valid_columns are distinct contiguous device I32 [B] vectors. ids and
- * positions are distinct contiguous I32 [W,B] outputs. For each batch row b:
- *
- *   ids[0,b]       = anchors[b]
- *   ids[i,b]       = mask_id,                         1 <= i < W
- *   positions[i,b] = lengths[b] + min(i, V[b] - 1),  0 <= i < W
- *
- * where V[b]=valid_columns[b] and 0 <= V[b] <= W. V[b]=0 writes zero IDs and positions
- * without reading anchors or lengths. Repeating the last valid position makes the
- * invalid physical tail safe for downstream fixed-width execution; valid_columns remains the
- * authority that excludes those rows from mathematical work and persistent-state updates.
- *
- * The registered domain is W=1..16, B>=1, and nonnegative mask_id. The caller guarantees
- * nonnegative lengths whose final valid positions fit I32. Inputs are unchanged, every output
- * element is overwritten, and the Op owns no workspace or persistent state.
- */
+// Anchor-and-mask query block preparation (arbitrary width W >= 1, B >= 1).
 void prepare_masked_block(const Tensor& anchors, const Tensor& lengths, const Tensor& valid_columns,
                           std::int32_t mask_id, Tensor& ids, Tensor& positions,
-                          CudaExecutionView execution);
+                          const ExecutionView& exec);
 
-/**
- * Prepare lane-owned BF16 prefixes as one compact ragged batch.
- *
- * source is BF16 [D,W,C], dense within each column with explicit column/lane strides.
- * lanes/starts/ends are I32 [B], destination is contiguous BF16 [D,W,B],
- * positions is contiguous I32 [W,B], and counts is I32 [B]. For N=ends[b]-starts[b], columns j<N
- * copy source[:,j,lanes[b]], use absolute position starts[b]+j, and publish counts[b]=N. The
- * physical tail j>=N is zero-filled and repeats the final live position (or starts[b] when N=0).
- * The caller guarantees 0<=N<=W and, when N>0, 0<=lanes[b]<C. Empty rows do not read lanes or
- * source. D must be divisible by eight and all BF16 column starts must be 16-byte aligned. Physical
- * W is independent of the live prefix N. The three outputs are pairwise non-overlapping and do not
- * overlap any input. Read-only inputs may alias one another. Inputs remain unchanged; all
- * destination, position and count elements are overwritten exactly. The Op needs no transient
- * workspace and supports CUDA Graph capture/replay with changing device metadata.
- */
+// Compact lane-owned BF16 prefix extraction with safe tail zeroing & position repeat.
 void prepare_ragged_prefix(const Tensor& source, const Tensor& lanes, const Tensor& starts,
                            const Tensor& ends, Tensor& destination, Tensor& positions,
-                           Tensor& counts, CudaExecutionView execution);
+                           Tensor& counts, const ExecutionView& exec);
+
+// Single-Graph double-slot lookahead cursor (Depth = 1) for Overlap=1 DecodeGraphSuite.
+// Lives at a fixed Device address so ONE cudaGraphExec_t serves both even and odd steps.
+struct alignas(16) LookaheadDeviceControl {
+    std::uint32_t cursor       = 0; // Active slot in {0, 1}
+    std::uint32_t step_counter = 0; // Monotonic published step counter
+    std::uint32_t batch_rows   = 0;
+    std::uint32_t max_context  = 0;
+};
+static_assert(sizeof(LookaheadDeviceControl) == 16);
+
+void device_lookahead_init(LookaheadDeviceControl* ctrl, const std::int64_t* state_slot_a,
+                           const std::int64_t* state_slot_b, std::int64_t* state_src_offsets,
+                           std::int64_t* state_dst_offsets, std::uint32_t batch_rows,
+                           std::uint32_t max_context, const ExecutionView& exec);
+
+void device_lookahead_publish_and_advance(
+    LookaheadDeviceControl* ctrl, const std::int32_t* sampled_ids, const std::int32_t* live_rows,
+    const std::int64_t* state_slot_a, const std::int64_t* state_slot_b, std::int32_t* input_ids,
+    std::int32_t* positions, std::int32_t* rope_positions, std::uint32_t rope_axes,
+    std::int64_t* state_src_offsets, std::int64_t* state_dst_offsets, std::int32_t* egress_ids,
+    std::uint32_t* egress_steps, std::uint32_t batch_rows, const ExecutionView& exec);
+
+
+// Graph-safe Overlap=1 input resolution:
+//   out_tokens[b] = use_gpu_prev[b] ? last_tokens_by_row[table_rows[b]] : host_tokens[b]
+void resolve_prev_tokens(const Tensor& host_tokens, const Tensor& last_tokens_by_row,
+                         const Tensor& table_rows, const Tensor& use_gpu_prev, Tensor& out_tokens,
+                         const ExecutionView& exec);
+
+// Graph-safe unified token commit + sharded penalty update (or cross-replica commit pack).
+//   licensed_tokens:    contiguous Device I32 [W, B] (or [B] for W = 1)
+//   licensed_counts:    empty (W = 1 => cnt = 1) or contiguous Device I32 [B] in [1, W]
+//   table_rows:         contiguous Device I32 [B]
+//   live_rows:          empty or contiguous Device I32 [B] (0/1)
+//   rows:               optional Device SamplingRowDesc[B] (reads penalty_slot & kFlagHasOutputPen)
+//   last_tokens_by_row: contiguous Device I32 [max_seqs]
+//   penalties:          rank-local ShardedPenaltyTable (updated locally iff commit_record_out is empty)
+//   commit_col_out:     optional Device I32 [B] (cnt - 1, inactive => -1)
+//   accept_count_out:   optional Device I32 [B] (max(0, cnt - 1), inactive => 0)
+//   commit_record_out:  optional Device I32 [W + 2, B] for VTP_replicas > 1 AllGather:
+//                       record[:, b] = {tok[0..W-1], live ? cnt : 0, (has_pen ? penalty_slot : -1)}
+//                       When non-empty, local penalties are deferred to update_sharded_penalties_from_gathered
+//                       after AllGather so every rank updates all R peers uniformly without double-counting.
+void commit_tokens_and_penalties(const Tensor& licensed_tokens, const Tensor& licensed_counts,
+                                 const Tensor& table_rows, const Tensor& live_rows,
+                                 const SamplingRowDesc* rows, Tensor& last_tokens_by_row,
+                                 const ShardedPenaltyTable& penalties, Tensor commit_col_out,
+                                 Tensor accept_count_out, Tensor commit_record_out,
+                                 const ExecutionView& exec);
+
+// Graph-safe cross-replica sharded penalty update after AllGather(commit_records).
+//   gathered_records: contiguous Device I32 [W + 2, B, R] or [W + 2, B * R]
+//   For each record with cnt > 0 and penalty_slot >= 0, sets penalties.output_bits[slot, lv] and
+//   saturate-increments penalties.output_counts[slot, lv] (up to 65535) for each token in
+//   [penalties.shard_begin, penalties.shard_begin + penalties.shard_rows).
+void update_sharded_penalties_from_gathered(const Tensor& gathered_records,
+                                            const ShardedPenaltyTable& penalties,
+                                            const ExecutionView& exec);
 
 } // namespace ninfer::ops

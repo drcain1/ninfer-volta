@@ -1,6 +1,7 @@
-#include "core/buffer.h"
+#include "ninfer/core/buffer.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <new>
 #include <stdexcept>
 #include <utility>
@@ -13,10 +14,16 @@ HostBuffer::HostBuffer(std::size_t bytes, std::size_t alignment)
         throw std::invalid_argument("host alignment must be a nonzero power of two");
     }
     alignment_ = std::max(alignment, alignof(std::max_align_t));
-    if (bytes != 0) { data_ = ::operator new(bytes, std::align_val_t{alignment_}); }
+    if (bytes != 0) {
+        data_ = static_cast<std::byte*>(::operator new(bytes, std::align_val_t{alignment_}));
+    }
 }
 
-HostBuffer::~HostBuffer() { ::operator delete(data_, std::align_val_t{alignment_}); }
+HostBuffer::~HostBuffer() {
+    if (data_ != nullptr) {
+        ::operator delete(data_, std::align_val_t{alignment_});
+    }
+}
 
 HostBuffer::HostBuffer(HostBuffer&& other) noexcept
     : data_(std::exchange(other.data_, nullptr)), bytes_(std::exchange(other.bytes_, 0)),

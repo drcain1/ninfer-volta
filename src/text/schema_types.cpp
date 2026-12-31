@@ -1,11 +1,9 @@
-#include "text/json_schema.h"
-#include "text/schema_composition.h"
-#include <nlohmann/json.hpp>
+#include "ninfer/text/json_schema.h"
 #include <cmath>
 #include <set>
 
 namespace ninfer::text {
-using Json = nlohmann::ordered_json;
+using json::Val;
 
 namespace {
 constexpr std::uint8_t type_bit(SchemaType type) { return static_cast<std::uint8_t>(type); }
@@ -31,48 +29,49 @@ bool schema_type(std::string_view name, SchemaType& type) {
     return true;
 }
 
-bool compile_direct_types(const Json& type_definition, SchemaTypes& types) {
+bool compile_direct_types(Val type_definition, SchemaTypes& types) {
     types = {};
     if (type_definition.is_string()) {
         SchemaType type;
-        if (!schema_type(type_definition.get_ref<const std::string&>(), type)) { return false; }
+        if (!schema_type(type_definition.as_string(), type)) { return false; }
         types.bits = type_bit(type);
         return true;
     }
     if (!type_definition.is_array() || type_definition.empty()) { return false; }
-    for (const Json& member : type_definition) {
+    for (auto member : type_definition.array()) {
         if (!member.is_string()) { return false; }
         SchemaType type;
-        if (!schema_type(member.get_ref<const std::string&>(), type)) { return false; }
+        if (!schema_type(member.as_string(), type)) { return false; }
         types.bits |= type_bit(type);
     }
     return types.bits != 0;
 }
 
-const Json& resolve(const Json& node, const Json& document, std::set<std::string>& seen) {
+Val resolve(Val node, Val document, std::set<std::string_view>& seen) {
     if (!node.is_object()) return node;
-    if (node.contains("$ref") && node["$ref"].is_string()) {
-        const auto ref = node["$ref"].get<std::string>();
+    if (node.contains("$ref") && node.at("$ref").is_string()) {
+        const auto ref = node.at("$ref").as_string();
         if ((ref != "#" && !ref.starts_with("#/")) || !seen.insert(ref).second)
             throw RequestError(RequestErrorKind::UnsupportedJsonSchema,
                                "schema requires resolvable local references");
-        return resolve(document.at(Json::json_pointer(ref.substr(1))), document, seen);
+        const auto target = document.ptr(ref.substr(1));
+        if (!target) throw json::JsonError("unresolved local reference");
+        return resolve(target, document, seen);
     }
-    if (node.contains("allOf") && node["allOf"].is_array() && node["allOf"].size() == 1)
-        return resolve(node["allOf"][0], document, seen);
+    if (node.contains("allOf") && node.at("allOf").is_array() && node.at("allOf").size() == 1)
+        return resolve(node.at("allOf").at(0), document, seen);
     return node;
 }
 
-std::uint8_t value_type(const Json& value) {
+std::uint8_t value_type(Val value) {
     if (value.is_string()) return type_bit(SchemaType::String);
-    if (value.is_boolean()) return type_bit(SchemaType::Boolean);
+    if (value.is_bool()) return type_bit(SchemaType::Boolean);
     if (value.is_null()) return type_bit(SchemaType::Null);
     if (value.is_object()) return type_bit(SchemaType::Object);
     if (value.is_array()) return type_bit(SchemaType::Array);
     // JSON Schema classifies numbers by value: 1.0 belongs to the integer domain too.
     const bool integer =
-        value.is_number_integer() ||
-        (value.is_number_float() && std::floor(value.get<double>()) == value.get<double>());
+        value.is_int() || (value.is_real() && std::floor(value.as_f64()) == value.as_f64());
     return type_bit(integer ? SchemaType::Integer : SchemaType::Number);
 }
 
@@ -88,67 +87,71 @@ struct TypeDomain {
 
 // Encoding hints inspect only type-bearing assertions. Unknown constraints and unresolved
 // references remain unconstrained; language validation belongs to prepare_json_schema.
-TypeDomain domain(const Json& node, const Json& document, std::set<const Json*> seen = {}) {
-    if (node.is_boolean()) return node.get<bool>() ? TypeDomain{} : TypeDomain{0, true};
-    if (!node.is_object() || !seen.insert(&node).second) return {};
+struct Ancestor {
+    Val node;
+    const Ancestor* parent;
+};
+
+TypeDomain domain(Val node, Val document, const Ancestor* parent = nullptr) {
+    if (node.is_bool()) return node.as_bool() ? TypeDomain{} : TypeDomain{0, true};
+    if (!node.is_object()) return {};
+    for (auto ancestor = parent; ancestor; ancestor = ancestor->parent)
+        if (node.same_node(ancestor->node)) return {};
+    const Ancestor current{node, parent};
     TypeDomain result;
-    if (node.contains("$ref") && node["$ref"].is_string()) {
-        const auto ref = node["$ref"].get<std::string>();
-        if (ref == "#" || ref.starts_with("#/")) {
-            try {
-                result.intersect(
-                    domain(document.at(Json::json_pointer(ref.substr(1))), document, seen));
-            } catch (const Json::exception&) {}
-        }
+    if (node.contains("$ref") && node.at("$ref").is_string()) {
+        const auto ref = node.at("$ref").as_string();
+        if (ref == "#" || ref.starts_with("#/"))
+            if (const auto target = document.ptr(ref.substr(1)))
+                result.intersect(domain(target, document, &current));
         // draft-07 ignores assertion siblings of $ref.
         if (document.is_object() && document.contains("$schema") &&
-            (document["$schema"] == "http://json-schema.org/draft-07/schema#" ||
-             document["$schema"] == "https://json-schema.org/draft-07/schema#"))
+            (document.find("$schema").try_string() == "http://json-schema.org/draft-07/schema#" ||
+             document.find("$schema").try_string() == "https://json-schema.org/draft-07/schema#"))
             return result;
     }
     if (node.contains("type")) {
         SchemaTypes direct;
-        if (compile_direct_types(node["type"], direct)) {
+        if (compile_direct_types(node.at("type"), direct)) {
             if (direct.bits & type_bit(SchemaType::Number))
                 direct.bits |= type_bit(SchemaType::Integer);
             result.intersect({direct.bits, true});
         }
     }
-    if (node.contains("const")) result.intersect({value_type(node["const"]), true});
-    if (node.contains("enum") && node["enum"].is_array()) {
+    if (node.contains("const")) result.intersect({value_type(node.at("const")), true});
+    if (node.contains("enum") && node.at("enum").is_array()) {
         std::uint8_t values = 0;
-        for (const auto& item : node["enum"]) values |= value_type(item);
+        for (auto item : node.at("enum").array()) values |= value_type(item);
         result.intersect({values, true});
     }
     for (const char* key : {"anyOf", "oneOf"}) {
-        if (!node.contains(key) || !node[key].is_array() || node[key].empty()) continue;
+        if (!node.contains(key) || !node.at(key).is_array() || node.at(key).empty()) continue;
         TypeDomain combined{0, true};
-        for (const auto& branch : node[key]) {
-            const auto candidate = domain(branch, document, seen);
+        for (auto branch : node.at(key).array()) {
+            const auto candidate = domain(branch, document, &current);
             combined.bits |= candidate.bits;
             combined.known &= candidate.known;
         }
         result.intersect(combined);
     }
-    if (node.contains("allOf") && node["allOf"].is_array())
-        for (const auto& branch : node["allOf"]) result.intersect(domain(branch, document, seen));
+    if (node.contains("allOf") && node.at("allOf").is_array())
+        for (auto branch : node.at("allOf").array())
+            result.intersect(domain(branch, document, &current));
     return result;
 }
 
 } // namespace
 
-bool read_schema_types(const Json& schema, const Json& document, SchemaTypes& types) {
+bool read_schema_types(Val schema, Val document, SchemaTypes& types) {
     const auto result = domain(schema, document);
     types.bits        = result.known ? result.bits : 0;
     return types.bits != 0;
 }
 
-std::uint8_t schema_type_domain(const Json& schema, const Json& document) {
-    return domain(schema, document).bits;
-}
+std::uint8_t schema_type_domain(Val schema, Val document) { return domain(schema, document).bits; }
 
-const Json& resolve_schema(const Json& schema, const Json& document) {
-    std::set<std::string> seen;
+Val resolve_schema(Val schema, Val document) {
+    std::set<std::string_view> seen;
     return resolve(schema, document, seen);
 }
 } // namespace ninfer::text

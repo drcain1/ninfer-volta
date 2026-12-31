@@ -1,8 +1,10 @@
 import { createApp } from 'vue';
-import App from './App.vue';
-import { initializeTheme } from './theme.js';
+import 'uplot/dist/uPlot.min.css';
+import './styles/tokens.css';
 import './styles/base.css';
-import './styles/split.css';
+import './styles/layout.css';
+import { hydrateThemes } from './theme.js';
+import App from './App.vue';
 
-initializeTheme();
+hydrateThemes();
 createApp(App).mount('#app');

@@ -1,68 +1,51 @@
-cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 3.25)
+project(ninfer LANGUAGES C CXX)
+
+set(NINFER_TARGET "cpu-only" CACHE STRING "Hardware target")
+set(NINFER_VERSION "" CACHE STRING "Optional explicit build version override (defaults to git describe)")
+option(NINFER_BUILD_TESTS "Enable testing" ON)
+option(NINFER_BUILD_BENCH "Enable operator benchmarks" OFF)
+option(NINFER_BUILD_ROUTER_ONLY "Build only pure-CPU ninfer-router without media dependencies" OFF)
 
 include(cmake/NinferPlatform.cmake)
-
-project(ninfer LANGUAGES C CXX CUDA)
-ninfer_validate_platform()
-
-# --- Global settings ---------------------------------------------------------
-option(NINFER_BUILD_ENGINE "Build models, frontend and Engine" ON)
-option(NINFER_BUILD_OPS "Build numerical operators" ON)
-option(NINFER_BUILD_APPS "Build the NInfer CLI, server and perplexity evaluator" ON)
-option(BUILD_TESTING "Build NInfer tests" OFF)
-option(NINFER_BUILD_BENCHMARKS "Build NInfer benchmarks" OFF)
-option(NINFER_ENABLE_DISTRIBUTED "Build distributed execution and NCCL communication" OFF)
-
-if(NINFER_BUILD_APPS AND NOT NINFER_BUILD_ENGINE)
-  message(FATAL_ERROR "NINFER_BUILD_APPS requires NINFER_BUILD_ENGINE")
-endif()
-if(NINFER_BUILD_ENGINE AND NOT NINFER_BUILD_OPS)
-  message(FATAL_ERROR "NINFER_BUILD_ENGINE requires NINFER_BUILD_OPS")
-endif()
-if(NINFER_BUILD_BENCHMARKS AND NOT NINFER_BUILD_OPS)
-  message(FATAL_ERROR "NINFER_BUILD_BENCHMARKS requires NINFER_BUILD_OPS")
-endif()
-
-
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 20)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS ON)        # clangd / IDE tooling
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE Release)
-endif()
-
-if(CMAKE_GENERATOR MATCHES "Ninja")
-  set_property(GLOBAL PROPERTY JOB_POOLS ninfer_link=1)
-  set(CMAKE_JOB_POOL_LINK ninfer_link)
-endif()
-
-# Tests also exercise product input, logging and protocol adapters.
-set(NINFER_BUILD_PRODUCT_SUPPORT OFF)
-if(NINFER_BUILD_ENGINE AND (NINFER_BUILD_APPS OR BUILD_TESTING))
-  set(NINFER_BUILD_PRODUCT_SUPPORT ON)
-endif()
-
-include(cmake/Dependencies.cmake)
+include(cmake/NinferCompiler.cmake)
 include(cmake/NinferTargets.cmake)
+include(cmake/Dependencies.cmake)
 
-# Project binaries share the same libraries and CUDA runtime. These defaults are
-# set after third-party targets so their build policies remain independent.
-set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
-set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
-set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)
-set(CMAKE_LINK_DEPENDS_NO_SHARED ON)
-
-# --- Subdirectories ----------------------------------------------------------
-add_subdirectory(src)
-if(NINFER_BUILD_APPS)
-  add_subdirectory(apps)
+set(NINFER_VERSION_HEADER "${CMAKE_BINARY_DIR}/generated/ninfer_version_info.h")
+execute_process(
+  COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DOUT_FILE=${NINFER_VERSION_HEADER}"
+    "-DNINFER_TARGET=${NINFER_TARGET}"
+    "-DNINFER_VERSION=${NINFER_VERSION}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/generate_version_header.cmake"
+  RESULT_VARIABLE _ninfer_ver_rc)
+if(NOT _ninfer_ver_rc EQUAL 0)
+  message(FATAL_ERROR "Failed to generate ${NINFER_VERSION_HEADER}")
 endif()
-if(BUILD_TESTING)
+add_custom_target(ninfer_version_header
+  COMMAND "${CMAKE_COMMAND}"
+    "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "-DOUT_FILE=${NINFER_VERSION_HEADER}"
+    "-DNINFER_TARGET=${NINFER_TARGET}"
+    "-DNINFER_VERSION=${NINFER_VERSION}"
+    -P "${PROJECT_SOURCE_DIR}/cmake/generate_version_header.cmake"
+  BYPRODUCTS "${NINFER_VERSION_HEADER}"
+  COMMENT "Checking NInfer build version"
+  VERBATIM)
+
+add_library(ninfer_headers INTERFACE)
+target_include_directories(ninfer_headers INTERFACE "${PROJECT_SOURCE_DIR}/include")
+
+add_subdirectory(src)
+add_subdirectory(apps)
+
+if(NINFER_BUILD_TESTS AND NOT NINFER_BUILD_ROUTER_ONLY)
   enable_testing()
   add_subdirectory(tests)
 endif()
-if(NINFER_BUILD_BENCHMARKS)
+
+if(NINFER_BUILD_BENCH AND NINFER_HAS_GPU AND NOT NINFER_BUILD_ROUTER_ONLY)
   add_subdirectory(bench)
 endif()
