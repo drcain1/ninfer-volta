@@ -703,6 +703,7 @@ __launch_bounds__(256) __global__ void context_kv_materialize_layer_kernel(
 //   - FullHead128=false (128 < head_dim <= 256): 2-stage sm_x[2][BT][64] + sm_w[64][64]
 //     with K/V split (<= 32 KB SMEM).
 // ============================================================================
+#if !defined(NINFER_TARGET_V100)
 __device__ __forceinline__ int kv_swz64(int row, int col) { return col ^ ((row & 7) << 3); }
 
 __device__ __forceinline__ void kv_cp_async_16_zfill(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
@@ -1261,6 +1262,7 @@ __launch_bounds__((BT == 16 ? 128 : 256), 2) __global__ void context_kv_material
         }
     }
 }
+#endif // !defined(NINFER_TARGET_V100)
 
 PagedTrackDev validate_and_build_track_dev(const PagedKvTrackView& track, std::int32_t exec_device,
                                            const char* op_name) {
@@ -1673,8 +1675,12 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
     const std::size_t one_layer_k_bytes = common::align_up<256>(static_cast<std::size_t>(total_tasks) * static_cast<std::size_t>(kv_rows) * sizeof(float));
     const std::size_t avail_ws = workspace.remaining_bytes();
     const bool fast_geom_ok =
+#if defined(NINFER_TARGET_V100)
+        (total_tasks <= 4 && (spec.hidden_size & 15) == 0) &&
+#else
         ((total_tasks <= 4 && (spec.hidden_size & 15) == 0) ||
          (total_tasks > 4 && (spec.hidden_size & 63) == 0)) &&
+#endif
         (spec.head_dim <= 256) && (avail_ws >= one_layer_k_bytes);
 
     std::size_t idx = 0;
@@ -1777,10 +1783,15 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                                       ly.v_field.layer_stride_bytes;
         const dim3 grid(grid_x, static_cast<unsigned>(spec.kv_heads));
         const bool use_mma =
+#if defined(NINFER_TARGET_V100)
+            false;
+#else
             (total_tasks > 16) && ((spec.hidden_size & 63) == 0) && ((spec.head_dim & 7) == 0) &&
             (spec.head_dim <= 256) && ((wk_ph & 7) == 0) && ((wv_ph & 7) == 0);
+#endif
 
         auto launch_fallback = [&]<QType Q, bool FW>() {
+#if !defined(NINFER_TARGET_V100)
             if (use_mma) {
                 auto go_mma = [&]<int BT, bool FH128>() {
                     constexpr int kThr = (BT == 16) ? 128 : 256;
@@ -1816,7 +1827,11 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                     if (total_tasks <= 64) go_mma.template operator()<16, false>();
                     else go_mma.template operator()<32, false>();
                 }
-            } else {
+            } else
+#else
+            (void)use_mma;
+#endif
+            {
                 context_kv_materialize_layer_kernel<Q, FW><<<grid, 256, smem_b, stream>>>(
                     static_cast<const __nv_bfloat16*>(context.data), positions_ptr, cu_seqlens_ptr,
                     counts_ptr, num_seqs, width, max_count, total_tokens, is_ragged,

@@ -203,11 +203,11 @@ struct ThresholdSelection {
             if constexpr (sizeof(Key) == 8) {
                 maximum = block_reduce_max_key(maximum, storage.sort.warp_maxima);
             } else {
-                maximum = __reduce_max_sync(0xffffffffU, maximum);
+                maximum = common::warp_reduce_max_u32(maximum);
                 if ((tid & 31) == 0) { storage.sort.warp_maxima[tid >> 5] = maximum; }
                 __syncthreads();
                 maximum = tid < Threads / 32 ? storage.sort.warp_maxima[tid] : 0;
-                if (tid < 32) { maximum = __reduce_max_sync(0xffffffffU, maximum); }
+                if (tid < 32) { maximum = common::warp_reduce_max_u32(maximum); }
             }
             if (tid == 0) { output[0] = maximum; }
             return;
@@ -556,10 +556,32 @@ __device__ __forceinline__ void store_bf16_vec8(Bf* dst, uint4 v, bool aligned16
 // words of every lane, then the two high words, supplies two K=16 fragments.
 __device__ __forceinline__ void markov_mma(float* d, unsigned a, unsigned b, unsigned c, unsigned e,
                                            unsigned x, unsigned y) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    const int lane = threadIdx.x & 31;
+    const int row  = lane >> 2;
+    const int col  = (lane & 3) * 2;
+#pragma unroll
+    for (int k = 0; k < 16; k += 2) {
+        const int owner    = (k & 7) >> 1;
+        const unsigned px0 = __shfl_sync(0xffffffffU, k < 8 ? a : c, row * 4 + owner);
+        const unsigned px1 = __shfl_sync(0xffffffffU, k < 8 ? b : e, row * 4 + owner);
+        const unsigned py0 = __shfl_sync(0xffffffffU, k < 8 ? x : y, col * 4 + owner);
+        const unsigned py1 = __shfl_sync(0xffffffffU, k < 8 ? x : y, (col + 1) * 4 + owner);
+        const float2 ax0   = common::bf16x2_bits_to_float2(px0);
+        const float2 ax1   = common::bf16x2_bits_to_float2(px1);
+        const float2 by0   = common::bf16x2_bits_to_float2(py0);
+        const float2 by1   = common::bf16x2_bits_to_float2(py1);
+        d[0] = fmaf(ax0.x, by0.x, fmaf(ax0.y, by0.y, d[0]));
+        d[1] = fmaf(ax0.x, by1.x, fmaf(ax0.y, by1.y, d[1]));
+        d[2] = fmaf(ax1.x, by0.x, fmaf(ax1.y, by0.y, d[2]));
+        d[3] = fmaf(ax1.x, by1.x, fmaf(ax1.y, by1.y, d[3]));
+    }
+#else
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a), "r"(b), "r"(c), "r"(e), "r"(x), "r"(y));
+#endif
 }
 
 __device__ __forceinline__ int markov_cap(const MarkovArgs& a, const SamplingRowDesc* cfg) {
@@ -647,11 +669,11 @@ __device__ __forceinline__ void markov_select(const MarkovArgs& a, int b, int st
         unsigned best = 0;
 #pragma unroll
         for (int i = 0; i < items; ++i) { best = max(best, keys[i]); }
-        best   = __reduce_max_sync(0xffffffffU, best);
+        best   = common::warp_reduce_max_u32(best);
         int id = INT_MAX;
 #pragma unroll
         for (int i = items - 1; i >= 0; --i) { id = keys[i] == best ? token + i : id; }
-        id = __reduce_min_sync(0xffffffffU, id);
+        id = common::warp_reduce_min_s32(id);
         if (j == lane && best) { result = (KeyWord(best) << 32) | ~static_cast<unsigned>(id); }
 #pragma unroll
         for (int i = 0; i < items; ++i) {
@@ -1015,9 +1037,9 @@ markov_select_chunk_32(const MarkovArgs& a, const MarkovColCfg& ccfg, int b, int
     if (cap == 1) {
         KeyWord cutoff_key      = __shfl_sync(0xffffffffU, reg_cur, 0);
         const unsigned cut_ord  = static_cast<unsigned>(cutoff_key >> 32);
-        const unsigned best_ord = __reduce_max_sync(0xffffffffU, ord);
+        const unsigned best_ord = common::warp_reduce_max_u32(ord);
         if (best_ord >= cut_ord && best_ord != 0U) {
-            const int best_tok = __reduce_min_sync(0xffffffffU, ord == best_ord ? token : INT_MAX);
+            const int best_tok = common::warp_reduce_min_s32(ord == best_ord ? token : INT_MAX);
             const KeyWord cand = (KeyWord(best_ord) << 32) | ~static_cast<unsigned>(best_tok);
             if (cand > cutoff_key) {
                 if (lane == 0) { reg_cur = cand; }
@@ -1263,11 +1285,11 @@ markov_select_tile_64_reg(const MarkovArgs& a, const MarkovColCfg& ccfg, int b, 
     if (cap == 1) {
         KeyWord cutoff_key      = __shfl_sync(0xffffffffU, reg_cur, 0);
         const unsigned cut_ord  = static_cast<unsigned>(cutoff_key >> 32);
-        const unsigned best_ord = __reduce_max_sync(0xffffffffU, max(o0, o1));
+        const unsigned best_ord = common::warp_reduce_max_u32(max(o0, o1));
         if (best_ord >= cut_ord && best_ord != 0U) {
             const int my_tok =
                 (o0 == best_ord) ? token : ((o1 == best_ord) ? (token + 1) : INT_MAX);
-            const int best_tok = __reduce_min_sync(0xffffffffU, my_tok);
+            const int best_tok = common::warp_reduce_min_s32(my_tok);
             const KeyWord cand = (KeyWord(best_ord) << 32) | ~static_cast<unsigned>(best_tok);
             if (cand > cutoff_key) {
                 if (lane == 0) { reg_cur = cand; }
@@ -1755,10 +1777,10 @@ __device__ KeyWord markov_merge_warp(KeyWord* prefix, const KeyWord* list, int c
                 k = cursor < Cached ? prefix[0] : list[cursor];
         }
         const auto high       = static_cast<unsigned>(k >> 32);
-        const unsigned best_h = __reduce_max_sync(0xffffffffU, high);
+        const unsigned best_h = common::warp_reduce_max_u32(high);
         if (best_h == 0U) { break; }
         const auto low        = (high == best_h) ? static_cast<unsigned>(k) : 0U;
-        const unsigned best_l = __reduce_max_sync(0xffffffffU, low);
+        const unsigned best_l = common::warp_reduce_max_u32(low);
         const auto winner = __ffs(__ballot_sync(0xffffffffU, high == best_h && low == best_l)) - 1;
         const KeyWord key = (KeyWord(best_h) << 32) | best_l;
         if (lane == j) { result = key; }

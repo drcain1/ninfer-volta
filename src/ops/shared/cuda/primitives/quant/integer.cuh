@@ -55,6 +55,15 @@ struct Q4MmaDecodeAtom {
     // The values are unscaled: callers of this overload fold the group scale into the
     // accumulation, unlike decode_pair below.
     static __device__ __forceinline__ void decode_eight(unsigned word, unsigned (&out)[4]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned byte = (word >> (8 * i)) & 0xffu;
+            const int q0        = (static_cast<int>(byte & 0x0fu) ^ 0x08) - 0x08;
+            const int q1        = (static_cast<int>(byte >> 4) ^ 0x08) - 0x08;
+            out[i]              = pack_bf16x2(static_cast<float>(q0), static_cast<float>(q1));
+        }
+#else
         const unsigned kBias  = 0x43084308u; // bf16 136.0 in both halves
         const unsigned kMagic = 0x43004300u; // bf16 128.0 in both halves
         word ^= 0x88888888u;
@@ -72,6 +81,7 @@ struct Q4MmaDecodeAtom {
                         *reinterpret_cast<const __nv_bfloat162*>(&kBias));
             out[i] = *reinterpret_cast<const unsigned*>(&value);
         }
+#endif
     }
 
     static __device__ __forceinline__ __nv_bfloat162 decode_pair(const std::uint8_t* codes,

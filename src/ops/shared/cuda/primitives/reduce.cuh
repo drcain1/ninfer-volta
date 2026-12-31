@@ -41,6 +41,45 @@ __device__ __forceinline__ float warp_max(float x, unsigned mask = kFullWarpMask
     return x;
 }
 
+__device__ __forceinline__ unsigned warp_reduce_max_u32(unsigned x,
+                                                        unsigned mask = kFullWarpMask) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+    return __reduce_max_sync(mask, x);
+#else
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        const unsigned other = __shfl_xor_sync(mask, x, offset);
+        if (other > x) { x = other; }
+    }
+    return x;
+#endif
+}
+
+__device__ __forceinline__ int warp_reduce_min_s32(int x, unsigned mask = kFullWarpMask) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+    return __reduce_min_sync(mask, x);
+#else
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        const int other = __shfl_xor_sync(mask, x, offset);
+        if (other < x) { x = other; }
+    }
+    return x;
+#endif
+}
+
+__device__ __forceinline__ int warp_reduce_add_s32(int x, unsigned mask = kFullWarpMask) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
+    return __reduce_add_sync(mask, x);
+#else
+#pragma unroll
+    for (int offset = kWarpSize / 2; offset > 0; offset >>= 1) {
+        x += __shfl_xor_sync(mask, x, offset);
+    }
+    return x;
+#endif
+}
+
 template <int BlockSize>
 __device__ __forceinline__ float block_reduce_sum(float x, float* sums) {
     static_assert(BlockSize >= kWarpSize && BlockSize <= 1024);

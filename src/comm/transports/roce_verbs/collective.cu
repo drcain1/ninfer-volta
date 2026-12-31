@@ -77,6 +77,7 @@ template <class T>
 __device__ __forceinline__ uint4 combine_vec16(uint4 a, uint4 b, unsigned reduction) {
     uint4 out{};
     if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800)
         if (reduction == static_cast<unsigned>(Reduction::Sum)) {
             const auto* pa = reinterpret_cast<const __nv_bfloat162*>(&a);
             const auto* pb = reinterpret_cast<const __nv_bfloat162*>(&b);
@@ -85,6 +86,7 @@ __device__ __forceinline__ uint4 combine_vec16(uint4 a, uint4 b, unsigned reduct
             for (int i = 0; i < 4; ++i) { po[i] = __hadd2(pa[i], pb[i]); }
             return out;
         }
+#endif
     } else if constexpr (std::is_same_v<T, __half>) {
         if (reduction == static_cast<unsigned>(Reduction::Sum)) {
             const auto* pa = reinterpret_cast<const __half2*>(&a);

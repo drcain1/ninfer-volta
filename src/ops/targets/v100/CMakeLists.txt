@@ -1,0 +1,43 @@
+include("${PROJECT_SOURCE_DIR}/src/ops/cmake/NinferOpsTarget.cmake")
+include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/base/sources.cmake")
+
+ninfer_init_ops_target(
+  HW_PROFILE_SOURCE hw_profile.cpp
+  EXTRA_PRIVATE_LIBS ninfer_gpu_runtime)
+
+ninfer_add_ops_domain(
+  NAME base
+  NON_RDC_SOURCES ${NINFER_CUDA_BASE_NON_RDC_SOURCES})
+
+ninfer_add_ops_domain(
+  NAME linear
+  HOST_SOURCES linear/entry.cpp
+  EXTRA_PRIVATE_LIBS CUDA::cublas)
+
+ninfer_add_ops_domain(
+  NAME attention
+  NON_RDC_SOURCES "${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/attention/lse_merge.cu"
+  HOST_SOURCES attention/entry.cpp)
+
+ninfer_add_ops_domain(
+  NAME linear_attention
+  HOST_SOURCES linear_attention/entry.cpp)
+
+ninfer_add_ops_domain(
+  NAME moe
+  NON_RDC_SOURCES "${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/moe/ep_wire.cu"
+  HOST_SOURCES moe/entry.cpp)
+target_link_libraries(ninfer_ops_moe PUBLIC ninfer_ops_moe_cpu)
+
+ninfer_add_ops_domain(
+  NAME residual
+  HOST_SOURCES residual/entry.cpp
+  EXTRA_PRIVATE_LIBS CUDA::cublas)
+target_link_libraries(ninfer_ops_residual PRIVATE ninfer_ops_linear)
+
+# L1 Domain Boundary Guard: linear_attention MUST NEVER depend on linear.
+ninfer_assert_no_link_dependency(ninfer_ops_linear_attention ninfer_ops_linear)
+
+ninfer_finalize_ops_target(
+  DOMAINS ninfer_ops_base ninfer_ops_linear ninfer_ops_attention ninfer_ops_linear_attention ninfer_ops_moe ninfer_ops_residual
+  WEIGHT_PREPARER_SOURCE weight_preparer.cpp)

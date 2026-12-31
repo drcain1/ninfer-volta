@@ -91,9 +91,9 @@ __device__ void merge_gathered_16(const unsigned long long* keys, int steps, int
         for (int c = 0; c < kPathCands; ++c) {
             const auto k         = (list && cursor < kPathCands) ? list[cursor] : 0ULL;
             const auto high      = static_cast<unsigned int>(k >> 32);
-            const auto best_high = __reduce_max_sync(0xffffffffU, high);
+            const auto best_high = common::warp_reduce_max_u32(high);
             const auto low       = high == best_high ? static_cast<unsigned int>(k) : 0U;
-            const auto best_low  = __reduce_max_sync(0xffffffffU, low);
+            const auto best_low  = common::warp_reduce_max_u32(low);
             const auto best      = (static_cast<unsigned long long>(best_high) << 32) | best_low;
             if (!best) {
                 if (lane == 0) {
@@ -129,7 +129,7 @@ __device__ int path_draw_rank(float edge, float temperature, float u, float* q, 
     // Reduce the ordered bits in one warp instruction. Only the low half
     // of the warp contains candidates and participates in the distribution.
     const auto best =
-        __reduce_max_sync(0xffffffffU, ordered_score_bits(fmaxf(edge, -CUDART_INF_F)));
+        common::warp_reduce_max_u32(ordered_score_bits(fmaxf(edge, -CUDART_INF_F)));
     const float maximum = score_from_order_key(static_cast<std::uint64_t>(best) << 32);
     if (!isfinite(maximum)) {
         if (lane < kPathCands) { q[lane] = 0.0F; }

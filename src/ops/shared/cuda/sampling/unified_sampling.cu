@@ -187,8 +187,8 @@ __device__ Stats read_stats(const Summary& s) {
 }
 
 __device__ __forceinline__ Key max_key(Key key) {
-    const unsigned top = __reduce_max_sync(kFull, static_cast<unsigned>(key >> 32));
-    const unsigned low = __reduce_max_sync(kFull, (key >> 32) == top ? unsigned(key) : 0U);
+    const unsigned top = common::warp_reduce_max_u32(static_cast<unsigned>(key >> 32));
+    const unsigned low = common::warp_reduce_max_u32((key >> 32) == top ? unsigned(key) : 0U);
     return (Key(top) << 32) | low;
 }
 
@@ -203,7 +203,7 @@ __device__ Stats warp_stats(Stats s, bool unit, bool gumbel) {
     }
     s.draft = warp_max(s.draft);
     if (gumbel) { s.gumbel = max_key(s.gumbel); }
-    s.count = __reduce_add_sync(kFull, s.count);
+    s.count = common::warp_reduce_add_s32(s.count);
     return s;
 }
 
@@ -710,7 +710,12 @@ __device__ __forceinline__ void stream_part(Vocab a, const int* valid, const int
 }
 
 __host__ __device__ constexpr bool use_cluster(int parts) {
+#if defined(NINFER_TARGET_V100)
+    (void)parts;
+    return false;
+#else
     return parts == 2 || parts == 4 || parts == 8;
+#endif
 }
 
 template <class T, bool Packed>
@@ -723,6 +728,7 @@ __global__ void stream_tiles(Vocab a, const int* valid, const int* pos, const st
     stream_part<T, Packed>(a, valid, pos, nonce, purpose, parts,
                            clustered ? partial : output[blockIdx.x]);
     if (!clustered) return;
+#if !defined(NINFER_TARGET_V100)
     const auto cluster = cooperative_groups::this_cluster();
     cluster.sync();
     if (cluster.block_rank() == 0) {
@@ -762,6 +768,7 @@ __global__ void stream_tiles(Vocab a, const int* valid, const int* pos, const st
         }
     }
     cluster.sync();
+#endif
 }
 
 __device__ void merge_mass(float& hi, float& mass, float m, float s) {

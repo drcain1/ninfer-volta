@@ -49,9 +49,15 @@ void discard_capture(cudaStream_t stream) noexcept {
 cudaGraph_t active_capture(cudaStream_t stream) {
     cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
     cudaGraph_t graph              = nullptr;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
     check_graph(
         cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, nullptr, nullptr, nullptr),
         "cudaStreamGetCaptureInfo");
+#else
+    check_graph(
+        cudaStreamGetCaptureInfo(stream, &status, nullptr, &graph, nullptr, nullptr),
+        "cudaStreamGetCaptureInfo");
+#endif
     if (status != cudaStreamCaptureStatusActive) {
         throw std::logic_error("inline graph recording requires an active parent capture");
     }
@@ -85,6 +91,7 @@ bool cooperative_kernel(cudaGraphNode_t node) {
 
 std::vector<cudaGraphNode_t> dependent_nodes(cudaGraphNode_t node) {
     std::size_t count = 0;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
     check_graph(cudaGraphNodeGetDependentNodes(node, nullptr, nullptr, &count),
                 "cudaGraphNodeGetDependentNodes");
     std::vector<cudaGraphNode_t> nodes(count);
@@ -94,6 +101,15 @@ std::vector<cudaGraphNode_t> dependent_nodes(cudaGraphNode_t node) {
         check_graph(cudaGraphNodeGetDependentNodes(node, nodes.data(), edges.data(), &count),
                     "cudaGraphNodeGetDependentNodes");
     }
+#else
+    check_graph(cudaGraphNodeGetDependentNodes(node, nullptr, &count),
+                "cudaGraphNodeGetDependentNodes");
+    std::vector<cudaGraphNode_t> nodes(count);
+    if (count != 0) {
+        check_graph(cudaGraphNodeGetDependentNodes(node, nodes.data(), &count),
+                    "cudaGraphNodeGetDependentNodes");
+    }
+#endif
     return nodes;
 }
 
@@ -189,18 +205,30 @@ DecodeGraphChild DecodeGraphDefinition::append_to(cudaStream_t stream) const {
     cudaGraph_t parent                  = nullptr;
     const cudaGraphNode_t* dependencies = nullptr;
     std::size_t count                   = 0;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
     check_graph(
         cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent, &dependencies, nullptr, &count),
         "cudaStreamGetCaptureInfo");
+#else
+    check_graph(
+        cudaStreamGetCaptureInfo(stream, &status, nullptr, &parent, &dependencies, &count),
+        "cudaStreamGetCaptureInfo");
+#endif
     if (!ready() || status != cudaStreamCaptureStatusActive) {
         throw std::logic_error("appending a child requires a definition and active capture");
     }
     DecodeGraphChild child;
     check_graph(cudaGraphAddChildGraphNode(&child.node, parent, dependencies, count, graph_),
                 "cudaGraphAddChildGraphNode");
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 13000)
     check_graph(cudaStreamUpdateCaptureDependencies(stream, &child.node, nullptr, 1,
                                                     cudaStreamSetCaptureDependencies),
                 "cudaStreamUpdateCaptureDependencies");
+#else
+    check_graph(cudaStreamUpdateCaptureDependencies(stream, &child.node, 1,
+                                                    cudaStreamSetCaptureDependencies),
+                "cudaStreamUpdateCaptureDependencies");
+#endif
     return child;
 }
 

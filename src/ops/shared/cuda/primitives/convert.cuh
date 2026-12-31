@@ -51,8 +51,32 @@ static_assert(sizeof(Bf16x8Bits) == 16);
 static_assert(sizeof(Bf16x4Pack) == 8);
 static_assert(sizeof(Bf16x8Pack) == 16);
 
+__device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    auto to_bf16 = [](float v) -> std::uint32_t {
+        std::uint32_t u = __float_as_uint(v);
+        if ((u & 0x7fffffffU) > 0x7f800000U) { return 0x7fc0U; }
+        const std::uint32_t lsb = (u >> 16) & 1U;
+        u += 0x7fffU + lsb;
+        return u >> 16;
+    };
+    return to_bf16(lo) | (to_bf16(hi) << 16);
+#else
+    std::uint32_t out;
+    const std::uint32_t lo_bits = __float_as_uint(lo);
+    const std::uint32_t hi_bits = __float_as_uint(hi);
+    asm volatile("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(hi_bits), "r"(lo_bits));
+    return out;
+#endif
+}
+
 // Exact widening of the two signed bytes in the low 16 bits.
 __device__ __forceinline__ unsigned int8x2_to_bf16x2_bits(unsigned values) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    const float f0 = static_cast<float>(static_cast<std::int8_t>(values & 0xffu));
+    const float f1 = static_cast<float>(static_cast<std::int8_t>((values >> 8) & 0xffu));
+    return pack_bf16x2(f0, f1);
+#else
     union PairBits {
         __nv_bfloat162 pair;
         unsigned bits;
@@ -66,14 +90,7 @@ __device__ __forceinline__ unsigned int8x2_to_bf16x2_bits(unsigned values) {
     PairBits result;
     result.pair = __hsub2_rn(biased.pair, bias.pair);
     return result.bits;
-}
-
-__device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {
-    std::uint32_t out;
-    const std::uint32_t lo_bits = __float_as_uint(lo);
-    const std::uint32_t hi_bits = __float_as_uint(hi);
-    asm volatile("cvt.rn.bf16x2.f32 %0, %1, %2;\n" : "=r"(out) : "r"(hi_bits), "r"(lo_bits));
-    return out;
+#endif
 }
 
 // Exact BF16 expansion for consumers that need FP32 operand bits, including TF32 MMA.
@@ -89,10 +106,16 @@ __device__ __forceinline__ std::uint32_t pack_f16x2(float lo, float hi) {
 }
 
 __device__ __forceinline__ std::uint32_t bf16x2_bits_to_f16x2_bits(std::uint32_t bits) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    const __half2 converted =
+        __floats2half2_rn(__uint_as_float(bits << 16), __uint_as_float(bits & 0xffff0000U));
+    return load_vec<std::uint32_t>(&converted);
+#else
     const __nv_bfloat162 source = load_vec<__nv_bfloat162>(&bits);
     const __half2 converted =
         __halves2half2(__half(__low2bfloat16(source)), __half(__high2bfloat16(source)));
     return load_vec<std::uint32_t>(&converted);
+#endif
 }
 
 __device__ __forceinline__ int4 bf16x8_bits_to_f16x8_bits(int4 bits) {
@@ -174,6 +197,23 @@ __device__ __forceinline__ void store_state_float4(StateT* destination, float4 v
 template <class StateT>
 __device__ __forceinline__ float4 load_state_float4_l2_retained(const StateT* source) {
     static_assert(std::is_same_v<StateT, float> || std::is_same_v<StateT, __nv_bfloat16>);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800)
+    if constexpr (std::is_same_v<StateT, float>) {
+        float4 value;
+        asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(value.x), "=f"(value.y), "=f"(value.z), "=f"(value.w)
+                     : "l"(source));
+        return value;
+    } else {
+        uint2 packed;
+        asm volatile("ld.global.cg.v2.u32 {%0,%1}, [%2];"
+                     : "=r"(packed.x), "=r"(packed.y)
+                     : "l"(source));
+        const float2 low  = bf16x2_bits_to_float2(packed.x);
+        const float2 high = bf16x2_bits_to_float2(packed.y);
+        return make_float4(low.x, low.y, high.x, high.y);
+    }
+#else
     const auto policy = l2_retained_policy();
     if constexpr (std::is_same_v<StateT, float>) {
         float4 value;
@@ -190,6 +230,7 @@ __device__ __forceinline__ float4 load_state_float4_l2_retained(const StateT* so
         const float2 high = bf16x2_bits_to_float2(packed.y);
         return make_float4(low.x, low.y, high.x, high.y);
     }
+#endif
 }
 
 template <class StateT>

@@ -93,6 +93,7 @@ __device__ __forceinline__ void kvmat_resolve_task(
     }
 }
 
+#if !defined(NINFER_TARGET_V100)
 __device__ __forceinline__ void kvmat_cp_async_16_ca(void* smem_ptr, const void* gmem_ptr,
                                                      int src_bytes) {
     const unsigned addr = common::smem_addr(smem_ptr);
@@ -147,6 +148,7 @@ __device__ __forceinline__ void kvmat_mma_bf16(float& d0, float& d1, float& d2, 
                  : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#endif // !defined(NINFER_TARGET_V100)
 
 __device__ __forceinline__ void kvmat_store_v_scalar(const KvMatLayerDev& ly, std::uint64_t rec_off,
                                                      int pos, int head, int d, int head_dim,
@@ -402,6 +404,7 @@ __launch_bounds__(128) __global__ void context_kv_gemv_kernel(
     }
 }
 
+#if !defined(NINFER_TARGET_V100)
 // ============================================================================
 // Regime 2 & 3: Unified Pipelined Tensor Core MMA Projection (T >= 5)
 //   - Matrix A = Weight W [BM, BK], Matrix B = Activation X [BN, BK]
@@ -963,6 +966,7 @@ inline bool encode_bf16_tma_2d(CuTensorMapEncodeTiledFn fn, CUtensorMap* out, co
         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     return st == CUDA_SUCCESS;
 }
+#endif // !defined(NINFER_TARGET_V100)
 
 inline bool kvmat_tma_binary_supported(int dev, const void* kernel_fn) noexcept {
     // Verify once per device that the compiled binary targeting this GPU is SM90+
@@ -1104,6 +1108,7 @@ kvmat_publish_key(const KvMatLayerDev& ly, std::uint64_t rec_off, int pos, unsig
     }
 }
 
+#if !defined(NINFER_TARGET_V100)
 struct KeyTransform {
     int rotary_dim;
     float eps, log_theta, attn_scale;
@@ -1378,6 +1383,7 @@ __launch_bounds__(((BM / WM) * (BN / WN) + 1) * 32, MinBlocksPerSm) __global__
         }
     }
 }
+#endif // !defined(NINFER_TARGET_V100)
 
 // ============================================================================
 // PDL-Chained Post Kernel: Per-Head FP32 RMSNorm + RoPE -> Cyclic BF16 K
@@ -1539,6 +1545,12 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
     }
 
     // Keep short BF16 contexts on adjacent token tiles of each weight panel.
+#if defined(NINFER_TARGET_V100)
+    (void)scratch_bytes;
+    (void)contiguous;
+    (void)dev;
+    throw std::logic_error("context_kv_materialize: launch_fast_batch called with T > 4 on V100");
+#else
     const bool short_panels =
         sm_count <= 64 && total_tasks <= 128 && (h_dim & 255) == 0 && kv_rows >= 256;
 
@@ -1701,6 +1713,7 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
             go_mma.template operator()<32, 64, 64, 16, 32, kSt, 2>(1);
         }
     }
+#endif // defined(NINFER_TARGET_V100)
 }
 
 } // namespace ninfer::ops::kv_mat_detail
