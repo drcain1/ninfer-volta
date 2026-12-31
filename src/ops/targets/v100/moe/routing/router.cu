@@ -822,7 +822,12 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
             const std::int32_t mask_words = (spec.num_groups + 31) / 32;
             const std::size_t smem_1 =
                 static_cast<std::size_t>(mask_words) * sizeof(std::uint32_t);
-            if (tokens <= 16) {
+            constexpr std::size_t kMaxDefaultSmem = 48U * 1024U;
+            if (smem_1 > kMaxDefaultSmem) {
+                throw std::invalid_argument(
+                    "v100 router: GroupLimitedTopK num_groups exceeds shared memory mask limit");
+            }
+            if (tokens <= 16 || 4U * smem_1 > kMaxDefaultSmem) {
                 topk_select_warp_large_groups_kernel<1, Mixed>
                     <<<static_cast<unsigned>(tokens), 32, smem_1, stream>>>(
                         scratch_scores, bias, out_ids, out_weights, out_shared_gate, spec.experts,

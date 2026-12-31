@@ -265,53 +265,60 @@ TEST_CASE("v100 regression: Q8_G32_FP16 HMMA avoids FP16 scale*code overflow") {
     auto& dev                = v100_dev();
     const auto exec          = dev.compute_view();
     constexpr std::int32_t N = 2048;
-    constexpr std::int32_t K = 2048;
-
-    auto wb = make_test_weight(dev, QType::Q8_G32_FP16, N, K, 0x5501ULL, 0.25F);
-    const std::uint64_t shape[]{static_cast<std::uint64_t>(N), static_cast<std::uint64_t>(K)};
-    const auto geom = weight_geometry(QType::Q8_G32_FP16, QuantLayout::RowSplit, shape);
-    std::fill(wb.host_bytes.begin(), wb.host_bytes.end(), std::uint8_t{0});
-    const std::size_t groups = geom.padded_columns / 32U;
-    auto* codes              = reinterpret_cast<std::int8_t*>(wb.host_bytes.data());
-    auto* scales = reinterpret_cast<std::uint16_t*>(wb.host_bytes.data() + geom.scale_offset);
-    const std::uint16_t sc1024 = detail::float_to_fp16_bits_rn(1024.0F);
-    for (int r = 0; r < N; ++r) {
-        codes[static_cast<std::size_t>(r) * geom.padded_columns + 0] = 64;
-        scales[static_cast<std::size_t>(r) * groups + 0]             = sc1024;
-    }
-    h2d_sync(wb.dev_buf.data(), wb.host_bytes.data(), wb.host_bytes.size());
-    prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
-    dev.synchronize();
-    REQUIRE(wb.weight.prepared.storage_tag != 0U);
-
-    for (const std::int32_t T : {2, 17, 32}) {
-        CAPTURE(T);
-        std::vector<std::uint16_t> h_x(static_cast<std::size_t>(K) * T, 0U);
-        for (int t = 0; t < T; ++t) {
-            h_x[static_cast<std::size_t>(t) * K + 0] = float_to_bf16_bits_rn(1.0F);
+    // Exercise ordinary HMMA (K=2048), thin-M HMMA (T=17,32), AND Split-K HMMA (K=4096, T=2)
+    // with varying per-row large scales (512.0 and 1024.0) to verify shuffle lane mapping.
+    for (const std::int32_t K : {2048, 4096}) {
+        CAPTURE(K);
+        auto wb = make_test_weight(dev, QType::Q8_G32_FP16, N, K, 0x5501ULL + K, 0.25F);
+        const std::uint64_t shape[]{static_cast<std::uint64_t>(N), static_cast<std::uint64_t>(K)};
+        const auto geom = weight_geometry(QType::Q8_G32_FP16, QuantLayout::RowSplit, shape);
+        std::fill(wb.host_bytes.begin(), wb.host_bytes.end(), std::uint8_t{0});
+        const std::size_t groups   = geom.padded_columns / 32U;
+        auto* codes                = reinterpret_cast<std::int8_t*>(wb.host_bytes.data());
+        auto* scales               = reinterpret_cast<std::uint16_t*>(wb.host_bytes.data() + geom.scale_offset);
+        const std::uint16_t sc1024 = detail::float_to_fp16_bits_rn(1024.0F);
+        const std::uint16_t sc512  = detail::float_to_fp16_bits_rn(512.0F);
+        for (int r = 0; r < N; ++r) {
+            codes[static_cast<std::size_t>(r) * geom.padded_columns + 0] = 64;
+            scales[static_cast<std::size_t>(r) * groups + 0]             = (r & 1) ? sc512 : sc1024;
         }
-        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
-        DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(N) * T * 2U);
-        h2d_sync(d_x.data(), h_x.data(), h_x.size() * 2U);
-
-        Tensor t_x(d_x.span(), DType::BF16, {K, T});
-        Tensor t_out(d_out.span(), DType::BF16, {N, T});
-        const std::size_t ws_bytes = linear_workspace_capacity_bytes(
-            QType::Q8_G32_FP16, wb.weight.layout, N, K, ActivationPolicy::A16Only, T, T, false,
-            false);
-        DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
-        WorkspaceArena ws(d_ws.span());
-
-        linear(t_x, wb.weight, t_out, ActivationPolicy::A16Only, ws, exec, {});
+        h2d_sync(wb.dev_buf.data(), wb.host_bytes.data(), wb.host_bytes.size());
+        prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
         dev.synchronize();
+        REQUIRE(wb.weight.prepared.storage_tag != 0U);
 
-        std::vector<std::uint16_t> h_out(static_cast<std::size_t>(N) * T);
-        CUDA_CHECK(
-            cudaMemcpy(h_out.data(), d_out.data(), h_out.size() * 2U, cudaMemcpyDeviceToHost));
-        for (std::size_t i = 0; i < h_out.size(); ++i) {
-            const float v = bf16_bits_to_float(h_out[i]);
-            REQUIRE(std::isfinite(v));
-            REQUIRE(std::fabs(v - 65536.0F) <= 512.0F);
+        for (const std::int32_t T : {2, 17, 32}) {
+            CAPTURE(T);
+            std::vector<std::uint16_t> h_x(static_cast<std::size_t>(K) * T, 0U);
+            for (int t = 0; t < T; ++t) {
+                h_x[static_cast<std::size_t>(t) * K + 0] = float_to_bf16_bits_rn(1.0F);
+            }
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(N) * T * 2U);
+            h2d_sync(d_x.data(), h_x.data(), h_x.size() * 2U);
+
+            Tensor t_x(d_x.span(), DType::BF16, {K, T});
+            Tensor t_out(d_out.span(), DType::BF16, {N, T});
+            const std::size_t ws_bytes = linear_workspace_capacity_bytes(
+                QType::Q8_G32_FP16, wb.weight.layout, N, K, ActivationPolicy::A16Only, T, T, false,
+                false);
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 4U << 20));
+            WorkspaceArena ws(d_ws.span());
+
+            linear(t_x, wb.weight, t_out, ActivationPolicy::A16Only, ws, exec, {});
+            dev.synchronize();
+
+            std::vector<std::uint16_t> h_out(static_cast<std::size_t>(N) * T);
+            CUDA_CHECK(
+                cudaMemcpy(h_out.data(), d_out.data(), h_out.size() * 2U, cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < N; ++r) {
+                    const float v   = bf16_bits_to_float(h_out[static_cast<std::size_t>(t) * N + r]);
+                    const float exp = (r & 1) ? 32768.0F : 65536.0F;
+                    REQUIRE(std::isfinite(v));
+                    REQUIRE(std::fabs(v - exp) <= 512.0F);
+                }
+            }
         }
     }
 }
@@ -558,8 +565,9 @@ TEST_CASE("v100 regression: QSA Fp8G128 K preserves second group across >32 UE8M
         return res;
     };
 
-    // Test BOTH decode (Q=1) and union prefill (Q=16): gap=33 (sc0=152, sc1=119) MUST match gap=0 (sc0=119, sc1=119)!
-    for (const std::int32_t T : {1, 16}) {
+    // Test decode (T=1,16) AND union prefill (T=128 -> 16 tiles * 1 kv_head >= 16):
+    // gap=33 (sc0=152, sc1=119) MUST match gap=0 (sc0=119, sc1=119)!
+    for (const std::int32_t T : {1, 16, 128}) {
         CAPTURE(T);
         const auto ref_gap0  = run_with_sc0(119U, T);
         const auto got_gap33 = run_with_sc0(152U, T);

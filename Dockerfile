@@ -78,7 +78,7 @@ ARG NINFER_VERSION
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && NCCL_DEV_PKG="" \
-    && (dpkg -s libnccl-dev >/dev/null 2>&1 || NCCL_DEV_PKG="libnccl-dev") \
+    && { dpkg -s libnccl-dev >/dev/null 2>&1 || NCCL_DEV_PKG="libnccl-dev"; } \
     && apt-get install --yes --no-install-recommends \
         cmake \
         libavcodec-dev \
@@ -119,7 +119,7 @@ FROM ${CUDA_RUNTIME_IMAGE} AS runtime
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && NCCL_RT_PKG="" \
-    && (dpkg -s libnccl2 >/dev/null 2>&1 || NCCL_RT_PKG="libnccl2") \
+    && { dpkg -s libnccl2 >/dev/null 2>&1 || NCCL_RT_PKG="libnccl2"; } \
     && apt-get install --yes --no-install-recommends \
         ca-certificates \
         ibverbs-providers \

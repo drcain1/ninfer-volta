@@ -858,8 +858,9 @@ __launch_bounds__(128, 2) __global__
                 };
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int ci = ((i & 4) >> 1) | (i & 1);
-                    s[i]         = fmaf(s[i], k_inv_col[ci], s1[i] * k_inv1_col[ci]);
+                    const int ci    = ((i & 4) >> 1) | (i & 1);
+                    const float qsc = ((i & 2) ? q_scale_b : q_scale_a) * 256.0F;
+                    s[i]            = fmaf(s[i], qsc * k_inv_col[ci], s1[i] * (qsc * k_inv1_col[ci]));
                 }
             } else {
 #pragma unroll 4
@@ -918,11 +919,13 @@ __launch_bounds__(128, 2) __global__
                 const bool upper = (i & 2) != 0;
                 const bool rlive = (upper ? rb : ra) < G;
                 const bool keep  = rlive && (kcol < vcnt) && (k_inv_col[ci] >= 0.0F);
-                const float sc =
-                    (Codec == common::KvCodecKind::Fp8G128 || Codec == common::KvCodecKind::K8V4)
-                        ? ((upper ? q_scale_b : q_scale_a) * 256.0F)
-                        : ((upper ? q_scale_b : q_scale_a) * k_inv_col[ci]);
-                s[i]             = keep ? (s[i] * sc) : -CUDART_INF_F;
+                if constexpr (Codec == common::KvCodecKind::Fp8G128 ||
+                              Codec == common::KvCodecKind::K8V4) {
+                    s[i] = keep ? s[i] : -CUDART_INF_F;
+                } else {
+                    const float sc = (upper ? q_scale_b : q_scale_a) * k_inv_col[ci];
+                    s[i]           = keep ? (s[i] * sc) : -CUDART_INF_F;
+                }
                 if (upper) { bm_b = fmaxf(bm_b, s[i]); }
                 else { bm_a = fmaxf(bm_a, s[i]); }
             }
@@ -1696,8 +1699,9 @@ __launch_bounds__(128, 2) __global__
                 };
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int ci = ((i & 4) >> 1) | (i & 1);
-                    s[i]         = fmaf(s[i], k_inv_col[ci], s1[i] * k_inv1_col[ci]);
+                    const int ci    = ((i & 4) >> 1) | (i & 1);
+                    const float qsc = ((i & 2) ? q_scale_b : q_scale_a) * 256.0F;
+                    s[i]            = fmaf(s[i], qsc * k_inv_col[ci], s1[i] * (qsc * k_inv1_col[ci]));
                 }
             } else {
 #pragma unroll 4
@@ -1828,11 +1832,13 @@ __launch_bounds__(128, 2) __global__
                 const bool qlive = upper ? live_b : live_a;
                 const bool match = (qm_col[ci] & (upper ? bit_b : bit_a)) != 0U;
                 const bool keep  = qlive && match && (kcol < vcnt) && (k_inv_col[ci] >= 0.0F);
-                const float sc =
-                    (Codec == common::KvCodecKind::Fp8G128 || Codec == common::KvCodecKind::K8V4)
-                        ? ((upper ? q_scale_b : q_scale_a) * 256.0F)
-                        : ((upper ? q_scale_b : q_scale_a) * k_inv_col[ci]);
-                s[i]             = keep ? (s[i] * sc) : -CUDART_INF_F;
+                if constexpr (Codec == common::KvCodecKind::Fp8G128 ||
+                              Codec == common::KvCodecKind::K8V4) {
+                    s[i] = keep ? s[i] : -CUDART_INF_F;
+                } else {
+                    const float sc = (upper ? q_scale_b : q_scale_a) * k_inv_col[ci];
+                    s[i]           = keep ? (s[i] * sc) : -CUDART_INF_F;
+                }
                 if (upper) { bm_b = fmaxf(bm_b, s[i]); }
                 else { bm_a = fmaxf(bm_a, s[i]); }
             }
