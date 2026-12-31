@@ -291,31 +291,77 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         const bool per_assign = v100::moe::per_assignment_input(experts.calibration);
         const bool has_preq_a4 =
             (preq.kind == cuda_detail::kPktTagNvfp4RowMajor && preq.codes && preq.scales);
-        const bool use_a16 =
-            (x_bf16 != nullptr) &&
-            (force_a16 || (!per_assign && !has_preq_a4 && tokens == 1));
+        bool use_volta_w4a16 = v100::moe::can_use_volta_w4a16_nvfp4(x_bf16, preq, spec, experts);
 
         Nvfp4MoeScratch sc{};
-        if (use_a16 && tokens <= 8) {
-            sc.mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(A * I * sizeof(float)).data);
-        } else if (use_a16) {
-            sc.grp        = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
-            sc.mid_fp32   = reinterpret_cast<float*>(ws.alloc_bytes(A * I * sizeof(float)).data);
-            sc.routed_sum = reinterpret_cast<float*>(ws.alloc_bytes(T * H * sizeof(float)).data);
+        if (use_volta_w4a16 && tokens == 1 && H == 2048U && I == 512U && spec.top_k == 8) {
+            sc.use_volta_w4a16 = true;
+            sc.mid_fp32        = reinterpret_cast<float*>(ws.alloc_bytes(A * I * sizeof(float)).data);
+        } else if (use_volta_w4a16 && tokens > 1) {
+            const std::size_t max_jobs = (A / 8U) + static_cast<std::size_t>(spec.experts) + 32U;
+            const std::size_t grp_est =
+                common::moe_align_up((static_cast<std::size_t>(spec.experts) + 1U) * 4U, 256U) * 3U +
+                common::moe_align_up(A * 4U, 256U) * 3U +
+                common::moe_align_up(max_jobs * 4U, 256U) * 3U + 256U;
+            const bool want_det = (tokens <= 16);
+            const std::size_t w4a16_est =
+                grp_est + common::moe_align_up(T * H * sizeof(std::uint16_t), 256U) +
+                common::moe_align_up(T * sizeof(float), 256U) +
+                common::moe_align_up(T * sizeof(std::uint8_t), 256U) +
+                common::moe_align_up(A * I * sizeof(std::uint16_t), 256U) +
+                common::moe_align_up(A * sizeof(unsigned), 256U) + 256U +
+                common::moe_align_up((want_det ? A : T) * H * sizeof(float), 256U);
+            if (ws.remaining_bytes() >= w4a16_est) {
+                sc.use_volta_w4a16 = true;
+                sc.grp             = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+                sc.x_fp16          = reinterpret_cast<std::uint16_t*>(
+                    ws.alloc_bytes(T * H * sizeof(std::uint16_t)).data);
+                sc.x_scale    = reinterpret_cast<float*>(ws.alloc_bytes(T * sizeof(float)).data);
+                sc.x_fallback = reinterpret_cast<std::uint8_t*>(
+                    ws.alloc_bytes(T * sizeof(std::uint8_t)).data);
+                sc.product_fp16 = reinterpret_cast<std::uint16_t*>(
+                    ws.alloc_bytes(A * I * sizeof(std::uint16_t)).data);
+                sc.prod_max = reinterpret_cast<unsigned*>(ws.alloc_bytes(A * sizeof(unsigned)).data);
+                sc.any_fb   = reinterpret_cast<unsigned*>(ws.alloc_bytes(sizeof(unsigned)).data);
+                if (want_det) {
+                    sc.det_contrib =
+                        reinterpret_cast<float*>(ws.alloc_bytes(A * H * sizeof(float)).data);
+                } else {
+                    sc.routed_sum =
+                        reinterpret_cast<float*>(ws.alloc_bytes(T * H * sizeof(float)).data);
+                }
+            } else {
+                use_volta_w4a16 = false;
+            }
         } else {
-            sc.grp        = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
-            sc.routed_sum = reinterpret_cast<float*>(ws.alloc_bytes(T * H * sizeof(float)).data);
-            sc.mid_codes  = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (I >> 1)).data);
-            sc.mid_scales = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (I >> 4)).data);
-            if (per_assign) {
-                sc.gathered_codes =
-                    reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
-                sc.gathered_scales =
-                    reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 4)).data);
-            } else if (!has_preq_a4) {
-                sc.in_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * (H >> 1)).data);
-                sc.in_scales =
-                    reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * (H >> 4)).data);
+            use_volta_w4a16 = false;
+        }
+
+        if (!use_volta_w4a16) {
+            const bool use_a16 =
+                (x_bf16 != nullptr) &&
+                (force_a16 || (!per_assign && !has_preq_a4 && tokens == 1));
+            if (use_a16 && tokens <= 8) {
+                sc.mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(A * I * sizeof(float)).data);
+            } else if (use_a16) {
+                sc.grp        = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+                sc.mid_fp32   = reinterpret_cast<float*>(ws.alloc_bytes(A * I * sizeof(float)).data);
+                sc.routed_sum = reinterpret_cast<float*>(ws.alloc_bytes(T * H * sizeof(float)).data);
+            } else {
+                sc.grp        = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+                sc.routed_sum = reinterpret_cast<float*>(ws.alloc_bytes(T * H * sizeof(float)).data);
+                sc.mid_codes  = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (I >> 1)).data);
+                sc.mid_scales = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (I >> 4)).data);
+                if (per_assign) {
+                    sc.gathered_codes =
+                        reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 1)).data);
+                    sc.gathered_scales =
+                        reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(A * (H >> 4)).data);
+                } else if (!has_preq_a4) {
+                    sc.in_codes = reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * (H >> 1)).data);
+                    sc.in_scales =
+                        reinterpret_cast<std::uint8_t*>(ws.alloc_bytes(T * (H >> 4)).data);
+                }
             }
         }
         v100::moe::launch_nvfp4_routed_moe(

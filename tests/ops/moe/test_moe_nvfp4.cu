@@ -572,9 +572,23 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
     const auto ma = compare_f64_vs_bf16(ref_d, h_act);
     const auto mp = compare_f64_vs_bf16(ref_d, h_pkt);
     CHECK(ma.nonfinite == 0);
-    CHECK(ma.rel_l2 < 1e-4);
     CHECK(mp.nonfinite == 0);
-    CHECK(mp.rel_l2 < 1e-4);
+    if (common::target_capabilities().has_native_fp4_a4) {
+        CHECK(ma.rel_l2 < 1e-4);
+        CHECK(mp.rel_l2 < 1e-4);
+    } else {
+        CHECK(ma.cosine > 0.980);
+        CHECK(ma.rel_l2 < 0.20);
+        CHECK(mp.cosine > 0.980);
+        CHECK(mp.rel_l2 < 0.20);
+        std::vector<double> act_d(h_act.size());
+        for (std::size_t i = 0; i < h_act.size(); ++i) {
+            act_d[i] = static_cast<double>(bf16_bits_to_float(h_act[i]));
+        }
+        const auto map = compare_f64_vs_bf16(act_d, h_pkt);
+        CHECK(map.nonfinite == 0);
+        CHECK(map.rel_l2 < 1e-4);
+    }
 
     {
         DeviceBuffer table(ctx.device_id(), E * sizeof(float));
@@ -640,7 +654,19 @@ TEST_CASE("NVFP4 MoE direct ActivationPacket and MoeTokenPacket consumption") {
         CUDA_CHECK(cudaMemcpy(h_pc.data(), d_pkt_cal.data(), d_pkt_cal.size(), cudaMemcpyDeviceToHost));
         const auto mp_cal = compare_f64_vs_bf16(ref_d, h_pc);
         CHECK(mp_cal.nonfinite == 0);
-        CHECK(mp_cal.rel_l2 < 1e-4);
+        if (common::target_capabilities().has_native_fp4_a4) {
+            CHECK(mp_cal.rel_l2 < 1e-4);
+        } else {
+            CHECK(mp_cal.cosine > 0.980);
+            CHECK(mp_cal.rel_l2 < 0.20);
+            std::vector<double> pkt_d(h_pkt.size());
+            for (std::size_t i = 0; i < h_pkt.size(); ++i) {
+                pkt_d[i] = static_cast<double>(bf16_bits_to_float(h_pkt[i]));
+            }
+            const auto mpc = compare_f64_vs_bf16(pkt_d, h_pc);
+            CHECK(mpc.nonfinite == 0);
+            CHECK(mpc.rel_l2 < 1e-4);
+        }
 
         // (b) With BF16 SharedExpert + non-unit calibration + EXACT workspace (tests simultaneous BF16+A4 staging).
         routed_moe(t_x, mspec, cal_experts, routes, ExpertSubset{}, sh_term, MoeEpilogue::Write,

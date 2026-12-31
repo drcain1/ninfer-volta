@@ -104,6 +104,7 @@ inline constexpr common::TargetCapabilities kV100Capabilities{
     .has_sparse_attention  = true,
     .has_qsa_attention     = true,
     .has_hc_ple            = true,
+    .has_native_fp4_a4     = false,
 };
 
 } // namespace ninfer::ops::target_hw

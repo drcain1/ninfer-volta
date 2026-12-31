@@ -988,6 +988,13 @@ void launch_nvfp4_routed_moe(const __nv_bfloat16* x_bf16, const PreQuantizedInpu
                              const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
                              bool force_a16, const Nvfp4MoeScratch& sc, cudaEvent_t shared_ready,
                              cudaStream_t stream) {
+    if (sc.use_volta_w4a16) {
+        launch_v100_nvfp4_w4a16(x_bf16, tokens, spec, experts, route_ids, route_weights, subset,
+                                validity, hit_counter, shared_out, shared_coeff, residual, out,
+                                out_dtype, epilogue, sc, shared_ready, stream);
+        return;
+    }
+
     const std::int32_t H   = spec.ffn.hidden;
     const std::int32_t I   = spec.ffn.intermediate;
     const bool is_mul_gu   = (spec.ffn.gate_up_qtype == QType::NVFP4_MUL);

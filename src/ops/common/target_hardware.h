@@ -121,6 +121,7 @@ struct TargetCapabilities {
     bool has_sparse_attention  = false;
     bool has_qsa_attention     = false;
     bool has_hc_ple            = false;
+    bool has_native_fp4_a4     = true;
 
     [[nodiscard]] bool supports_linear(QType qtype, QuantLayout layout) const noexcept {
         for (const auto& f : linear_formats) {
