@@ -550,8 +550,38 @@ __device__ __forceinline__ float dot_weight_row(const __nv_bfloat16* __restrict_
             }
         }
     } else if constexpr (QT == QType::FP8_E4M3FN_ROW_BF16) {
+        const float sc = __bfloat162float(static_cast<const __nv_bfloat16*>(scales)[row]);
+#if defined(NINFER_TARGET_V100)
+        if (padded_h < 0 && (h & 15) == 0) {
+            const int groups16 = h >> 4;
+            const int r32      = row & 31;
+            const int qpn_lane = ((r32 >> 3) << 2) | (r32 & 3) | ((r32 & 4) << 2);
+            const auto* tile_u4 =
+                reinterpret_cast<const uint4*>(qdata) +
+                static_cast<std::int64_t>(row >> 5) * groups16 * 32 + qpn_lane;
+            const auto* xv = reinterpret_cast<const uint4*>(x_col);
+            for (int g = lane; g < groups16; g += 32) {
+                const uint4 q16    = tile_u4[static_cast<std::int64_t>(g) * 32];
+                const uint4 a0     = xv[g * 2];
+                const uint4 a1     = xv[g * 2 + 1];
+                const unsigned qw[4]{q16.x, q16.y, q16.z, q16.w};
+                const unsigned aw[8]{a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 fa0 = common::bf16x2_bits_to_float2(aw[i * 2]);
+                    const float2 fa1 = common::bf16x2_bits_to_float2(aw[i * 2 + 1]);
+                    const float2 fw0 = common::bf16x2_bits_to_float2(
+                        kv_decode_e4m3x2_to_bf16x2(static_cast<std::uint16_t>(qw[i] & 0xFFFFU)));
+                    const float2 fw1 = common::bf16x2_bits_to_float2(
+                        kv_decode_e4m3x2_to_bf16x2(static_cast<std::uint16_t>(qw[i] >> 16)));
+                    acc = fmaf(fa0.x, fw0.x, fmaf(fa0.y, fw0.y, acc));
+                    acc = fmaf(fa1.x, fw1.x, fmaf(fa1.y, fw1.y, acc));
+                }
+            }
+            return common::warp_reduce_sum(acc * sc);
+        }
+#endif
         const auto* c_row = static_cast<const std::uint8_t*>(qdata) + static_cast<std::int64_t>(row) * h;
-        const float sc    = __bfloat162float(static_cast<const __nv_bfloat16*>(scales)[row]);
         if ((h & 7) == 0) {
             const int vecs = h >> 3;
             const auto* xv = reinterpret_cast<const uint4*>(x_col);
@@ -1692,7 +1722,15 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
             ly0.key_weight.padded_shape[1] > 0 ? ly0.key_weight.padded_shape[1] : spec.hidden_size;
         const int wv0_ph = ly0.value_weight.padded_shape[1] > 0 ? ly0.value_weight.padded_shape[1]
                                                                 : spec.hidden_size;
-        const bool ly0_fast = fast_geom_ok && ((wk0_ph & 15) == 0) && ((wv0_ph & 15) == 0);
+        const bool ly0_qpn =
+#if defined(NINFER_TARGET_V100)
+            (ly0.key_weight.prepared.storage_tag != 0U ||
+             ly0.value_weight.prepared.storage_tag != 0U);
+#else
+            false;
+#endif
+        const bool ly0_fast =
+            fast_geom_ok && !ly0_qpn && ((wk0_ph & 15) == 0) && ((wv0_ph & 15) == 0);
 
         if (ly0_fast) {
             const std::size_t max_l_by_ws = std::max<std::size_t>(1, avail_ws / one_layer_k_bytes);
@@ -1710,6 +1748,8 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                                       : spec.hidden_size;
                 if (ly.key_weight.qtype != qt ||
                     (ly.key_norm_weight.dtype == DType::FP32) != fp32_nw ||
+                    ly.key_weight.prepared.storage_tag != 0U ||
+                    ly.value_weight.prepared.storage_tag != 0U ||
                     (wk_ph & 15) != 0 || (wv_ph & 15) != 0) {
                     break;
                 }
@@ -1770,11 +1810,22 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
 
         // Zero-workspace or odd-geometry fallback: existing self-contained SMEM kernels.
         const auto& ly          = layers[idx++];
-        const int wk_ph         = ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1]
-                                                                    : spec.hidden_size;
-        const int wv_ph         = ly.value_weight.padded_shape[1] > 0
-                                      ? ly.value_weight.padded_shape[1]
-                                      : spec.hidden_size;
+        const int wk_ph =
+#if defined(NINFER_TARGET_V100)
+            (ly.key_weight.prepared.storage_tag == 0x56313030U)
+                ? -1
+                : (ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1]
+                                                     : spec.hidden_size);
+        const int wv_ph =
+            (ly.value_weight.prepared.storage_tag == 0x56313030U)
+                ? -1
+                : (ly.value_weight.padded_shape[1] > 0 ? ly.value_weight.padded_shape[1]
+                                                       : spec.hidden_size);
+#else
+            ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1] : spec.hidden_size;
+        const int wv_ph =
+            ly.value_weight.padded_shape[1] > 0 ? ly.value_weight.padded_shape[1] : spec.hidden_size;
+#endif
         const std::size_t k_off = ly.k_field.offset_bytes +
                                   static_cast<std::size_t>(ly.layer_idx) *
                                       ly.k_field.layer_stride_bytes;

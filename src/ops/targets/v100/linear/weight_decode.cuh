@@ -9,6 +9,7 @@
 #include "shared/cuda/primitives/quant/integer.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "targets/v100/primitives/volta_hmma.cuh"
+#include "targets/v100/primitives/volta_qpn_meta.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -18,14 +19,15 @@
 namespace ninfer::ops::v100 {
 
 struct WeightDevView {
-    QType qtype           = QType::BF16;
-    const void* qdata     = nullptr;
-    const void* qhigh     = nullptr;
-    const void* scales    = nullptr;
-    std::int32_t n        = 0;
-    std::int32_t k        = 0;
-    std::int32_t padded_k = 0;
-    float weight_scale    = 1.0F;
+    QType qtype                = QType::BF16;
+    const void* qdata          = nullptr;
+    const void* qhigh          = nullptr;
+    const void* scales         = nullptr;
+    std::int32_t n             = 0;
+    std::int32_t k             = 0;
+    std::int32_t padded_k      = 0;
+    float weight_scale         = 1.0F;
+    std::uint32_t storage_tag  = 0U;
 };
 
 inline WeightDevView make_weight_dev_view(const Weight& w) noexcept {
@@ -38,6 +40,7 @@ inline WeightDevView make_weight_dev_view(const Weight& w) noexcept {
     v.k            = w.k;
     v.padded_k     = w.padded_shape[1] > 0 ? w.padded_shape[1] : w.k;
     v.weight_scale = w.weight_scale;
+    v.storage_tag  = w.prepared.storage_tag;
     return v;
 }
 
@@ -63,6 +66,15 @@ __device__ __forceinline__ float decode_weight_elem_f32(const WeightDevView& w, 
         const int groups = pad_k >> 6;
         const int g      = col >> 6;
         const int j      = col & 63;
+        if (w.storage_tag == kV100VoltaQpnTag) {
+            const float sc = __half2float(
+                static_cast<const __half*>(w.scales)[volta_qpn_q4_scale_index(row, g, groups)]);
+            const std::uint8_t byte = static_cast<const std::uint8_t*>(
+                w.qdata)[volta_qpn_q4_code_byte_offset(row, col, groups)];
+            const unsigned nib = (j & 1) ? (byte >> 4) : (byte & 0x0fu);
+            const int q        = static_cast<int>(nib ^ 0x08u) - 8;
+            return static_cast<float>(q) * sc;
+        }
         const std::int64_t gi = static_cast<std::int64_t>(row) * groups + g;
         const float sc = __half2float(static_cast<const __half*>(w.scales)[gi]);
         const std::uint8_t byte = static_cast<const std::uint8_t*>(w.qdata)[gi * 32 + (j >> 1)];
@@ -99,8 +111,10 @@ __device__ __forceinline__ float decode_weight_elem_f32(const WeightDevView& w, 
         return static_cast<float>(q) * sc;
     }
     case QType::FP8_E4M3FN_ROW_BF16: {
-        const std::uint8_t code =
-            static_cast<const std::uint8_t*>(w.qdata)[static_cast<std::int64_t>(row) * k + col];
+        const std::int64_t off = (w.storage_tag == kV100VoltaQpnTag)
+                                     ? volta_qpn_fp8_code_offset(row, col, k)
+                                     : (static_cast<std::int64_t>(row) * k + col);
+        const std::uint8_t code = static_cast<const std::uint8_t*>(w.qdata)[off];
         const float sc = __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
         return decode_e4m3_f32(code) * sc;
     }

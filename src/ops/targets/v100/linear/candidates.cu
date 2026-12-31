@@ -204,7 +204,7 @@ __global__ __launch_bounds__(256) void v100_candidates_fused_kernel(
 
             if constexpr (FastMode == 3) {
                 // Q4_G64_FP16
-                if (full_tile) {
+                if (full_tile && w.storage_tag == 0U) {
                     const int ng = w.padded_k >> 6;
                     const auto* qrow =
                         static_cast<const std::uint8_t*>(w.qdata) +
@@ -285,13 +285,25 @@ __global__ __launch_bounds__(256) void v100_candidates_fused_kernel(
             } else if constexpr (FastMode == 2) {
                 // FP8_E4M3FN_ROW_BF16
                 const auto* qdata = static_cast<const std::uint8_t*>(w.qdata);
-                const std::int64_t row_off = static_cast<std::int64_t>(row) * k + k0;
+                if (w.storage_tag == kV100VoltaQpnTag) {
 #pragma unroll 1
-                for (int c = lane; c < k_len; c += 32) {
-                    const float wv = decode_e4m3_f32(qdata[row_off + c]);
+                    for (int c = lane; c < k_len; c += 32) {
+                        const float wv =
+                            decode_e4m3_f32(qdata[volta_qpn_fp8_code_offset(row, k0 + c, k)]);
 #pragma unroll
-                    for (int t = 0; t < TT; ++t) {
-                        if (t < col_count) { acc[t] = fmaf(wv, s_x[t][c], acc[t]); }
+                        for (int t = 0; t < TT; ++t) {
+                            if (t < col_count) { acc[t] = fmaf(wv, s_x[t][c], acc[t]); }
+                        }
+                    }
+                } else {
+                    const std::int64_t row_off = static_cast<std::int64_t>(row) * k + k0;
+#pragma unroll 1
+                    for (int c = lane; c < k_len; c += 32) {
+                        const float wv = decode_e4m3_f32(qdata[row_off + c]);
+#pragma unroll
+                        for (int t = 0; t < TT; ++t) {
+                            if (t < col_count) { acc[t] = fmaf(wv, s_x[t][c], acc[t]); }
+                        }
                     }
                 }
             } else if constexpr (FastMode == 1) {
@@ -640,10 +652,17 @@ __global__ __launch_bounds__(128) void cand_stage_w_fp16_kernel(
             shift_out[lr] = -8;
             fb_out[lr]    = 0u;
         }
-        const auto* src = static_cast<const std::uint8_t*>(w.qdata) +
-                          static_cast<std::int64_t>(row) * w.k;
-        for (int i = tid; i < w.k; i += 128) {
-            dst_row[i] = __float2half_rn(decode_e4m3_f32(src[i]) * (1.0f / 256.0f));
+        const auto* base = static_cast<const std::uint8_t*>(w.qdata);
+        if (w.storage_tag == kV100VoltaQpnTag) {
+            for (int i = tid; i < w.k; i += 128) {
+                dst_row[i] = __float2half_rn(
+                    decode_e4m3_f32(base[volta_qpn_fp8_code_offset(row, i, w.k)]) * (1.0f / 256.0f));
+            }
+        } else {
+            const auto* src = base + static_cast<std::int64_t>(row) * w.k;
+            for (int i = tid; i < w.k; i += 128) {
+                dst_row[i] = __float2half_rn(decode_e4m3_f32(src[i]) * (1.0f / 256.0f));
+            }
         }
         for (int i = w.k + tid; i < k_pad; i += 128) { dst_row[i] = __ushort_as_half(0); }
         return;
@@ -899,6 +918,719 @@ __global__ __launch_bounds__(256) void v100_candidates_from_bf16_logits_kernel(
     }
 }
 
+// ============================================================================
+// Wave 3 Volta HMMA.884 + VoltaQpn High-Throughput Candidates Top1/TopK (k<=32)
+// Each CTA (4 warps = 128 threads) processes 4 x 32 = 128 rows (matching
+// kCandFusedBlockRows) and merges warp-sorted descending keys across tiles.
+// ============================================================================
+__device__ __forceinline__ std::uint64_t cand_merge_top32(std::uint64_t best_desc,
+                                                          std::uint64_t cand_desc, int eff_k,
+                                                          int lane) noexcept {
+    const std::uint64_t tau = __shfl_sync(0xffffffffu, best_desc, (eff_k - 1) & 31);
+    if (!__any_sync(0xffffffffu, cand_desc > tau)) { return best_desc; }
+    const std::uint64_t cand_asc = __shfl_sync(0xffffffffu, cand_desc, 31 - lane);
+    const std::uint64_t hi_bit   = (best_desc > cand_asc) ? best_desc : cand_asc;
+    return warp_bitonic_merge_32<false>(hi_bit, lane);
+}
+
+// T == 1 Coalesced VoltaQpn Q4_G64_FP16 Top1/TopK (128 rows/CTA, 512B loads, 0-F2F FP32 dot).
+template <bool Prepacked>
+__global__ __launch_bounds__(128, 6) void v100_q4_volta_qpn_topk_t1_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const std::uint16_t* __restrict__ scales, CandParams cp,
+    std::int64_t* __restrict__ out_or_partials, int rows, int k, int padded_groups) {
+    constexpr int kSplitK   = 4;
+    constexpr int kRowTiles = 4;
+    __shared__ float cs[kSplitK][32];
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int r_in32 = volta_qpn_row_from_lane(lane);
+    const int k_grp  = k >> 6;
+    const int base_g = k_grp >> 2;
+    const int rem_g  = k_grp & 3;
+    const int g0     = warp * base_g + (warp < rem_g ? warp : rem_g);
+    const int gend   = g0 + base_g + (warp < rem_g ? 1 : 0);
+
+    std::uint64_t best_hi = 0ULL;
+
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+        const int tile_idx = static_cast<int>(blockIdx.x) * kRowTiles + rt;
+        const int row0     = tile_idx * 32;
+        if (row0 >= rows) { break; }
+        const int wrow  = row0 + r_in32;
+        const bool good = (wrow < rows);
+
+        const auto* codes_pre = reinterpret_cast<const uint4*>(codes) +
+                                static_cast<std::int64_t>(tile_idx) * padded_groups * 64 + lane;
+        const std::uint16_t* scales_pre =
+            scales + static_cast<std::int64_t>(tile_idx) * padded_groups * 32 + lane;
+        const auto* c_row = codes + static_cast<std::int64_t>(good ? wrow : 0) * padded_groups * 32;
+        const auto* s_row = scales + static_cast<std::int64_t>(good ? wrow : 0) * padded_groups;
+
+        float acc = 0.0f;
+        for (int g = g0; g < gend; ++g) {
+            uint4 c0{}, c1{};
+            std::uint16_t sc_b = 0u;
+            if constexpr (Prepacked) {
+                c0   = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64);
+                c1   = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64 + 32);
+                sc_b = good ? __ldcs(scales_pre + static_cast<std::int64_t>(g) * 32) : 0u;
+            } else if (good) {
+                const auto* cp_g =
+                    reinterpret_cast<const uint4*>(c_row + static_cast<std::int64_t>(g) * 32);
+                c0   = __ldcs(cp_g);
+                c1   = __ldcs(cp_g + 1);
+                sc_b = __ldg(&s_row[g]);
+            }
+            const unsigned ws[8]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+            const auto* xp = reinterpret_cast<const uint4*>(x + g * 64);
+            float gsum     = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint4 xv    = __ldg(xp + j);
+                const float2 f0   = common::bf16x2_bits_to_float2(xv.x);
+                const float2 f1   = common::bf16x2_bits_to_float2(xv.y);
+                const float2 f2   = common::bf16x2_bits_to_float2(xv.z);
+                const float2 f3   = common::bf16x2_bits_to_float2(xv.w);
+                const unsigned p4 = ws[j] ^ 0x88888888u;
+                gsum = fmaf(q4_nibble_f32(p4 << 19), f0.x, gsum);
+                gsum = fmaf(q4_nibble_f32(p4 << 15), f0.y, gsum);
+                gsum = fmaf(q4_nibble_f32(p4 << 11), f1.x, gsum);
+                gsum = fmaf(q4_nibble_f32(p4 << 7), f1.y, gsum);
+                gsum = fmaf(q4_nibble_f32(p4 << 3), f2.x, gsum);
+                gsum = fmaf(q4_nibble_f32(p4 >> 1), f2.y, gsum);
+                gsum = fmaf(q4_nibble_f32(p4 >> 5), f3.x, gsum);
+                gsum = fmaf(q4_nibble_f32(p4 >> 9), f3.y, gsum);
+            }
+            acc = fmaf(gsum, __half2float(__ushort_as_half(sc_b)), acc);
+        }
+        cs[warp][r_in32] = acc;
+        __syncthreads();
+
+        if (warp == 0) {
+            const int row = row0 + lane;
+            const int gid = (row < cp.rows) ? cp.gid(row) : INT_MAX;
+            std::uint64_t key = 0ULL;
+            if (gid != INT_MAX) {
+                const float sc =
+                    cp.add_bias(row, cs[0][lane] + cs[1][lane] + cs[2][lane] + cs[3][lane]);
+                key = common::score_id_order_key(sc, gid);
+            }
+            if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+                const std::uint64_t mx = warp_reduce_max_u64(key);
+                if (mx > best_hi) { best_hi = mx; }
+            } else {
+                const std::uint64_t sorted = warp_bitonic_sort_32<false>(key, lane);
+                best_hi = (rt == 0) ? sorted : cand_merge_top32(best_hi, sorted, cp.eff_k, lane);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp == 0) {
+        const bool direct = (cp.groups == 1);
+        if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+            if (lane == 0) {
+                out_or_partials[direct ? 0 : static_cast<std::int64_t>(blockIdx.x)] =
+                    static_cast<std::int64_t>(best_hi);
+            }
+        } else if (lane < cp.eff_k) {
+            const std::int64_t base =
+                direct ? 0 : (static_cast<std::int64_t>(blockIdx.x) * cp.eff_k);
+            out_or_partials[base + lane] = static_cast<std::int64_t>(best_hi);
+        }
+    }
+}
+
+// T == 1 Coalesced VoltaQpn FP8_E4M3FN_ROW_BF16 Top1/TopK (128 rows/CTA, 512B loads, FP32 dot).
+template <bool Prepacked>
+__global__ __launch_bounds__(128, 6) void v100_fp8_volta_qpn_topk_t1_kernel(
+    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const __nv_bfloat16* __restrict__ scales, CandParams cp,
+    std::int64_t* __restrict__ out_or_partials, int rows, int k) {
+    constexpr int kSplitK   = 4;
+    constexpr int kRowTiles = 4;
+    __shared__ float cs[kSplitK][32];
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int warp   = tid >> 5;
+    const int lane   = tid & 31;
+    const int r_in32 = volta_qpn_row_from_lane(lane);
+    const int groups = k >> 4;
+    const int base_g = groups >> 2;
+    const int rem_g  = groups & 3;
+    const int g0     = warp * base_g + (warp < rem_g ? warp : rem_g);
+    const int gend   = g0 + base_g + (warp < rem_g ? 1 : 0);
+    const auto* x_u4 = reinterpret_cast<const uint4*>(x);
+
+    std::uint64_t best_hi = 0ULL;
+
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+        const int tile_idx = static_cast<int>(blockIdx.x) * kRowTiles + rt;
+        const int row0     = tile_idx * 32;
+        if (row0 >= rows) { break; }
+        const int wrow  = row0 + r_in32;
+        const bool good = (wrow < rows);
+
+        float acc           = 0.0f;
+        unsigned weight_nan = 0u;
+        auto accum_g        = [&](int g, uint4 cw) {
+            half2 b[8];
+            decode_fp8_quad_scaled(cw.x, b[0], b[1]);
+            decode_fp8_quad_scaled(cw.y, b[2], b[3]);
+            decode_fp8_quad_scaled(cw.z, b[4], b[5]);
+            decode_fp8_quad_scaled(cw.w, b[6], b[7]);
+            weight_nan |= ((cw.x & 0x7f7f7f7fu) + 0x01010101u) |
+                          ((cw.y & 0x7f7f7f7fu) + 0x01010101u) |
+                          ((cw.z & 0x7f7f7f7fu) + 0x01010101u) |
+                          ((cw.w & 0x7f7f7f7fu) + 0x01010101u);
+            const uint4 x0 = __ldg(x_u4 + g * 2);
+            const uint4 x1 = __ldg(x_u4 + g * 2 + 1);
+            const unsigned xw[8]{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float2 wf = __half22float2(b[j]);
+                const float2 xf = common::bf16x2_bits_to_float2(xw[j]);
+                acc             = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+            }
+        };
+
+        if constexpr (Prepacked) {
+            const auto* cp_p = reinterpret_cast<const uint4*>(codes) +
+                               static_cast<std::int64_t>(tile_idx) * groups * 32 +
+                               static_cast<std::int64_t>(g0) * 32 + lane;
+            int g = g0;
+            if (g + 2 <= gend) {
+                uint4 c0 = __ldcs(cp_p);
+                uint4 c1 = __ldcs(cp_p + 32);
+                cp_p += 64;
+                for (; g + 4 <= gend; g += 2) {
+                    const uint4 n0 = __ldcs(cp_p);
+                    const uint4 n1 = __ldcs(cp_p + 32);
+                    cp_p += 64;
+                    accum_g(g, c0);
+                    accum_g(g + 1, c1);
+                    c0 = n0;
+                    c1 = n1;
+                }
+                accum_g(g, c0);
+                accum_g(g + 1, c1);
+                g += 2;
+            }
+            for (; g < gend; ++g) {
+                accum_g(g, __ldcs(cp_p));
+                cp_p += 32;
+            }
+        } else if (good) {
+            const auto* cp_r =
+                reinterpret_cast<const uint4*>(codes + static_cast<std::int64_t>(wrow) * k) + g0;
+            for (int g = g0; g < gend; ++g) { accum_g(g, __ldcs(cp_r + (g - g0))); }
+        }
+
+        if (__builtin_expect((weight_nan & 0x80808080u) != 0u, false)) {
+            acc = __int_as_float(0x7fc00000);
+        }
+        cs[warp][r_in32] = acc;
+        __syncthreads();
+
+        if (warp == 0) {
+            const int row     = row0 + lane;
+            const int gid     = (row < cp.rows) ? cp.gid(row) : INT_MAX;
+            std::uint64_t key = 0ULL;
+            if (gid != INT_MAX) {
+                const float rsc = __bfloat162float(scales[row]) * 256.0f;
+                const float sc =
+                    cp.add_bias(row, (cs[0][lane] + cs[1][lane] + cs[2][lane] + cs[3][lane]) * rsc);
+                key = common::score_id_order_key(sc, gid);
+            }
+            if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+                const std::uint64_t mx = warp_reduce_max_u64(key);
+                if (mx > best_hi) { best_hi = mx; }
+            } else {
+                const std::uint64_t sorted = warp_bitonic_sort_32<false>(key, lane);
+                best_hi = (rt == 0) ? sorted : cand_merge_top32(best_hi, sorted, cp.eff_k, lane);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp == 0) {
+        const bool direct = (cp.groups == 1);
+        if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+            if (lane == 0) {
+                out_or_partials[direct ? 0 : static_cast<std::int64_t>(blockIdx.x)] =
+                    static_cast<std::int64_t>(best_hi);
+            }
+        } else if (lane < cp.eff_k) {
+            const std::int64_t base =
+                direct ? 0 : (static_cast<std::int64_t>(blockIdx.x) * cp.eff_k);
+            out_or_partials[base + lane] = static_cast<std::int64_t>(best_hi);
+        }
+    }
+}
+
+// Multi-token (2 <= T <= 32) Volta HMMA.884 Q4_G64_FP16 Top1/TopK (128 rows/CTA).
+// Exact unscaled Q4 HMMA + FP32 group-scale via 4 shuffles + per-token FP32 fallback.
+template <int Tiles, bool Prepacked>
+__global__ __launch_bounds__(128, Tiles == 1 ? 6 : 4) void v100_q4_volta_qpn_topk_hmma_kernel(
+    const __nv_bfloat16* __restrict__ x_all, const std::uint8_t* __restrict__ codes,
+    const std::uint16_t* __restrict__ scales, CandParams cp,
+    std::int64_t* __restrict__ out_or_partials, int rows, int k, int padded_groups,
+    int total_tokens) {
+    constexpr int kSplitK   = 4;
+    constexpr int kRowTiles = 4;
+    constexpr int kMaxT     = Tiles * 8;
+
+    __shared__ float cs[kSplitK][kMaxT][32];
+    __shared__ std::uint64_t best[kMaxT][32];
+    __shared__ unsigned s_max[kSplitK][kMaxT];
+    __shared__ std::uint8_t s_tok_fb[kMaxT];
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int qp     = (lane >> 2) & 3;
+    const int r      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int token0 = static_cast<int>(blockIdx.y) * kMaxT;
+    const int tokens = min(kMaxT, total_tokens - token0);
+    if (tokens <= 0) { return; }
+    const auto* x = x_all + static_cast<std::int64_t>(token0) * k;
+
+    // Pre-scan x for extreme/subnormal/non-finite inputs once per CTA (fast 128-thread scan).
+    const int k8 = k >> 3;
+    for (int t = 0; t < tokens; ++t) {
+        const auto* xt_u4 = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * k);
+        unsigned mx       = 0u;
+        for (int idx = tid; idx < k8; idx += 128) {
+            const uint4 raw = __ldg(xt_u4 + idx);
+            const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                mx = max(mx, max(ws[j] & 0x7fffu, (ws[j] >> 16) & 0x7fffu));
+            }
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) { mx = max(mx, __shfl_down_sync(0xffffffffu, mx, d)); }
+        if (lane == 0) { s_max[warp][t] = mx; }
+    }
+    __syncthreads();
+    if (tid < tokens) {
+        const unsigned mx = max(max(s_max[0][tid], s_max[1][tid]),
+                                max(s_max[2][tid], s_max[3][tid]));
+        s_tok_fb[tid] = ((mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const int k_groups = k >> 6;
+    const int base_g   = k_groups >> 2;
+    const int rem_g    = k_groups & 3;
+    const int g0       = warp * base_g + (warp < rem_g ? warp : rem_g);
+    const int gend     = g0 + base_g + (warp < rem_g ? 1 : 0);
+    const half2 hbias  = __half2half2(__ushort_as_half(0x6408)); // 1032.0f
+    const int base_l   = lane & 0x0e;
+
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+        const int tile_idx = static_cast<int>(blockIdx.x) * kRowTiles + rt;
+        const int row0     = tile_idx * 32;
+        if (row0 >= rows) { break; }
+        const int col   = row0 + qp * 8 + r;
+        const bool good = (col < rows);
+
+        const auto* codes_pre = reinterpret_cast<const uint4*>(codes) +
+                                static_cast<std::int64_t>(tile_idx) * padded_groups * 64 + lane;
+        const std::uint16_t* scales_pre =
+            scales + static_cast<std::int64_t>(tile_idx) * padded_groups * 32 + lane;
+        const auto* c_row = codes + static_cast<std::int64_t>(good ? col : 0) * padded_groups * 32;
+        const auto* s_row = scales + static_cast<std::int64_t>(good ? col : 0) * padded_groups;
+
+        float c[Tiles][8]{};
+        for (int g = g0; g < gend; ++g) {
+            uint4 cw0{}, cw1{};
+            std::uint16_t sc0 = 0u;
+            if constexpr (Prepacked) {
+                cw0 = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64);
+                cw1 = __ldcs(codes_pre + static_cast<std::int64_t>(g) * 64 + 32);
+                sc0 = good ? __ldcs(scales_pre + static_cast<std::int64_t>(g) * 32) : 0u;
+            } else if (good) {
+                const auto* cp_g =
+                    reinterpret_cast<const uint4*>(c_row + static_cast<std::int64_t>(g) * 32);
+                cw0 = __ldcs(cp_g);
+                cw1 = __ldcs(cp_g + 1);
+                sc0 = __ldg(&s_row[g]);
+            }
+
+            float gc[Tiles][8]{};
+            const unsigned words[8]{cw0.x, cw0.y, cw0.z, cw0.w, cw1.x, cw1.y, cw1.z, cw1.w};
+#pragma unroll
+            for (int wi = 0; wi < 8; ++wi) {
+                const unsigned p4 = words[wi] ^ 0x88888888u;
+                half2 b[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned byte = (p4 >> (8 * j)) & 0xffu;
+                    const unsigned bits = ((byte & 0x0fu) | ((byte & 0xf0u) << 12)) | 0x64006400u;
+                    b[j]                = __hsub2(*reinterpret_cast<const half2*>(&bits), hbias);
+                }
+                const auto* bv  = reinterpret_cast<const unsigned*>(b);
+                const int kbase = g * 64 + wi * 8;
+#pragma unroll
+                for (int tile = 0; tile < Tiles; ++tile) {
+                    const int tok = tile * 8 + r;
+                    uint4 a_u4{};
+                    if (tok < tokens) {
+                        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
+                            x + static_cast<std::int64_t>(tok) * k + kbase));
+                        const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
+                        __align__(16) half2 h[4];
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float2 fv = common::bf16x2_bits_to_float2(ws[j]);
+                            h[j]            = __floats2half2_rn(fv.x, fv.y);
+                        }
+                        a_u4 = *reinterpret_cast<const uint4*>(h);
+                    }
+                    const auto* av = reinterpret_cast<const unsigned*>(&a_u4);
+                    volta_qpn_mma(gc[tile], av[0], av[1], bv[0], bv[1]);
+                    volta_qpn_mma(gc[tile], av[2], av[3], bv[2], bv[3]);
+                }
+            }
+            const float sc_f = __half2float(__ushort_as_half(sc0));
+            const float s0   = __shfl_sync(0xffffffffu, sc_f, base_l);
+            const float s1   = __shfl_sync(0xffffffffu, sc_f, base_l | 1);
+            const float s4   = __shfl_sync(0xffffffffu, sc_f, base_l | 16);
+            const float s5   = __shfl_sync(0xffffffffu, sc_f, base_l | 17);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                c[tile][0] = fmaf(gc[tile][0], s0, c[tile][0]);
+                c[tile][1] = fmaf(gc[tile][1], s1, c[tile][1]);
+                c[tile][2] = fmaf(gc[tile][2], s0, c[tile][2]);
+                c[tile][3] = fmaf(gc[tile][3], s1, c[tile][3]);
+                c[tile][4] = fmaf(gc[tile][4], s4, c[tile][4]);
+                c[tile][5] = fmaf(gc[tile][5], s5, c[tile][5]);
+                c[tile][6] = fmaf(gc[tile][6], s4, c[tile][6]);
+                c[tile][7] = fmaf(gc[tile][7], s5, c[tile][7]);
+            }
+        }
+
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tok = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                const int cl  = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                cs[warp][tile * 8 + tok][qp * 8 + cl] = c[tile][i];
+            }
+        }
+        __syncthreads();
+
+        const int out_row = row0 + lane;
+        const int gid     = (out_row < cp.rows) ? cp.gid(out_row) : INT_MAX;
+        for (int t = warp; t < tokens; t += kSplitK) {
+            std::uint64_t key = 0ULL;
+            if (gid != INT_MAX) {
+                float sc = 0.0f;
+                if (__builtin_expect(s_tok_fb[t] != 0u, false)) {
+                    const auto* xt = x + static_cast<std::int64_t>(t) * k;
+                    for (int col_i = 0; col_i < k; ++col_i) {
+                        const int g    = col_i >> 6;
+                        const int j    = col_i & 63;
+                        const float sf = Prepacked
+                                             ? __half2float(__ushort_as_half(
+                                                   scales[volta_qpn_q4_scale_index(out_row, g,
+                                                                                   padded_groups)]))
+                                             : __half2float(__ushort_as_half(
+                                                   scales[static_cast<std::int64_t>(out_row) *
+                                                              padded_groups +
+                                                          g]));
+                        const std::uint8_t byte =
+                            Prepacked
+                                ? codes[volta_qpn_q4_code_byte_offset(out_row, col_i, padded_groups)]
+                                : codes[(static_cast<std::int64_t>(out_row) * padded_groups + g) *
+                                            32 +
+                                        (j >> 1)];
+                        const unsigned nib = (j & 1) ? (byte >> 4) : (byte & 0x0fu);
+                        const int q        = static_cast<int>(nib ^ 0x08u) - 8;
+                        sc = fmaf(__bfloat162float(xt[col_i]), static_cast<float>(q) * sf, sc);
+                    }
+                } else {
+                    sc = cs[0][t][lane] + cs[1][t][lane] + cs[2][t][lane] + cs[3][t][lane];
+                }
+                sc  = cp.add_bias(out_row, sc);
+                key = common::score_id_order_key(sc, gid);
+            }
+
+            if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+                const std::uint64_t mx = warp_reduce_max_u64(key);
+                if (lane == 0) {
+                    best[t][0] = (rt == 0) ? mx : max(best[t][0], mx);
+                }
+            } else {
+                const std::uint64_t sorted = warp_bitonic_sort_32<false>(key, lane);
+                if (rt == 0) {
+                    best[t][lane] = sorted;
+                } else {
+                    const std::uint64_t merged =
+                        cand_merge_top32(best[t][lane], sorted, cp.eff_k, lane);
+                    best[t][lane] = merged;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool direct = (cp.groups == 1);
+    const int grp     = static_cast<int>(blockIdx.x);
+    for (int t = warp; t < tokens; t += kSplitK) {
+        const int global_tok = token0 + t;
+        if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+            if (lane == 0) {
+                const std::int64_t dst =
+                    direct ? static_cast<std::int64_t>(global_tok)
+                           : (static_cast<std::int64_t>(global_tok) * cp.groups + grp);
+                out_or_partials[dst] = static_cast<std::int64_t>(best[t][0]);
+            }
+        } else if (lane < cp.eff_k) {
+            const std::int64_t base =
+                direct ? (static_cast<std::int64_t>(global_tok) * cp.eff_k)
+                       : ((static_cast<std::int64_t>(global_tok) * cp.groups + grp) * cp.eff_k);
+            out_or_partials[base + lane] = static_cast<std::int64_t>(best[t][lane]);
+        }
+    }
+}
+
+// Multi-token (2 <= T <= 32) Volta HMMA.884 FP8_E4M3FN_ROW_BF16 Top1/TopK (128 rows/CTA).
+// 2x software-pipelined uint4 __ldcs + SWAR NaN tracking + per-token FP32 fallback.
+template <int Tiles, bool Prepacked>
+__global__ __launch_bounds__(128, Tiles == 1 ? 6 : 4) void v100_fp8_volta_qpn_topk_hmma_kernel(
+    const __nv_bfloat16* __restrict__ x_all, const std::uint8_t* __restrict__ codes,
+    const __nv_bfloat16* __restrict__ scales, CandParams cp,
+    std::int64_t* __restrict__ out_or_partials, int rows, int k, int total_tokens) {
+    constexpr int kSplitK   = 4;
+    constexpr int kRowTiles = 4;
+    constexpr int kMaxT     = Tiles * 8;
+
+    __shared__ float cs[kSplitK][kMaxT][32];
+    __shared__ std::uint64_t best[kMaxT][32];
+    __shared__ unsigned s_max[kSplitK][kMaxT];
+    __shared__ std::uint8_t s_tok_fb[kMaxT];
+
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int lane   = tid & 31;
+    const int warp   = tid >> 5;
+    const int qp     = (lane >> 2) & 3;
+    const int r      = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int token0 = static_cast<int>(blockIdx.y) * kMaxT;
+    const int tokens = min(kMaxT, total_tokens - token0);
+    if (tokens <= 0) { return; }
+    const auto* x = x_all + static_cast<std::int64_t>(token0) * k;
+
+    const int k8 = k >> 3;
+    for (int t = 0; t < tokens; ++t) {
+        const auto* xt_u4 = reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(t) * k);
+        unsigned mx       = 0u;
+        for (int idx = tid; idx < k8; idx += 128) {
+            const uint4 raw = __ldg(xt_u4 + idx);
+            const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                mx = max(mx, max(ws[j] & 0x7fffu, (ws[j] >> 16) & 0x7fffu));
+            }
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) { mx = max(mx, __shfl_down_sync(0xffffffffu, mx, d)); }
+        if (lane == 0) { s_max[warp][t] = mx; }
+    }
+    __syncthreads();
+    if (tid < tokens) {
+        const unsigned mx = max(max(s_max[0][tid], s_max[1][tid]),
+                                max(s_max[2][tid], s_max[3][tid]));
+        s_tok_fb[tid] = ((mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const int groups = k >> 4;
+    const int base_g = groups >> 2;
+    const int rem_g  = groups & 3;
+    const int g0     = warp * base_g + (warp < rem_g ? warp : rem_g);
+    const int gend   = g0 + base_g + (warp < rem_g ? 1 : 0);
+
+    for (int rt = 0; rt < kRowTiles; ++rt) {
+        const int tile_idx = static_cast<int>(blockIdx.x) * kRowTiles + rt;
+        const int row0     = tile_idx * 32;
+        if (row0 >= rows) { break; }
+        const int col   = row0 + qp * 8 + r;
+        const bool good = (col < rows);
+
+        float c[Tiles][8]{};
+        unsigned weight_nan = 0u;
+
+        auto consume_bf16 = [&](int group, uint4 cw) {
+            half2 b[8];
+            decode_fp8_quad_scaled(cw.x, b[0], b[1]);
+            decode_fp8_quad_scaled(cw.y, b[2], b[3]);
+            decode_fp8_quad_scaled(cw.z, b[4], b[5]);
+            decode_fp8_quad_scaled(cw.w, b[6], b[7]);
+            weight_nan |= ((cw.x & 0x7f7f7f7fu) + 0x01010101u) |
+                          ((cw.y & 0x7f7f7f7fu) + 0x01010101u) |
+                          ((cw.z & 0x7f7f7f7fu) + 0x01010101u) |
+                          ((cw.w & 0x7f7f7f7fu) + 0x01010101u);
+            const auto* bv = reinterpret_cast<const unsigned*>(b);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                uint4 raw[2]{};
+                const int tok = tile * 8 + r;
+                if (tok < tokens) {
+                    const auto* src = x + static_cast<std::int64_t>(tok) * k + group * 16;
+                    const uint4 s0  = __ldg(reinterpret_cast<const uint4*>(src));
+                    const uint4 s1  = __ldg(reinterpret_cast<const uint4*>(src + 8));
+                    const unsigned w0[4]{s0.x, s0.y, s0.z, s0.w};
+                    const unsigned w1[4]{s1.x, s1.y, s1.z, s1.w};
+                    __align__(16) half2 h0[4], h1[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float2 f0 = common::bf16x2_bits_to_float2(w0[j]);
+                        const float2 f1 = common::bf16x2_bits_to_float2(w1[j]);
+                        h0[j]           = __floats2half2_rn(f0.x, f0.y);
+                        h1[j]           = __floats2half2_rn(f1.x, f1.y);
+                    }
+                    raw[0] = *reinterpret_cast<const uint4*>(h0);
+                    raw[1] = *reinterpret_cast<const uint4*>(h1);
+                }
+                const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+                for (int j = 0; j < 8; j += 2) {
+                    volta_qpn_mma(c[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
+                }
+            }
+        };
+
+        if constexpr (Prepacked) {
+            const auto* cp_p = reinterpret_cast<const uint4*>(codes) +
+                               static_cast<std::int64_t>(tile_idx) * groups * 32 +
+                               static_cast<std::int64_t>(g0) * 32 + lane;
+            int g = g0;
+            if (g + 2 <= gend) {
+                uint4 c0 = __ldcs(cp_p);
+                uint4 c1 = __ldcs(cp_p + 32);
+                cp_p += 64;
+                for (; g + 4 <= gend; g += 2) {
+                    const uint4 n0 = __ldcs(cp_p);
+                    const uint4 n1 = __ldcs(cp_p + 32);
+                    cp_p += 64;
+                    consume_bf16(g, c0);
+                    consume_bf16(g + 1, c1);
+                    c0 = n0;
+                    c1 = n1;
+                }
+                consume_bf16(g, c0);
+                consume_bf16(g + 1, c1);
+                g += 2;
+            }
+            for (; g < gend; ++g) {
+                consume_bf16(g, __ldcs(cp_p));
+                cp_p += 32;
+            }
+        } else {
+            const auto* cp_r = reinterpret_cast<const uint4*>(
+                                   codes + static_cast<std::int64_t>(good ? col : 0) * k) +
+                               g0;
+            for (int g = g0; g < gend; ++g) {
+                const uint4 cw = good ? __ldcs(cp_r + (g - g0)) : make_uint4(0u, 0u, 0u, 0u);
+                consume_bf16(g, cw);
+            }
+        }
+
+        const unsigned nan_lanes = __ballot_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u);
+        if (__builtin_expect(nan_lanes != 0u, false)) {
+            const float qnan = __int_as_float(0x7fc00000);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int cl         = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                const int owner_lane = (qp << 2) | (cl & 3) | ((cl & 4) << 2);
+                if ((nan_lanes & (1u << owner_lane)) != 0u) {
+#pragma unroll
+                    for (int tile = 0; tile < Tiles; ++tile) { c[tile][i] = qnan; }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tok = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+                const int cl  = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+                cs[warp][tile * 8 + tok][qp * 8 + cl] = c[tile][i];
+            }
+        }
+        __syncthreads();
+
+        const int out_row = row0 + lane;
+        const int gid     = (out_row < cp.rows) ? cp.gid(out_row) : INT_MAX;
+        const float rsc =
+            (gid != INT_MAX) ? (__bfloat162float(scales[out_row]) * 256.0f) : 0.0f;
+        for (int t = warp; t < tokens; t += kSplitK) {
+            std::uint64_t key = 0ULL;
+            if (gid != INT_MAX) {
+                float sc = 0.0f;
+                if (__builtin_expect(s_tok_fb[t] != 0u, false)) {
+                    const auto* xt = x + static_cast<std::int64_t>(t) * k;
+                    const float rs = __bfloat162float(scales[out_row]);
+                    for (int col_i = 0; col_i < k; ++col_i) {
+                        const std::int64_t off =
+                            Prepacked ? volta_qpn_fp8_code_offset(out_row, col_i, k)
+                                      : (static_cast<std::int64_t>(out_row) * k + col_i);
+                        sc = fmaf(__bfloat162float(xt[col_i]), decode_e4m3_f32(codes[off]), sc);
+                    }
+                    sc *= rs;
+                } else {
+                    sc = (cs[0][t][lane] + cs[1][t][lane] + cs[2][t][lane] + cs[3][t][lane]) * rsc;
+                }
+                sc  = cp.add_bias(out_row, sc);
+                key = common::score_id_order_key(sc, gid);
+            }
+
+            if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+                const std::uint64_t mx = warp_reduce_max_u64(key);
+                if (lane == 0) {
+                    best[t][0] = (rt == 0) ? mx : max(best[t][0], mx);
+                }
+            } else {
+                const std::uint64_t sorted = warp_bitonic_sort_32<false>(key, lane);
+                if (rt == 0) {
+                    best[t][lane] = sorted;
+                } else {
+                    const std::uint64_t merged =
+                        cand_merge_top32(best[t][lane], sorted, cp.eff_k, lane);
+                    best[t][lane] = merged;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const bool direct = (cp.groups == 1);
+    const int grp     = static_cast<int>(blockIdx.x);
+    for (int t = warp; t < tokens; t += kSplitK) {
+        const int global_tok = token0 + t;
+        if (cp.kind == static_cast<std::uint8_t>(CandidateKind::Top1)) {
+            if (lane == 0) {
+                const std::int64_t dst =
+                    direct ? static_cast<std::int64_t>(global_tok)
+                           : (static_cast<std::int64_t>(global_tok) * cp.groups + grp);
+                out_or_partials[dst] = static_cast<std::int64_t>(best[t][0]);
+            }
+        } else if (lane < cp.eff_k) {
+            const std::int64_t base =
+                direct ? (static_cast<std::int64_t>(global_tok) * cp.eff_k)
+                       : ((static_cast<std::int64_t>(global_tok) * cp.groups + grp) * cp.eff_k);
+            out_or_partials[base + lane] = static_cast<std::int64_t>(best[t][lane]);
+        }
+    }
+}
+
 template <class Fn>
 void dispatch_cand_fast_mode(QType qt, Fn&& fn) {
     switch (qt) {
@@ -924,8 +1656,8 @@ std::size_t v100_candidates_ws_bytes(QType, QuantLayout, std::int32_t n, std::in
         common::align_up<256>(static_cast<std::size_t>(k) * static_cast<std::size_t>(max_tokens) * 2ULL);
     const std::size_t words = cand_partial_words_per_group(spec);
 
-    // Fused decode partials (T <= 16).
-    const std::int32_t fused_t      = std::min(max_tokens, 16);
+    // Fused decode partials (T <= 32).
+    const std::int32_t fused_t      = std::min(max_tokens, 32);
     const std::int32_t fused_groups = common::div_up(n, kCandFusedBlockRows);
     const std::size_t fused_ws =
         (fused_groups > 1)
@@ -1032,6 +1764,80 @@ void launch_v100_linear_candidates(const Tensor& x, const Weight& w, Tensor& out
             }
         }
         return;
+    }
+
+    // Fast Volta HMMA.884 / VoltaQpn Top1 & TopK (k <= 32) path for Q4_G64 and FP8_ROW (T <= 32).
+    if (spec.kind != CandidateKind::Top1WithLse && tokens <= 32 && (w.k % 64) == 0 &&
+        (w.qtype == QType::Q4_G64_FP16 || w.qtype == QType::FP8_E4M3FN_ROW_BF16)) {
+        const CandParams cp = make_cand_params(w.n, bias, spec, kCandFusedBlockRows);
+        const std::size_t pbytes =
+            (cp.groups > 1)
+                ? common::align_up<256>(static_cast<std::size_t>(tokens) *
+                                        static_cast<std::size_t>(cp.groups) *
+                                        static_cast<std::size_t>(out_rows) * sizeof(std::int64_t))
+                : 0ULL;
+        if (workspace.remaining_bytes() >= pbytes) {
+            auto scope = workspace.scope();
+            std::int64_t* partials =
+                (cp.groups > 1)
+                    ? reinterpret_cast<std::int64_t*>(workspace.alloc_bytes(pbytes, 256ULL).data)
+                    : nullptr;
+            std::int64_t* stage1_dst = (cp.groups == 1) ? out_ptr : partials;
+            const bool pre           = is_volta_qpn_weight(w) && ((w.n % 32) == 0);
+            if (w.qtype == QType::Q4_G64_FP16) {
+                const int pad_k =
+                    w.padded_shape[1] > 0 ? w.padded_shape[1] : common::round_up(w.k, 64);
+                const int pg     = pad_k / 64;
+                const auto* qc   = static_cast<const std::uint8_t*>(w.qdata);
+                const auto* qs   = static_cast<const std::uint16_t*>(w.scales);
+                auto launch_q4   = [&]<bool Pre>() {
+                    if (tokens == 1) {
+                        v100_q4_volta_qpn_topk_t1_kernel<Pre>
+                            <<<static_cast<unsigned>(cp.groups), 128, 0, stream>>>(
+                                x_ptr, qc, qs, cp, stage1_dst, w.n, w.k, pg);
+                    } else if (tokens <= 8) {
+                        v100_q4_volta_qpn_topk_hmma_kernel<1, Pre>
+                            <<<dim3(static_cast<unsigned>(cp.groups), 1u), 128, 0, stream>>>(
+                                x_ptr, qc, qs, cp, stage1_dst, w.n, w.k, pg, tokens);
+                    } else {
+                        const unsigned gy = static_cast<unsigned>(common::div_up(tokens, 16));
+                        v100_q4_volta_qpn_topk_hmma_kernel<2, Pre>
+                            <<<dim3(static_cast<unsigned>(cp.groups), gy), 128, 0, stream>>>(
+                                x_ptr, qc, qs, cp, stage1_dst, w.n, w.k, pg, tokens);
+                    }
+                };
+                if (pre) { launch_q4.template operator()<true>(); }
+                else { launch_q4.template operator()<false>(); }
+            } else {
+                const auto* fc  = static_cast<const std::uint8_t*>(w.qdata);
+                const auto* fs  = static_cast<const __nv_bfloat16*>(w.scales);
+                auto launch_fp8 = [&]<bool Pre>() {
+                    if (tokens == 1) {
+                        v100_fp8_volta_qpn_topk_t1_kernel<Pre>
+                            <<<static_cast<unsigned>(cp.groups), 128, 0, stream>>>(
+                                x_ptr, fc, fs, cp, stage1_dst, w.n, w.k);
+                    } else if (tokens <= 8) {
+                        v100_fp8_volta_qpn_topk_hmma_kernel<1, Pre>
+                            <<<dim3(static_cast<unsigned>(cp.groups), 1u), 128, 0, stream>>>(
+                                x_ptr, fc, fs, cp, stage1_dst, w.n, w.k, tokens);
+                    } else {
+                        const unsigned gy = static_cast<unsigned>(common::div_up(tokens, 16));
+                        v100_fp8_volta_qpn_topk_hmma_kernel<2, Pre>
+                            <<<dim3(static_cast<unsigned>(cp.groups), gy), 128, 0, stream>>>(
+                                x_ptr, fc, fs, cp, stage1_dst, w.n, w.k, tokens);
+                    }
+                };
+                if (pre) { launch_fp8.template operator()<true>(); }
+                else { launch_fp8.template operator()<false>(); }
+            }
+            CUDA_CHECK(cudaGetLastError());
+            if (cp.groups > 1) {
+                v100_candidates_stage2_kernel<<<static_cast<unsigned>(tokens), 256, 0, stream>>>(
+                    cp, partials, out_ptr, 0, tokens);
+                CUDA_CHECK(cudaGetLastError());
+            }
+            return;
+        }
     }
 
     const bool is_groupwise_int =

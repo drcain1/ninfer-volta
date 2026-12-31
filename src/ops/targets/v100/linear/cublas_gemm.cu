@@ -193,6 +193,81 @@ __global__ __launch_bounds__(128) void stage_bf16_w_strip_kernel(
     }
 }
 
+// Fast coalesced VoltaQpn FP8_E4M3FN_ROW_BF16 dequantizer -> 2^-8 scaled FP16 [rows_in_strip, k_pad].
+// 1 CTA (256 threads = 8 warps) processes one 32-row VoltaQpn block: coalesced 512B reads ->
+// 8 KiB SMEM transpose -> coalesced 128B row-major writes along k_pad.
+__global__ __launch_bounds__(256, 4) void stage_fp8_row_volta_qpn_w_strip_kernel(
+    const std::uint8_t* __restrict__ codes, int row0, int rows_in_strip, int k, int k_pad,
+    half* __restrict__ dst, std::int8_t* __restrict__ shift_out,
+    std::uint8_t* __restrict__ fb_out) {
+    // 32 rows x 128 halves (8 groups of 16) = 8,192 B (padded +8 halves/row -> 8,704 B, bank-conflict-free)
+    __shared__ __align__(16) half s_tile[32][128 + 8];
+
+    const int tile_local = static_cast<int>(blockIdx.x);
+    const int tid        = static_cast<int>(threadIdx.x);
+    const int warp       = tid >> 5;
+    const int lane       = tid & 31;
+    const int r_in32     = volta_qpn_row_from_lane(lane);
+    const int lr_base    = tile_local * 32;
+    if (lr_base >= rows_in_strip) { return; }
+
+    if (tid < 32 && lr_base + tid < rows_in_strip) {
+        shift_out[lr_base + tid] = -8;
+        fb_out[lr_base + tid]    = 0u;
+    }
+
+    const int tile_idx = (row0 >> 5) + tile_local;
+    const int groups16 = k >> 4;
+    const auto* src_u4 = reinterpret_cast<const uint4*>(codes) +
+                         static_cast<std::int64_t>(tile_idx) * groups16 * 32 + lane;
+
+    for (int g0 = 0; g0 < groups16; g0 += 8) {
+        const int g = g0 + warp;
+        if (g < groups16) {
+            const uint4 cv = common::streaming_load(src_u4 + static_cast<std::int64_t>(g) * 32);
+            __align__(16) half2 h[8];
+            decode_fp8_quad_scaled(cv.x, h[0], h[1]);
+            decode_fp8_quad_scaled(cv.y, h[2], h[3]);
+            decode_fp8_quad_scaled(cv.z, h[4], h[5]);
+            decode_fp8_quad_scaled(cv.w, h[6], h[7]);
+            *reinterpret_cast<uint4*>(&s_tile[r_in32][warp * 16]) =
+                *reinterpret_cast<const uint4*>(&h[0]);
+            *reinterpret_cast<uint4*>(&s_tile[r_in32][warp * 16 + 8]) =
+                *reinterpret_cast<const uint4*>(&h[4]);
+        }
+        __syncthreads();
+
+        // Coalesced row-major writes: 32 rows x 16 uint4s/row = 512 uint4s (2 per thread).
+        const int valid_g  = min(8, groups16 - g0);
+        const int valid_v8 = valid_g * 2; // number of uint4 (8-half) vectors along K
+        const int k_base   = g0 * 16;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int idx = pass * 256 + tid;
+            const int r   = idx >> 4; // 0..31
+            const int c8  = idx & 15; // 0..15 (16 uint4s = 128 halves)
+            if (c8 < valid_v8 && lr_base + r < rows_in_strip) {
+                auto* dst_row =
+                    reinterpret_cast<uint4*>(dst + static_cast<std::int64_t>(lr_base + r) * k_pad);
+                dst_row[(k_base >> 3) + c8] = *reinterpret_cast<const uint4*>(&s_tile[r][c8 * 8]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (k_pad > k) {
+        const int k_v8   = k >> 3;
+        const int pad_v8 = k_pad >> 3;
+        for (int r = warp; r < 32 && lr_base + r < rows_in_strip; r += 8) {
+            auto* dst_row =
+                reinterpret_cast<uint4*>(dst + static_cast<std::int64_t>(lr_base + r) * k_pad);
+            for (int v = k_v8 + lane; v < pad_v8; v += 32) {
+                dst_row[v] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    }
+}
+
 // Fast specialized single-pass dequantizer for FP8_E4M3FN_ROW_BF16 codes -> 2^-8 scaled FP16.
 // Zero extra pass: raw E4M3 codes decode bit-exactly into FP16*2^-8; row_scale*256 is applied in epilogue!
 __global__ __launch_bounds__(128) void stage_fp8_row_w_strip_kernel(
@@ -535,6 +610,132 @@ __global__ __launch_bounds__(256) void cublas_split_epilogue_kernel(
     const std::uint8_t* __restrict__ x_fb, const __nv_bfloat16* __restrict__ x_orig,
     WeightDevView w, const __nv_bfloat16* __restrict__ bias, SplitPlanDevC split, int row0,
     int rows_in_strip, int m_pad, int t0, int t_in_strip, int scale_mode, float global_alpha) {
+    if ((rows_in_strip & 3) == 0 && (m_pad & 3) == 0) {
+        const int rows4           = rows_in_strip >> 2;
+        const std::int64_t total4 = static_cast<std::int64_t>(rows4) * t_in_strip;
+        for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < total4; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+            const int lr4 = static_cast<int>(idx % rows4);
+            const int lt  = static_cast<int>(idx / rows4);
+            const int lr0 = lr4 << 2;
+            const int r0  = row0 + lr0;
+            const int tok = t0 + lt;
+
+            const std::uint32_t wfb4 = *reinterpret_cast<const std::uint32_t*>(w_fb + lr0);
+            if (__builtin_expect(wfb4 == 0u && x_fb[lt] == 0u, true)) {
+                const float4 cv =
+                    common::load_vec<float4>(c_f32 + static_cast<std::int64_t>(lt) * m_pad + lr0);
+                const int xs              = static_cast<int>(x_shift[lt]);
+                const std::uint32_t wsh4  = *reinterpret_cast<const std::uint32_t*>(w_shift + lr0);
+                const int ws0             = static_cast<std::int8_t>(wsh4 & 0xffu);
+                const int ws1             = static_cast<std::int8_t>((wsh4 >> 8) & 0xffu);
+                const int ws2             = static_cast<std::int8_t>((wsh4 >> 16) & 0xffu);
+                const int ws3             = static_cast<std::int8_t>((wsh4 >> 24) & 0xffu);
+                float v[4]{
+                    unscale_pow2(cv.x, -(ws0 + xs)),
+                    unscale_pow2(cv.y, -(ws1 + xs)),
+                    unscale_pow2(cv.z, -(ws2 + xs)),
+                    unscale_pow2(cv.w, -(ws3 + xs)),
+                };
+                if (scale_mode == 1) {
+                    const uint2 sc4 = common::load_vec<uint2>(
+                        static_cast<const __nv_bfloat16*>(w.scales) + r0);
+                    const float2 s01 = common::bf16x2_bits_to_float2(sc4.x);
+                    const float2 s23 = common::bf16x2_bits_to_float2(sc4.y);
+                    v[0] *= s01.x;
+                    v[1] *= s01.y;
+                    v[2] *= s23.x;
+                    v[3] *= s23.y;
+                } else if (scale_mode == 2) {
+                    v[0] *= global_alpha;
+                    v[1] *= global_alpha;
+                    v[2] *= global_alpha;
+                    v[3] *= global_alpha;
+                }
+                if (bias != nullptr) {
+                    const uint2 b4   = common::load_vec<uint2>(bias + r0);
+                    const float2 b01 = common::bf16x2_bits_to_float2(b4.x);
+                    const float2 b23 = common::bf16x2_bits_to_float2(b4.y);
+                    v[0] += b01.x;
+                    v[1] += b01.y;
+                    v[2] += b23.x;
+                    v[3] += b23.y;
+                }
+
+                // Fast path: all 4 rows in the same slice and 8-byte aligned destination.
+                bool written = false;
+                for (int si = 0; si < split.num_slices; ++si) {
+                    const auto& sl = split.slices[si];
+                    if (r0 >= sl.row_begin && (r0 + 4) <= sl.row_begin + sl.rows) {
+                        const int local_r0 = sl.dst_row_offset + (r0 - sl.row_begin);
+                        auto* dst_ptr =
+                            sl.dst + static_cast<std::int64_t>(tok) * sl.dst_col_stride + local_r0;
+                        if ((reinterpret_cast<std::uintptr_t>(dst_ptr) & 7u) == 0u) {
+                            __align__(8) __nv_bfloat16 out4[4]{
+                                __float2bfloat16_rn(v[0]), __float2bfloat16_rn(v[1]),
+                                __float2bfloat16_rn(v[2]), __float2bfloat16_rn(v[3])};
+                            *reinterpret_cast<uint2*>(dst_ptr) =
+                                *reinterpret_cast<const uint2*>(out4);
+                        } else {
+                            dst_ptr[0] = __float2bfloat16_rn(v[0]);
+                            dst_ptr[1] = __float2bfloat16_rn(v[1]);
+                            dst_ptr[2] = __float2bfloat16_rn(v[2]);
+                            dst_ptr[3] = __float2bfloat16_rn(v[3]);
+                        }
+                        written = true;
+                        break;
+                    }
+                }
+                if (!written) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int row = r0 + j;
+                        for (int si = 0; si < split.num_slices; ++si) {
+                            const auto& sl = split.slices[si];
+                            if (row >= sl.row_begin && row < sl.row_begin + sl.rows) {
+                                const int local_row = sl.dst_row_offset + (row - sl.row_begin);
+                                sl.dst[static_cast<std::int64_t>(tok) * sl.dst_col_stride +
+                                       local_row] = __float2bfloat16_rn(v[j]);
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Fallback path for any non-finite/extreme row or token.
+            for (int j = 0; j < 4; ++j) {
+                const int lr  = lr0 + j;
+                const int row = r0 + j;
+                float val     = 0.0f;
+                if (w_fb[lr] == 0u && x_fb[lt] == 0u) {
+                    const int total_shift = static_cast<int>(w_shift[lr]) + static_cast<int>(x_shift[lt]);
+                    val = unscale_pow2(c_f32[static_cast<std::int64_t>(lt) * m_pad + lr],
+                                       -total_shift);
+                    if (scale_mode == 1) {
+                        val *= __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+                    } else if (scale_mode == 2) {
+                        val *= global_alpha;
+                    }
+                } else {
+                    val = exact_dot_f64(x_orig + static_cast<std::int64_t>(tok) * w.k, w, row);
+                }
+                if (bias != nullptr) { val += __bfloat162float(bias[row]); }
+                for (int si = 0; si < split.num_slices; ++si) {
+                    const auto& sl = split.slices[si];
+                    if (row >= sl.row_begin && row < sl.row_begin + sl.rows) {
+                        const int local_row = sl.dst_row_offset + (row - sl.row_begin);
+                        sl.dst[static_cast<std::int64_t>(tok) * sl.dst_col_stride + local_row] =
+                            __float2bfloat16_rn(val);
+                        break;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     const std::int64_t total = static_cast<std::int64_t>(rows_in_strip) * t_in_strip;
     for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
@@ -644,9 +845,20 @@ void stage_weight_strip(const Weight& w, int row0, int rows_in_strip, int m_pad,
             static_cast<const __nv_bfloat16*>(w.qdata), row0, rows_in_strip, m_pad, w.k, k_pad,
             w_fp16, w_shift, w_fb);
     } else if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        stage_fp8_row_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
-            static_cast<const std::uint8_t*>(w.qdata), row0, rows_in_strip, m_pad, w.k, k_pad,
-            w_fp16, w_shift, w_fb);
+        if (is_volta_qpn_weight(w) && (row0 & 31) == 0 && (rows_in_strip & 31) == 0 &&
+            (w.k & 15) == 0 && (k_pad & 15) == 0) {
+            stage_fp8_row_volta_qpn_w_strip_kernel<<<static_cast<unsigned>(rows_in_strip >> 5),
+                                                     256, 0, stream>>>(
+                static_cast<const std::uint8_t*>(w.qdata), row0, rows_in_strip, w.k, k_pad, w_fp16,
+                w_shift, w_fb);
+        } else if (is_volta_qpn_weight(w)) {
+            stage_quant_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
+                make_weight_dev_view(w), row0, rows_in_strip, m_pad, k_pad, w_fp16, w_shift, w_fb);
+        } else {
+            stage_fp8_row_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
+                static_cast<const std::uint8_t*>(w.qdata), row0, rows_in_strip, m_pad, w.k, k_pad,
+                w_fp16, w_shift, w_fb);
+        }
     } else if (scale_mode == 2) {
         stage_nvfp4_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
             static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales),
@@ -1056,7 +1268,8 @@ void launch_v100_cublas_split(const Tensor& x, const Weight& w,
                                1.0f, 0.0f, cb_ws, kCublasWorkspaceBytes, device_id, stream);
 
             const std::int64_t elems = static_cast<std::int64_t>(m_cur) * t_cur;
-            const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((elems + 255) / 256, 65535));
+            const std::int64_t work  = ((m_cur & 3) == 0 && (m_pad & 3) == 0) ? (elems >> 2) : elems;
+            const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((work + 255) / 256, 65535));
             cublas_split_epilogue_kernel<<<blocks, 256, 0, stream>>>(
                 c_f32, w_shift, w_fb, x_shift, x_fb, x_ptr, wv, b_ptr, sp, row0, m_cur, m_pad, t0,
                 t_cur, scale_mode, global_alpha);

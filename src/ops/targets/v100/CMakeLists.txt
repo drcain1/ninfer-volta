@@ -51,4 +51,4 @@ ninfer_assert_no_link_dependency(ninfer_ops_linear_attention ninfer_ops_linear)
 
 ninfer_finalize_ops_target(
   DOMAINS ninfer_ops_base ninfer_ops_linear ninfer_ops_attention ninfer_ops_linear_attention ninfer_ops_moe ninfer_ops_residual
-  WEIGHT_PREPARER_SOURCE weight_preparer.cpp)
+  WEIGHT_PREPARER_SOURCE weight_preparer.cu)

@@ -42,7 +42,8 @@ inline bool is_bf16_contig_weight(const Weight& w) noexcept {
 
 inline bool is_fp8_row_weight(const Weight& w) noexcept {
     return w.qtype == QType::FP8_E4M3FN_ROW_BF16 && w.layout == QuantLayout::RowScale &&
-           w.scale_dtype == DType::BF16 && w.qdata != nullptr && w.scales != nullptr;
+           w.scale_dtype == DType::BF16 && w.qdata != nullptr && w.scales != nullptr &&
+           w.prepared.storage_tag == 0U;
 }
 
 #if defined(__CUDACC__)
