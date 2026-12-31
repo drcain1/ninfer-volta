@@ -1282,12 +1282,13 @@ __global__ __launch_bounds__(128, 4) void volta_direct_qpn_fp8_splitk_reduce(
 }
 
 // ============================================================================
-// 4. Thin-M (17 <= T <= 32, N >= 4096) Zero-Scratch VoltaQpn FP8 HMMA.884
-// Reads VoltaQpn weights 1x instead of 2x for C=4 DFlash2 decode (Linear & Split).
+// 4. Thin-M (17 <= T <= 32, N >= 2048) Single-Pass VoltaQpn FP8 HMMA.884
+// Reads VoltaQpn weights 1x across all <=32 tokens using L2-hot staged FP16 x.
 // ============================================================================
-template <class OutDev>
+template <bool UseStagedX, class OutDev>
 __global__ __launch_bounds__(128, 6) void volta_thin_qpn_fp8_hmma_kernel(
-    const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
+    const __nv_bfloat16* __restrict__ x, const half* __restrict__ x_fp16,
+    const std::uint8_t* __restrict__ x_fb_all, const std::uint8_t* __restrict__ codes,
     const __nv_bfloat16* __restrict__ scales, OutDev out, int rows, int k, int tokens) {
     __shared__ uint4 w_s[4][2][32]; // 4 KiB bank-conflict-free
     __shared__ std::uint8_t s_tok_fb[32];
@@ -1312,6 +1313,9 @@ __global__ __launch_bounds__(128, 6) void volta_thin_qpn_fp8_hmma_kernel(
     uint4 cw = make_uint4(0u, 0u, 0u, 0u);
     if (warp < chunks) { cw = __ldcs(cp_base + static_cast<std::int64_t>(warp) * 32); }
 
+    const int tok = warp_tok0 + r;
+    const bool tok_live = (tok < tokens);
+
     for (int kb = 0; kb < k_blocks; ++kb) {
         const int load_g = kb * 4 + warp;
         if (load_g < chunks) {
@@ -1333,14 +1337,19 @@ __global__ __launch_bounds__(128, 6) void volta_thin_qpn_fp8_hmma_kernel(
             const uint4 bw0      = w_s[c_idx][0][lane];
             const uint4 bw1      = w_s[c_idx][1][lane];
             const unsigned bv[8]{bw0.x, bw0.y, bw0.z, bw0.w, bw1.x, bw1.y, bw1.z, bw1.w};
-            const int tok        = warp_tok0 + r;
             uint4 raw[2]{};
-            if (tok < tokens) {
-                const auto* src = x + static_cast<std::int64_t>(tok) * k + group * 16;
-                raw[0] = bf16_u4_to_fp16_u4_track(
-                    __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
-                raw[1] = bf16_u4_to_fp16_u4_track(
-                    __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
+            if (tok_live) {
+                if constexpr (UseStagedX) {
+                    const auto* src = x_fp16 + static_cast<std::int64_t>(tok) * k + group * 16;
+                    raw[0]          = __ldg(reinterpret_cast<const uint4*>(src));
+                    raw[1]          = __ldg(reinterpret_cast<const uint4*>(src + 8));
+                } else {
+                    const auto* src = x + static_cast<std::int64_t>(tok) * k + group * 16;
+                    raw[0] = bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
+                    raw[1] = bf16_u4_to_fp16_u4_track(
+                        __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
+                }
             }
             const auto* av = reinterpret_cast<const unsigned*>(raw);
 #pragma unroll
@@ -1365,8 +1374,14 @@ __global__ __launch_bounds__(128, 6) void volta_thin_qpn_fp8_hmma_kernel(
         }
     }
 
-    const int tok_r  = warp_tok0 + r;
-    const bool fb_r  = (tok_r < tokens) && ((tok_max >= 0x4700u) || (tok_max != 0u && tok_max < 0x3d80u));
+    bool fb_r = false;
+    if (tok_live) {
+        if constexpr (UseStagedX) {
+            fb_r = (x_fb_all[tok] != 0u);
+        } else {
+            fb_r = (tok_max >= 0x4700u) || (tok_max != 0u && tok_max < 0x3d80u);
+        }
+    }
     if (qp == 0) { s_tok_fb[warp_tok0 + r] = fb_r ? 1u : 0u; }
     __syncwarp();
     const bool warp_has_fb = __any_sync(0xffffffffu, fb_r) != 0;
@@ -1386,26 +1401,272 @@ __global__ __launch_bounds__(128, 6) void volta_thin_qpn_fp8_hmma_kernel(
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int tok_in_tile = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-        const int tok         = warp_tok0 + tok_in_tile;
+        const int otok        = warp_tok0 + tok_in_tile;
         const int ri          = ((i >> 2) << 1) | (i & 1);
         const int row         = out_rows[ri];
-        if (tok < tokens && s_tok_fb[tok] == 0u && row < rows) {
-            out.store(row, tok, acc[i] * wf[ri]);
+        if (otok < tokens && s_tok_fb[otok] == 0u && row < rows) {
+            out.store(row, otok, acc[i] * wf[ri]);
         }
     }
 
     if (__builtin_expect(warp_has_fb, false)) {
         const int warp_tokens = min(8, max(0, tokens - warp_tok0));
         for (int lt = 0; lt < warp_tokens; ++lt) {
-            const int tok = warp_tok0 + lt;
-            if (!s_tok_fb[tok]) { continue; }
+            const int otok = warp_tok0 + lt;
+            if (!s_tok_fb[otok]) { continue; }
             for (int local = 0; local < 32; ++local) {
                 const int row = row0 + local;
                 if (row >= rows) { continue; }
-                const float val = exact_dot_fp8_warp(x + static_cast<std::int64_t>(tok) * k, codes,
+                const float val = exact_dot_fp8_warp(x + static_cast<std::int64_t>(otok) * k, codes,
                                                      __bfloat162float(scales[row]), row, k, lane,
                                                      true);
-                if (lane == 0) { out.store(row, tok, val); }
+                if (lane == 0) { out.store(row, otok, val); }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 4b. Thin-M (17 <= T <= 32) Single-Pass Volta Q8_G32_FP16 HMMA.884
+// Supports Linear, Split, AND SwiGLU (Prepacked VoltaQpn or Raw) for C=4 DFlash2 draft!
+// ============================================================================
+template <bool Prepacked, bool UseStagedX, OutKind Kind, class OutDev>
+__global__ __launch_bounds__(128, 4) void volta_thin_qpn_q8_hmma_kernel(
+    const __nv_bfloat16* __restrict__ x, const half* __restrict__ x_fp16,
+    const std::uint8_t* __restrict__ x_fb_all, const std::uint8_t* __restrict__ codes,
+    const std::uint16_t* __restrict__ scales, OutDev out, int rows, int k, int padded_k,
+    int tokens) {
+    constexpr bool kPaired = (Kind == OutKind::Swiglu);
+    constexpr int kGroupK  = 32;
+    union alignas(16) {
+        uint4 w_s[4][4][32]; // 8 KiB bank-conflict-free (4 groups x 4 u4 x 32 lanes)
+        float cs[4][8 * 32]; // 4 KiB SwiGLU pair staging
+    } __shared__ smem;
+    __shared__ std::uint8_t s_tok_fb[32];
+
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int warp      = tid >> 5;
+    const int lane      = tid & 31;
+    const int qp        = (lane >> 2) & 3;
+    const int r         = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int warp_tok0 = warp * 8;
+    const int groups    = k >> 5;
+    const int padded_g  = padded_k >> 5;
+    const int k_blocks  = (groups + 3) >> 2;
+
+    const int col  = qpn_logical_row<kPaired>(qp * 8 + r, rows);
+    const bool good = kPaired ? ((qp < 2) ? (col < (rows >> 1)) : (col < rows)) : (col < rows);
+    const int src_tile =
+        kPaired ? (((qp >= 2) ? (rows >> 6) : 0) + (static_cast<int>(blockIdx.x) >> 1))
+                : static_cast<int>(blockIdx.x);
+    const int src_lane =
+        kPaired ? ((lane & ~12) | ((((static_cast<int>(blockIdx.x) & 1) << 1) | (qp & 1)) << 2))
+                : lane;
+    const auto* c_pre = reinterpret_cast<const uint4*>(codes) +
+                        static_cast<std::int64_t>(src_tile) * padded_g * 64 + src_lane;
+    const auto* s_pre = scales + static_cast<std::int64_t>(src_tile) * padded_g * 32 + src_lane;
+    const auto* crow  = codes + static_cast<std::int64_t>(good ? col : 0) * padded_k;
+    const auto* srow  = scales + static_cast<std::int64_t>(good ? col : 0) * padded_g;
+
+    auto load_q8 = [&](int g, uint4& c0, uint4& c1, std::uint16_t& sc_b) {
+        if constexpr (Prepacked) {
+            c0   = __ldcs(c_pre + static_cast<std::int64_t>(g) * 64);
+            c1   = __ldcs(c_pre + static_cast<std::int64_t>(g) * 64 + 32);
+            sc_b = __ldcs(s_pre + static_cast<std::int64_t>(g) * 32);
+        } else if (good) {
+            const std::uint8_t* q = crow + static_cast<std::int64_t>(g) * kGroupK;
+            c0                    = __ldcs(reinterpret_cast<const uint4*>(q));
+            c1                    = __ldcs(reinterpret_cast<const uint4*>(q + 16));
+            sc_b                  = __ldg(&srow[g]);
+        } else {
+            c0   = make_uint4(0u, 0u, 0u, 0u);
+            c1   = make_uint4(0u, 0u, 0u, 0u);
+            sc_b = 0u;
+        }
+    };
+
+    const half2 hbias   = __half2half2(__ushort_as_half(0x6480)); // 1152.0f
+    const int tok       = warp_tok0 + r;
+    const bool tok_live = (tok < tokens);
+
+    float acc[8]{};
+    unsigned tok_max = 0u;
+
+    uint4 c0{}, c1{};
+    std::uint16_t sc_b = 0u;
+    if (warp < groups) { load_q8(warp, c0, c1, sc_b); }
+
+    for (int kb = 0; kb < k_blocks; ++kb) {
+        const int load_g = kb * 4 + warp;
+        if (load_g < groups) {
+            const half2 sc2 = __half2half2(__ushort_as_half(sc_b));
+            const unsigned ws[8]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const unsigned w0 = ws[2 * u] ^ 0x80808080u;
+                const unsigned w1 = ws[2 * u + 1] ^ 0x80808080u;
+                __align__(16) half2 bv_h[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned src  = (j < 2) ? w0 : w1;
+                    const unsigned bits = __byte_perm(src, 0x64646464u, (j & 1) ? 0x4342u : 0x4140u);
+                    bv_h[j] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&bits), hbias), sc2);
+                }
+                smem.w_s[warp][u][lane] = *reinterpret_cast<const uint4*>(bv_h);
+            }
+        }
+        __syncthreads();
+
+        const int next_g = (kb + 1) * 4 + warp;
+        if (next_g < groups) { load_q8(next_g, c0, c1, sc_b); }
+
+#pragma unroll
+        for (int g_idx = 0; g_idx < 4; ++g_idx) {
+            const int g = kb * 4 + g_idx;
+            if (g >= groups) { break; }
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint4 bw   = smem.w_s[g_idx][u][lane];
+                const auto* bv   = reinterpret_cast<const unsigned*>(&bw);
+                const int kbase  = g * kGroupK + u * 8;
+                uint4 a_u4{};
+                if (tok_live) {
+                    if constexpr (UseStagedX) {
+                        a_u4 = __ldg(reinterpret_cast<const uint4*>(
+                            x_fp16 + static_cast<std::int64_t>(tok) * k + kbase));
+                    } else {
+                        a_u4 = bf16_u4_to_fp16_u4_track(
+                            __ldg(reinterpret_cast<const uint4*>(
+                                x + static_cast<std::int64_t>(tok) * k + kbase)),
+                            tok_max);
+                    }
+                }
+                const auto* av = reinterpret_cast<const unsigned*>(&a_u4);
+                volta_qpn_mma(acc, av[0], av[1], bv[0], bv[1]);
+                volta_qpn_mma(acc, av[2], av[3], bv[2], bv[3]);
+            }
+        }
+        if (kb + 1 < k_blocks) { __syncthreads(); }
+    }
+
+    bool fb_r = false;
+    if (tok_live) {
+        if constexpr (UseStagedX) {
+            fb_r = (x_fb_all[tok] != 0u);
+        } else {
+            fb_r = (tok_max >= 0x4700u) || (tok_max != 0u && tok_max < 0x3d80u);
+        }
+    }
+    if (qp == 0) { s_tok_fb[warp_tok0 + r] = fb_r ? 1u : 0u; }
+    __syncwarp();
+    const bool warp_has_fb = __any_sync(0xffffffffu, fb_r) != 0;
+
+    if constexpr (kPaired) {
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int ltok = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int cl   = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            smem.cs[warp][ltok * 32 + volta_qpn_partial_col(ltok, qp * 8 + cl)] = acc[i];
+        }
+        __syncwarp();
+        const int warp_tokens = min(8, max(0, tokens - warp_tok0));
+        if (__builtin_expect(warp_has_fb, false)) {
+            for (int ltok = 0; ltok < warp_tokens; ++ltok) {
+                const int otok = warp_tok0 + ltok;
+                if (!s_tok_fb[otok]) { continue; }
+                const auto* xt = x + static_cast<std::int64_t>(otok) * k;
+                for (int local = 0; local < 32; ++local) {
+                    const int row = qpn_logical_row<true>(local, rows);
+                    float val     = 0.0f;
+                    if (row < rows) {
+                        if constexpr (Prepacked) {
+                            for (int ci = lane; ci < k; ci += 32) {
+                                const float sc = __half2float(__ushort_as_half(
+                                    scales[volta_qpn_q8_scale_index(row, ci >> 5, padded_g)]));
+                                const auto q = reinterpret_cast<const std::int8_t*>(
+                                    codes)[volta_qpn_q8_code_byte_offset(row, ci, padded_g)];
+                                val = fmaf(__bfloat162float(xt[ci]), static_cast<float>(q) * sc,
+                                           val);
+                            }
+                        } else {
+                            const auto* qr = reinterpret_cast<const std::int8_t*>(
+                                codes + static_cast<std::int64_t>(row) * padded_k);
+                            const auto* sr = scales + static_cast<std::int64_t>(row) * padded_g;
+                            for (int ci = lane; ci < k; ci += 32) {
+                                const float sc = __half2float(__ushort_as_half(sr[ci >> 5]));
+                                val = fmaf(__bfloat162float(xt[ci]),
+                                           static_cast<float>(qr[ci]) * sc, val);
+                            }
+                        }
+                        val = common::warp_reduce_sum(val);
+                    }
+                    if (lane == 0) {
+                        smem.cs[warp][ltok * 32 + volta_qpn_partial_col(ltok, local)] = val;
+                    }
+                }
+            }
+            __syncwarp();
+        }
+        for (int e = lane; e < warp_tokens * 16; e += 32) {
+            const int ltok  = e >> 4;
+            const int local = e & 15;
+            const int row   = qpn_logical_row<true>(local, rows);
+            if (row < (rows >> 1)) {
+                out.store_pair(row, warp_tok0 + ltok,
+                               smem.cs[warp][ltok * 32 + volta_qpn_partial_col(ltok, local)],
+                               smem.cs[warp][ltok * 32 + volta_qpn_partial_col(ltok, local + 16)]);
+            }
+        }
+    } else {
+        const int row0 = static_cast<int>(blockIdx.x) * 32;
+        const int out_rows[4]{
+            row0 + qp * 8 + (lane & 2) + 0,
+            row0 + qp * 8 + (lane & 2) + 1,
+            row0 + qp * 8 + (lane & 2) + 4,
+            row0 + qp * 8 + (lane & 2) + 5,
+        };
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok_in_tile = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int otok        = warp_tok0 + tok_in_tile;
+            const int ri          = ((i >> 2) << 1) | (i & 1);
+            const int row         = out_rows[ri];
+            if (otok < tokens && s_tok_fb[otok] == 0u && row < rows) {
+                out.store(row, otok, acc[i]);
+            }
+        }
+        if (__builtin_expect(warp_has_fb, false)) {
+            const int warp_tokens = min(8, max(0, tokens - warp_tok0));
+            for (int lt = 0; lt < warp_tokens; ++lt) {
+                const int otok = warp_tok0 + lt;
+                if (!s_tok_fb[otok]) { continue; }
+                const auto* xt = x + static_cast<std::int64_t>(otok) * k;
+                for (int local = 0; local < 32; ++local) {
+                    const int row = row0 + local;
+                    if (row >= rows) { continue; }
+                    float val = 0.0f;
+                    if constexpr (Prepacked) {
+                        for (int ci = lane; ci < k; ci += 32) {
+                            const float sc = __half2float(__ushort_as_half(
+                                scales[volta_qpn_q8_scale_index(row, ci >> 5, padded_g)]));
+                            const auto q = reinterpret_cast<const std::int8_t*>(
+                                codes)[volta_qpn_q8_code_byte_offset(row, ci, padded_g)];
+                            val = fmaf(__bfloat162float(xt[ci]), static_cast<float>(q) * sc, val);
+                        }
+                    } else {
+                        const auto* qr = reinterpret_cast<const std::int8_t*>(
+                            codes + static_cast<std::int64_t>(row) * padded_k);
+                        const auto* sr = scales + static_cast<std::int64_t>(row) * padded_g;
+                        for (int ci = lane; ci < k; ci += 32) {
+                            const float sc = __half2float(__ushort_as_half(sr[ci >> 5]));
+                            val = fmaf(__bfloat162float(xt[ci]), static_cast<float>(qr[ci]) * sc,
+                                       val);
+                        }
+                    }
+                    val = common::warp_reduce_sum(val);
+                    if (lane == 0) { out.store(row, otok, val); }
+                }
             }
         }
     }
@@ -2018,12 +2279,25 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
         }
     }
 
-    // Thin-M 17 <= T <= 32 single-pass weight read on wide VoltaQpn matrices (C=4 DFlash2).
+    // Thin-M 17 <= T <= 32 single-pass weight read on VoltaQpn matrices (C=4 DFlash2).
     if constexpr (!kPaired) {
-        if (prepacked && tokens > 16 && tokens <= 32 && w.n >= 4096) {
+        if (prepacked && tokens > 16 && tokens <= 32 && w.n >= 2048) {
             const dim3 grid(static_cast<unsigned>(w.n / 32), 1u);
-            volta_thin_qpn_fp8_hmma_kernel<<<grid, 128, 0, stream>>>(
-                xp, codes, scales, out, w.n, w.k, tokens);
+            const bool can_stage = (ws != nullptr) &&
+                                   (ws->remaining_bytes() >= x_fp16_bytes + x_fb_bytes + 256ULL);
+            if (can_stage) {
+                auto scope   = ws->scope();
+                auto* x_fp16 = reinterpret_cast<half*>(ws->alloc_bytes(x_fp16_bytes, 256ULL).data);
+                auto* x_fb   = reinterpret_cast<std::uint8_t*>(ws->alloc_bytes(x_fb_bytes, 256ULL).data);
+                v100_gemv_stage_x_fp16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(
+                    xp, x_fp16, x_fb, w.k, tokens);
+                CUDA_CHECK(cudaGetLastError());
+                volta_thin_qpn_fp8_hmma_kernel<true><<<grid, 128, 0, stream>>>(
+                    xp, x_fp16, x_fb, codes, scales, out, w.n, w.k, tokens);
+            } else {
+                volta_thin_qpn_fp8_hmma_kernel<false><<<grid, 128, 0, stream>>>(
+                    xp, nullptr, nullptr, codes, scales, out, w.n, w.k, tokens);
+            }
             CUDA_CHECK(cudaGetLastError());
             return true;
         }
@@ -2070,7 +2344,7 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
 template <OutKind Kind, class OutDev>
 bool try_launch_q8_hmma_common(const Tensor& x, const Weight& w, OutDev out, int tokens,
                                WorkspaceArena* ws, cudaStream_t stream) {
-    if (w.qtype != QType::Q8_G32_FP16 || tokens < 2 || tokens > 16 || (w.k % 64) != 0) {
+    if (w.qtype != QType::Q8_G32_FP16 || tokens < 2 || tokens > 32 || (w.k % 64) != 0) {
         return false;
     }
     constexpr bool kPaired = (Kind == OutKind::Swiglu);
@@ -2085,6 +2359,31 @@ bool try_launch_q8_hmma_common(const Tensor& x, const Weight& w, OutDev out, int
         common::align_up<256>(static_cast<std::size_t>(tokens) * static_cast<std::size_t>(w.k) *
                               sizeof(half));
     const std::size_t x_fb_bytes = common::align_up<256>(static_cast<std::size_t>(tokens));
+
+    if (tokens > 16) {
+        const unsigned gx = static_cast<unsigned>(common::div_up(w.n, 32));
+        const bool can_stage =
+            (ws != nullptr) && (ws->remaining_bytes() >= x_fp16_bytes + x_fb_bytes + 256ULL);
+        auto launch_thin = [&]<bool Pre, bool Staged>(const half* xh, const std::uint8_t* xfb) {
+            volta_thin_qpn_q8_hmma_kernel<Pre, Staged, Kind><<<dim3(gx, 1u), 128, 0, stream>>>(
+                xp, xh, xfb, codes, scales, out, w.n, w.k, pad_k, tokens);
+        };
+        if (can_stage) {
+            auto scope   = ws->scope();
+            auto* x_fp16 = reinterpret_cast<half*>(ws->alloc_bytes(x_fp16_bytes, 256ULL).data);
+            auto* x_fb   = reinterpret_cast<std::uint8_t*>(ws->alloc_bytes(x_fb_bytes, 256ULL).data);
+            v100_gemv_stage_x_fp16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(
+                xp, x_fp16, x_fb, w.k, tokens);
+            CUDA_CHECK(cudaGetLastError());
+            if (prepacked) { launch_thin.template operator()<true, true>(x_fp16, x_fb); }
+            else { launch_thin.template operator()<false, true>(x_fp16, x_fb); }
+        } else {
+            if (prepacked) { launch_thin.template operator()<true, false>(nullptr, nullptr); }
+            else { launch_thin.template operator()<false, false>(nullptr, nullptr); }
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
 
     // Narrow-N, wide-K Split-K=5 on Linear (e.g. DFlash2 o_proj 2048x4096, down 2048x6144, fc 2048x10240).
     if constexpr (Kind == OutKind::Linear) {

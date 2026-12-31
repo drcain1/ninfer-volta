@@ -1,6 +1,7 @@
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/convert.cuh"
+#include "shared/cuda/primitives/launch.h"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
@@ -924,9 +925,665 @@ __launch_bounds__(256, 2) __global__
 }
 
 // ============================================================================
+// Batched Volta HMMA.884 Prefill QSA Indexer (Width=32 queries/CTA, 512 threads,
+// 16 warps x 2 queries/warp = 8 Q rows/warp -> 32x less K GMEM traffic!)
+// ============================================================================
+constexpr int kPrefillWidth      = Layout::query_width; // 32
+constexpr int kPrefillPitch      = Layout::row_keys;    // 960
+constexpr int kPrefillShortOff   = 1024;                // u32 offset (512 u64) -> disjoint from buf[0..511]!
+constexpr int kPrefillShortCols  = kPrefillPitch * 2 - kPrefillShortOff; // 896
+constexpr int kPrefillKeyCols    = 64;
+
+__device__ __forceinline__ int v100_idx_swizzle_chunk(int row, int chunk) {
+    return chunk ^ ((row & 3) | (((row >> 3) & 1) << 2));
+}
+
+__device__ __forceinline__ void v100_idx_bf16x8_to_f16x8(uint4 raw, __half* dst,
+                                                          unsigned& ovf, unsigned& max_u) {
+    const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
+    __align__(16) __half2 h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned lo = ws[j] & 0x7fffU;
+        const unsigned hi = (ws[j] >> 16) & 0x7fffU;
+        max_u             = max(max_u, max(lo, hi));
+        const float2 f    = common::bf16x2_bits_to_float2(ws[j]);
+        h[j]              = __floats2half2_rn(f.x * 16.0F, f.y * 16.0F);
+        ovf |= (lo >= 0x4580U || hi >= 0x4580U) ? 1U : 0U;
+    }
+    common::store_vec(dst, *reinterpret_cast<const uint4*>(h));
+}
+
+__device__ __forceinline__ Key v100_warp_select(Key* data, int count, int k, int* hist) {
+    constexpr int items = kPrefillPitch / 32; // 30
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    unsigned mask       = 0U;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        if (lane + j * 32 < count) { mask |= (1U << j); }
+    }
+    int need      = k;
+    Key threshold = 0ULL;
+    while (true) {
+        Key hi = 0ULL, lo = ~Key(0);
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            if (mask & (1U << j)) {
+                const Key kv = data[lane + j * 32];
+                hi           = max(hi, kv);
+                lo           = min(lo, kv);
+            }
+        }
+        const unsigned high = common::warp_reduce_max_u32(static_cast<unsigned>(hi >> 32));
+        const unsigned low  = warp_reduce_min_u32(static_cast<unsigned>(lo >> 32));
+        const unsigned mx   = common::warp_reduce_max_u32(
+            high == static_cast<unsigned>(hi >> 32) ? static_cast<unsigned>(hi) : 0U);
+        const unsigned mn   = warp_reduce_min_u32(
+            low == static_cast<unsigned>(lo >> 32) ? static_cast<unsigned>(lo) : full);
+        const Key largest  = (static_cast<Key>(high) << 32) | mx;
+        const Key smallest = (static_cast<Key>(low) << 32) | mn;
+        if (need == 1 || largest == smallest) {
+            threshold = largest;
+            break;
+        }
+        const int shift = max(0, 57 - static_cast<int>(__clzll(largest ^ smallest)));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { hist[lane * 4 + j] = 0; }
+        __syncwarp();
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            if (mask & (1U << j)) {
+                atomicAdd(&hist[(data[lane + j * 32] >> shift) & 127], 1);
+            }
+        }
+        __syncwarp();
+        const int b  = 127 - lane * 4;
+        const int a0 = hist[b];
+        const int c0 = hist[b - 1];
+        const int d0 = hist[b - 2];
+        const int e0 = hist[b - 3];
+        int sum      = a0 + c0 + d0 + e0;
+#pragma unroll
+        for (int s = 1; s < 32; s <<= 1) {
+            const int x = __shfl_up_sync(full, sum, s);
+            if (lane >= s) { sum += x; }
+        }
+        int before     = sum - a0 - c0 - d0 - e0;
+        const int best = __ffs(__ballot_sync(full, sum >= need)) - 1;
+        int bucket     = b;
+        if (need > before + a0) {
+            before += a0;
+            --bucket;
+            if (need > before + c0) {
+                before += c0;
+                --bucket;
+                if (need > before + d0) {
+                    before += d0;
+                    --bucket;
+                }
+            }
+        }
+        need -= __shfl_sync(full, before, best);
+        bucket = __shfl_sync(full, bucket, best);
+        if (shift == 0) {
+            threshold = (largest & ~Key(127)) | static_cast<Key>(bucket);
+            break;
+        }
+#pragma unroll
+        for (int j = 0; j < items; ++j) {
+            if ((mask & (1U << j)) &&
+                static_cast<int>((data[lane + j * 32] >> shift) & 127) != bucket) {
+                mask &= ~(1U << j);
+            }
+        }
+        __syncwarp();
+    }
+    int out_idx = 0;
+#pragma unroll
+    for (int j = 0; j < items; ++j) {
+        const int i         = lane + j * 32;
+        const Key kv        = (i < count) ? data[i] : 0ULL;
+        const bool keep     = (i < count) && (kv >= threshold);
+        const unsigned live = __ballot_sync(full, keep);
+        const int dst       = out_idx + __popc(live & ((1U << lane) - 1U));
+        out_idx += __popc(live);
+        __syncwarp();
+        if (keep) { data[dst] = kv; }
+    }
+    __syncwarp();
+    return threshold;
+}
+
+__device__ __forceinline__ void v100_short_select(Key* buf, int start, int n, int k, int* hist) {
+    constexpr int items = kPrefillShortCols / 32; // 28
+    const int lane      = static_cast<int>(threadIdx.x) & 31;
+    const auto* src     = reinterpret_cast<const unsigned*>(buf) + kPrefillShortOff;
+    unsigned hi         = 0U;
+    for (int j = 0; j < items; ++j) {
+        const int i = j * 32 + lane;
+        if (i < n) { hi = max(hi, src[i]); }
+    }
+    hi = common::warp_reduce_max_u32(hi);
+    if (n <= k) {
+        for (int j = 0; j < items; ++j) {
+            const int i = j * 32 + lane;
+            if (i < n) {
+                buf[i] = (static_cast<Key>(src[i]) << 32) | ~static_cast<unsigned>(start + i);
+            }
+        }
+        for (int i = n + lane; i < k; i += 32) { buf[i] = 0ULL; }
+        __syncwarp();
+        return;
+    }
+
+    int need      = k;
+    unsigned base = 0U, end = full;
+    int last      = n;
+    for (int pass = -1; pass < 5; ++pass) {
+        const unsigned anchor = hi - min(hi, (4U << 23) - 1U);
+        const int shift       = pass < 0 ? 18 : max(0, 25 - pass * 7);
+        const unsigned origin = pass < 0 ? anchor : base;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { hist[lane * 4 + j] = 0; }
+        __syncwarp();
+        for (int j = 0; j < items; ++j) {
+            const int i = j * 32 + lane;
+            if (i < n) {
+                const unsigned sc = src[i];
+                if (sc - base <= end - base) {
+                    const unsigned bucket = (max(sc, origin) - origin) >> shift;
+                    if (bucket) { atomicAdd(&hist[bucket], 1); }
+                }
+            }
+        }
+        __syncwarp();
+        int b   = 127 - lane * 4;
+        int x   = hist[b] + hist[b - 1] + hist[b - 2] + hist[b - 3];
+        int sum = x;
+#pragma unroll
+        for (int s = 1; s < 32; s <<= 1) {
+            const int v = __shfl_up_sync(full, sum, s);
+            if (lane >= s) { sum += v; }
+        }
+        const int total = __shfl_sync(full, sum, 31);
+        if (total < need) {
+            if (pass == -1) {
+                __syncwarp();
+                continue;
+            }
+            base = origin;
+            end  = min(end, base + ((1U << shift) - 1U));
+            need -= total;
+            __syncwarp();
+            continue;
+        }
+        int before      = sum - x;
+        const int owner = __ffs(__ballot_sync(full, sum >= need)) - 1;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int cnt = hist[b];
+            if (before + cnt < need) {
+                before += cnt;
+                --b;
+            }
+        }
+        const unsigned cut = static_cast<unsigned>(__shfl_sync(full, b, owner));
+        need -= __shfl_sync(full, before, owner);
+        base    = origin + (cut << shift);
+        end     = min(end, base + ((1U << shift) - 1U));
+        int cnt = hist[cut];
+        __syncwarp();
+        if (need == cnt) {
+            need = 0;
+            break;
+        }
+        if (cnt <= 32) {
+            unsigned fill = 0U;
+            for (int j = 0; j < items; ++j) {
+                const int i         = j * 32 + lane;
+                const unsigned sc   = (i < n) ? src[i] : 0U;
+                const bool cand     = (i < n) && (sc >= base) && (sc <= end);
+                const unsigned live = __ballot_sync(full, cand);
+                if (cand) {
+                    const int idx  = static_cast<int>(fill) + __popc(live & ((1U << lane) - 1U));
+                    hist[idx]      = static_cast<int>(sc);
+                    hist[idx + 32] = i;
+                }
+                fill += __popc(live);
+            }
+            __syncwarp();
+            const unsigned mine = lane < cnt ? static_cast<unsigned>(hist[lane]) : 0U;
+            int better          = 0;
+#pragma unroll 8
+            for (int j = 0; j < cnt; ++j) {
+                const unsigned val = static_cast<unsigned>(hist[j]);
+                better += static_cast<int>(val > mine || (val == mine && j < lane));
+            }
+            const int ow = __ffs(__ballot_sync(full, lane < cnt && better == need - 1)) - 1;
+            base         = __shfl_sync(full, mine, ow);
+            last         = hist[ow + 32];
+            need         = 0;
+            break;
+        }
+        if (pass == -1) { pass = 1; }
+    }
+    if (need > 0) {
+        for (int j = 0; j < items; ++j) {
+            const int i         = j * 32 + lane;
+            const unsigned sc   = (i < n) ? src[i] : 0U;
+            const unsigned ties = __ballot_sync(full, i < n && sc == base);
+            if (need > 0 && __popc(ties) >= need) {
+                const int ow = __ffs(__ballot_sync(
+                                   full, i < n && sc == base &&
+                                             __popc(ties & ((1U << lane) - 1U)) == need - 1)) -
+                               1;
+                last = j * 32 + ow;
+            }
+            need -= __popc(ties);
+        }
+    }
+    int index = 0;
+    for (int j = 0; j < items; ++j) {
+        const int i         = j * 32 + lane;
+        const unsigned v    = (i < n) ? src[i] : 0U;
+        const bool take     = (i < n) && (v > base || (v == base && i <= last));
+        const unsigned live = __ballot_sync(full, take);
+        if (take) {
+            buf[index + __popc(live & ((1U << lane) - 1U))] =
+                (static_cast<Key>(v) << 32) | ~static_cast<unsigned>(start + i);
+        }
+        index += __popc(live);
+    }
+    __syncwarp();
+}
+
+__global__ void indexer_plan_prefill32_kernel(const __grid_constant__ IndexerLaunchArgs a) {
+    __shared__ int sums[32], n, base, shortest, longest;
+    __shared__ unsigned long long total;
+    __shared__ unsigned long long order[1024];
+    const int tid = static_cast<int>(threadIdx.x);
+
+    if (tid == 0) {
+        n        = 0;
+        total    = 0ULL;
+        base     = 0;
+        shortest = INT_MAX;
+        longest  = 0;
+    }
+    for (int q = tid; q < a.queries; q += static_cast<int>(blockDim.x)) { a.query_tile[q] = -1; }
+    __syncthreads();
+
+    const int per_seq = idiv_up(a.tokens, kPrefillWidth);
+    const int limit   = a.is_ragged ? a.queries : per_seq * a.batch;
+    for (int i = tid; i < limit; i += static_cast<int>(blockDim.x)) {
+        int seq, start, end;
+        if (a.is_ragged) {
+            seq = find_ragged_seg(a.cu_seqlens, a.num_seqs, i);
+            if ((i - a.cu_seqlens[seq]) % kPrefillWidth) { continue; }
+            start = i;
+            end   = min(start + kPrefillWidth, a.cu_seqlens[seq + 1]);
+        } else {
+            seq   = i / per_seq;
+            start = seq * a.tokens + (i % per_seq) * kPrefillWidth;
+            end   = min(start + kPrefillWidth, (seq + 1) * a.tokens);
+        }
+        int vg = 0;
+        for (int q = start; q < end; ++q) { vg = max(vg, global_visibility(a, q)); }
+        if (vg <= a.geom.top_k) { continue; }
+        const int j            = atomicAdd(&n, 1);
+        a.tiles[a.queries + j] = {start, end - start, a.table_rows[seq], vg, 0, 1};
+        atomicAdd(&total, static_cast<unsigned long long>(vg));
+        atomicMin(&shortest, vg);
+        atomicMax(&longest, vg);
+        if (j < 1024) {
+            order[j] = (static_cast<unsigned long long>(vg) << 32) | static_cast<unsigned>(j);
+        }
+    }
+    __syncthreads();
+
+    int size        = 1;
+    const bool sort = (shortest < longest);
+    if (sort && n <= 1024) {
+        while (size < n) { size <<= 1; }
+    }
+    for (int i = tid + n; i < size; i += static_cast<int>(blockDim.x)) { order[i] = 0ULL; }
+    __syncthreads();
+    for (int k = 2; k <= size; k <<= 1) {
+        for (int d = k >> 1; d > 0; d >>= 1) {
+            for (int i = tid; i < (size >> 1); i += static_cast<int>(blockDim.x)) {
+                const int l  = ((i * 2) & -(2 * d)) + (i & (d - 1));
+                const auto x = order[l], y = order[l + d];
+                order[l]     = (l & k) ? min(x, y) : max(x, y);
+                order[l + d] = (l & k) ? max(x, y) : min(x, y);
+            }
+            __syncthreads();
+        }
+    }
+
+    Tile* src = a.tiles + a.queries;
+    if (sort && n > 1024) {
+        Tile* dst = a.tiles;
+        for (int run = 1; run < n; run <<= 1) {
+            for (int i = tid; i < n; i += static_cast<int>(blockDim.x)) {
+                const int start = (i & -run) ^ run;
+                int lo = min(start, n), hi = min(start + run, n);
+                const auto item = src[i];
+                while (lo < hi) {
+                    const int mid = (lo + hi) >> 1;
+                    const int v   = src[mid].visible;
+                    if (v > item.visible || (v == item.visible && start < i)) { lo = mid + 1; }
+                    else { hi = mid; }
+                }
+                dst[(i & -(run * 2)) + (i & (run - 1)) + (lo - min(start, n))] = item;
+            }
+            __syncthreads();
+            Tile* tmp = dst;
+            dst       = src;
+            src       = tmp;
+        }
+    }
+
+    const int max_s = min(16, max_indexer_parts(a.geom.top_k));
+    for (int off = 0; off < n; off += static_cast<int>(blockDim.x)) {
+        const int i = off + tid;
+        Tile tile{};
+        if (i < n) {
+            const int j = (sort && n <= 1024) ? static_cast<int>(order[i] & 0xffffffffULL) : i;
+            tile        = src[j];
+            if (n < a.pool && total > 0ULL) {
+                const int share =
+                    1 + static_cast<int>(
+                            (static_cast<unsigned long long>(a.pool - n) * tile.visible) / total);
+                tile.splits = min(min(max_s, share), max(1, tile.visible / 512));
+            }
+        }
+        const int idx = block_prefix_s32(tile.splits, sums);
+        tile.base     = base + idx;
+        __syncthreads();
+        if (tid == static_cast<int>(blockDim.x) - 1) { base = tile.base + tile.splits; }
+        if (i < n) {
+            a.tiles[i] = tile;
+            for (int q = tile.first; q < tile.first + tile.count; ++q) { a.query_tile[q] = i; }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) { *a.plan = {n, a.pool, base}; }
+}
+
+__launch_bounds__(512, 1) __global__
+    void indexer_prefill32_v100_hmma_kernel(const __grid_constant__ IndexerLaunchArgs a) {
+    constexpr int kThreads = 512;
+    constexpr int kChunks  = 16; // 128 / 8
+
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    __half* s_q = reinterpret_cast<__half*>(smem_raw);             // 128 * 128 * 2 = 32 KiB
+    __half* s_k = s_q + kPrefillWidth * 4 * 128;                   //  64 * 128 * 2 = 16 KiB
+    int* s_hist = reinterpret_cast<int*>(s_k + kPrefillKeyCols * 128); // 16 * 128 * 4 = 8 KiB
+    __shared__ float s_q_w[kPrefillWidth][4];
+    __shared__ int s_vis[kPrefillWidth];
+    __shared__ int s_next;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int qp   = (lane >> 2) & 3;
+    const int r    = (lane & 3) + ((lane >> 4) << 2);
+    const int k    = a.geom.top_k;
+
+    if (tid == 0) { ninfer::pdl::trigger_dependents(); }
+
+    int slot = static_cast<int>(blockIdx.x);
+    while (slot >= 0) {
+        const Tile tile = planned_tile(a, slot);
+        if (tile.splits <= 0) { break; }
+
+        const int part   = slot - tile.base;
+        const int chunks = idiv_up(tile.visible, kPrefillKeyCols);
+        const int begin  = kPrefillKeyCols * (part * chunks / tile.splits);
+        const int end    = min(tile.visible, kPrefillKeyCols * ((part + 1) * chunks / tile.splits));
+
+        if (tid < kPrefillWidth) {
+            const int v = (tid < tile.count) ? global_visibility(a, tile.first + tid) : 0;
+            s_vis[tid]  = (v > k) ? v : 0;
+            for (int h = 0; h < 4; ++h) {
+                s_q_w[tid][h] = (v > k) ? load_head_weight(a, tile.first + tid, h) : 0.0F;
+            }
+        }
+        __syncthreads();
+
+        // Stage Q [32 * 4, 128] BF16 -> scaled FP16 (x16) into swizzled s_q
+        // Only flag fallback on overflow/NaN/Inf (>= 0x4580) or an entire all-tiny row (< 0x3500).
+        const unsigned hmask = 0xffffU << (lane & 16);
+        unsigned q_issue_loc = 0U;
+        for (int i = tid; i < kPrefillWidth * 4 * kChunks; i += kThreads) {
+            const int q_row = i / kChunks;
+            const int chunk = i & (kChunks - 1);
+            const int t_rel = q_row >> 2;
+            const int head  = q_row & 3;
+            uint4 raw{0U, 0U, 0U, 0U};
+            if (s_vis[t_rel] > 0) {
+                const auto* src = static_cast<const __nv_bfloat16*>(a.index_query) +
+                                  (static_cast<std::int64_t>(tile.first + t_rel) * 4 + head) * 128 +
+                                  chunk * 8;
+                raw = common::load_ldg<uint4>(src);
+            }
+            const int swz = v100_idx_swizzle_chunk(q_row, chunk);
+            unsigned ovf = 0U, max_u = 0U;
+            v100_idx_bf16x8_to_f16x8(raw, s_q + q_row * 128 + swz * 8, ovf, max_u);
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                max_u = max(max_u, __shfl_xor_sync(hmask, max_u, off));
+                ovf |= __shfl_xor_sync(hmask, ovf, off);
+            }
+            if (ovf != 0U || (max_u != 0U && max_u < 0x3500U)) { q_issue_loc = 1U; }
+        }
+        const bool q_any_issue = (__syncthreads_or(q_issue_loc != 0U) != 0);
+
+        const int q0          = tile.first + warp * 2;
+        const int vis0        = s_vis[warp * 2];
+        const int vis1        = s_vis[warp * 2 + 1];
+        const int buf_slot    = (tile.splits > 1) ? slot : static_cast<int>(blockIdx.x);
+        Key* buf              = a.ws_cands + (static_cast<std::size_t>(buf_slot) * kPrefillWidth +
+                                              warp * 2) *
+                                                 kPrefillPitch;
+        int* my_hist          = s_hist + warp * 128;
+
+        const float w_even = (lane & 16) ? s_q_w[warp * 2 + 1][lane & 1]
+                                         : s_q_w[warp * 2][lane & 1];
+        const float w_odd  = (lane & 16) ? s_q_w[warp * 2 + 1][(lane & 1) | 2]
+                                         : s_q_w[warp * 2][(lane & 1) | 2];
+        const int shfl_src0 = ((lane >> 3) << 2) | (lane & 3);
+        const int shfl_hi4  = (lane >> 2) & 1;
+
+        auto load_k_tile_regs = [&](int g0, uint4 (&k_reg)[2]) {
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                const int i     = tid + u * kThreads;
+                const int row   = i >> 4;
+                const int chunk = i & 15;
+                if (g0 + row < end) {
+                    const int g_abs        = g0 + row;
+                    const std::uint8_t* pg = resolve_page_ptr(
+                        a.track, tile.row, static_cast<std::uint32_t>(g_abs >> 4));
+                    const auto* src = reinterpret_cast<const __nv_bfloat16*>(
+                                          pg + a.track.key_data_off) +
+                                      static_cast<std::size_t>(g_abs & 15) * 128 + chunk * 8;
+                    k_reg[u] = common::load_ldg<uint4>(src);
+                } else {
+                    k_reg[u] = make_uint4(0U, 0U, 0U, 0U);
+                }
+            }
+        };
+
+        auto scan = [&]<bool ShortPart>() {
+            Key cut[2]{0ULL, 0ULL};
+            int n[2]{0, 0};
+
+            uint4 k_reg[2];
+            if (begin < end) { load_k_tile_regs(begin, k_reg); }
+
+            for (int g0 = begin; g0 < end; g0 += kPrefillKeyCols) {
+                unsigned k_issue_loc = 0U;
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    const int i     = tid + u * kThreads;
+                    const int row   = i >> 4;
+                    const int chunk = i & 15;
+                    const int swz   = v100_idx_swizzle_chunk(row, chunk);
+                    unsigned ovf = 0U, max_u = 0U;
+                    v100_idx_bf16x8_to_f16x8(k_reg[u], s_k + row * 128 + swz * 8, ovf, max_u);
+#pragma unroll
+                    for (int off = 8; off > 0; off >>= 1) {
+                        max_u = max(max_u, __shfl_xor_sync(hmask, max_u, off));
+                        ovf |= __shfl_xor_sync(hmask, ovf, off);
+                    }
+                    if (ovf != 0U || (max_u != 0U && max_u < 0x3500U)) { k_issue_loc = 1U; }
+                }
+                const bool any_issue = (__syncthreads_or(k_issue_loc != 0U) != 0) || q_any_issue;
+
+                const int next_g0 = g0 + kPrefillKeyCols;
+                if (next_g0 < end) { load_k_tile_regs(next_g0, k_reg); }
+
+                float acc[2][8]{};
+                if (!any_issue) {
+#pragma unroll 4
+                    for (int chunk = 0; chunk < kChunks; ++chunk) {
+                        const int qr = warp * 8 + r;
+                        const int qsw = v100_idx_swizzle_chunk(qr, chunk);
+                        const uint4 av = common::load_vec<uint4>(s_q + qr * 128 + qsw * 8);
+                        const int kr0  = qp * 8 + r;
+                        const int kr1  = 32 + kr0;
+                        const uint4 b0 =
+                            common::load_vec<uint4>(s_k + kr0 * 128 +
+                                                    v100_idx_swizzle_chunk(kr0, chunk) * 8);
+                        const uint4 b1 =
+                            common::load_vec<uint4>(s_k + kr1 * 128 +
+                                                    v100_idx_swizzle_chunk(kr1, chunk) * 8);
+                        hmma_row_col(acc[0], av.x, av.y, b0.x, b0.y);
+                        hmma_row_col(acc[1], av.x, av.y, b1.x, b1.y);
+                        hmma_row_col(acc[0], av.z, av.w, b0.z, b0.w);
+                        hmma_row_col(acc[1], av.z, av.w, b1.z, b1.w);
+                    }
+                }
+
+                constexpr float kInv256 = 1.0F / 256.0F;
+#pragma unroll
+                for (int kh = 0; kh < 2; ++kh) {
+                    const int g_abs = g0 + kh * 32 + lane;
+                    float out0, out1;
+                    if (__builtin_expect(!any_issue, true)) {
+                        const float(&d)[8] = acc[kh];
+                        float s0 = w_even * fmaxf(d[0], 0.0F) + w_odd * fmaxf(d[2], 0.0F);
+                        float s1 = w_even * fmaxf(d[1], 0.0F) + w_odd * fmaxf(d[3], 0.0F);
+                        float s4 = w_even * fmaxf(d[4], 0.0F) + w_odd * fmaxf(d[6], 0.0F);
+                        float s5 = w_even * fmaxf(d[5], 0.0F) + w_odd * fmaxf(d[7], 0.0F);
+                        s0 += __shfl_xor_sync(full, s0, 1);
+                        s1 += __shfl_xor_sync(full, s1, 1);
+                        s4 += __shfl_xor_sync(full, s4, 1);
+                        s5 += __shfl_xor_sync(full, s5, 1);
+                        const float v0   = (lane & 1) ? s1 : s0;
+                        const float v4   = (lane & 1) ? s5 : s4;
+                        const float sv0a = __shfl_sync(full, v0, shfl_src0);
+                        const float sv0b = __shfl_sync(full, v4, shfl_src0);
+                        const float sv1a = __shfl_sync(full, v0, shfl_src0 | 16);
+                        const float sv1b = __shfl_sync(full, v4, shfl_src0 | 16);
+                        out0             = (shfl_hi4 ? sv0b : sv0a) * kInv256;
+                        out1             = (shfl_hi4 ? sv1b : sv1a) * kInv256;
+                    } else {
+                        out0 = (g_abs < vis0 && g_abs < end)
+                                   ? score_single_block_generic<false>(a, q0, tile.row, g_abs)
+                                   : 0.0F;
+                        out1 = (g_abs < vis1 && g_abs < end)
+                                   ? score_single_block_generic<false>(a, q0 + 1, tile.row, g_abs)
+                                   : 0.0F;
+                    }
+
+                    if constexpr (ShortPart) {
+                        if (g_abs < end) {
+                            if (g_abs < vis0) {
+                                (reinterpret_cast<unsigned*>(buf) + kPrefillShortOff)[g_abs - begin] =
+                                    isnan(out0) ? 0U : float_to_ordered_u32(out0);
+                            }
+                            if (g_abs < vis1) {
+                                (reinterpret_cast<unsigned*>(buf + kPrefillPitch) +
+                                 kPrefillShortOff)[g_abs - begin] =
+                                    isnan(out1) ? 0U : float_to_ordered_u32(out1);
+                            }
+                        }
+                    } else {
+                        const Key k0 = pack_score_key(out0, static_cast<std::uint32_t>(g_abs));
+                        const Key k1 = pack_score_key(out1, static_cast<std::uint32_t>(g_abs));
+                        const bool keep0 = (g_abs < end) && (g_abs < vis0) && (k0 > cut[0]);
+                        const bool keep1 = (g_abs < end) && (g_abs < vis1) && (k1 > cut[1]);
+                        const unsigned live0 = __ballot_sync(full, keep0);
+                        const unsigned live1 = __ballot_sync(full, keep1);
+                        if (keep0) {
+                            buf[n[0] + __popc(live0 & ((1U << lane) - 1U))] = k0;
+                        }
+                        if (keep1) {
+                            buf[kPrefillPitch + n[1] + __popc(live1 & ((1U << lane) - 1U))] = k1;
+                        }
+                        n[0] += __popc(live0);
+                        n[1] += __popc(live1);
+                    }
+                }
+
+                if constexpr (!ShortPart) {
+                    if (n[0] > kPrefillPitch - kPrefillKeyCols ||
+                        n[1] > kPrefillPitch - kPrefillKeyCols || next_g0 >= end) {
+                        __syncwarp();
+#pragma unroll
+                        for (int j = 0; j < 2; ++j) {
+                            if (n[j] > k) {
+                                cut[j] = v100_warp_select(buf + j * kPrefillPitch, n[j], k, my_hist);
+                                n[j]   = k;
+                            }
+                        }
+                    }
+                }
+                if (next_g0 < end) { __syncthreads(); }
+            }
+
+#pragma unroll 1
+            for (int j = 0; j < 2; ++j) {
+                Key* src        = buf + j * kPrefillPitch;
+                const int limit = j ? vis1 : vis0;
+                int filled      = j ? n[1] : n[0];
+                if constexpr (ShortPart) {
+                    if (limit > 0) {
+                        const int cnt_q = max(0, min(end, limit) - begin);
+                        __syncwarp();
+                        v100_short_select(src, begin, cnt_q, k, my_hist);
+                        filled = min(cnt_q, k);
+                    } else {
+                        filled = 0;
+                    }
+                }
+                if (tile.splits == 1) {
+                    if (limit > 0) {
+                        auto* dst = a.out_block_ids + static_cast<std::size_t>(q0 + j) * k;
+                        for (int i = lane; i < filled; i += 32) { dst[i] = unpack_block_id(src[i]); }
+                        if (lane == 0) { a.out_block_counts[q0 + j] = filled; }
+                    }
+                } else {
+                    for (int i = filled + lane; i < k; i += 32) { src[i] = 0ULL; }
+                }
+            }
+        };
+
+        if (end - begin <= kPrefillShortCols) {
+            scan.template operator()<true>();
+        } else {
+            scan.template operator()<false>();
+        }
+        slot = next_slot(a, s_next);
+    }
+}
+
+// ============================================================================
 // Final Merge + Regime 1 Initcheck-Safe Fast Path
 // ============================================================================
-template <bool Cp>
+template <bool Cp, int Width = 1, int Pitch = 0>
 __launch_bounds__(512) __global__
     void indexer_merge_kernel(const __grid_constant__ IndexerLaunchArgs a) {
     __shared__ TopKShared sm;
@@ -982,12 +1639,15 @@ __launch_bounds__(512) __global__
     if (t.splits <= 1) { return; }
 
     // Streaming merge across t.splits candidate lists (each of length k, up to 32 splits)
-    int n_kept = 0;
-    int s      = 0;
+    const int eff_pitch = (Pitch > 0) ? Pitch : k;
+    const int q_off     = (Width > 1) ? (q - t.first) : 0;
+    int n_kept          = 0;
+    int s               = 0;
     while (s < t.splits) {
         int n = n_kept;
         while (s < t.splits && n + k <= 4096) {
-            const Key* src = a.ws_cands + static_cast<std::size_t>(t.base + s) * k;
+            const Key* src =
+                a.ws_cands + (static_cast<std::size_t>(t.base + s) * Width + q_off) * eff_pitch;
             for (int i = tid; i < k; i += 512) { buf[n + i] = src[i]; }
             n += k;
             ++s;
@@ -1108,7 +1768,7 @@ __launch_bounds__(512) __global__
 } // namespace
 
 void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardwareProfile& hw,
-                                 int, cudaStream_t stream) {
+                                 int device, cudaStream_t stream) {
     if (a.queries <= 0) { return; }
     const bool cp = (a.track.cp_size > 1U) || (a.out_block_keys != nullptr);
 
@@ -1118,15 +1778,44 @@ void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardware
         CUDA_CHECK(cudaGetLastError());
     }
 
-    const int max_s    = max_indexer_parts(a.geom.top_k);
-    const int cap_slot = static_cast<int>(a.candidate_bytes / (sizeof(Key) * a.geom.top_k));
-    a.sm_count         = hw.sm_count > 0 ? hw.sm_count : 80;
-    a.pool             = std::max(1, std::min({a.queries * max_s, a.sm_count * 2, cap_slot}));
+    const int max_s = max_indexer_parts(a.geom.top_k);
+    a.sm_count      = hw.sm_count > 0 ? hw.sm_count : 80;
 
     const bool hmma_qsa = (a.geom.head_dim == 128 && a.geom.index_heads == 4 &&
                            !a.track.is_fp8 && a.track.blocks_per_page == 16);
     const bool hmma_kpool = (a.geom.head_dim == 128 && a.geom.index_heads == 32 &&
                              a.track.blocks_per_page == 16);
+
+    // Batched Width=32 Volta HMMA prefill path for QSA (reads each K block once for 32 queries!)
+    if (!cp && hmma_qsa && a.geom.top_k <= 512 && a.tokens >= kPrefillWidth &&
+        a.queries >= kPrefillWidth) {
+        const int cap_slot = static_cast<int>(
+            a.candidate_bytes / (sizeof(Key) * kPrefillPitch * kPrefillWidth));
+        if (cap_slot >= 1) {
+            const int tiles_est = idiv_up(a.queries, kPrefillWidth);
+            a.pool = std::max(1, std::min({tiles_est * std::min(16, max_s),
+                                           std::max(a.sm_count, 160), cap_slot}));
+            indexer_plan_prefill32_kernel<<<1, 512, 0, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+
+            constexpr int kPrefillSmem =
+                (kPrefillWidth * 4 * 128 + kPrefillKeyCols * 128) * static_cast<int>(sizeof(__half)) +
+                (kPrefillWidth / 2) * 128 * static_cast<int>(sizeof(int));
+            const int dyn_smem =
+                common::prepare_shared<kPrefillSmem, indexer_prefill32_v100_hmma_kernel, true,
+                                       true>(device);
+            indexer_prefill32_v100_hmma_kernel<<<a.pool, 512, dyn_smem, stream>>>(a);
+            CUDA_CHECK(cudaGetLastError());
+
+            CUDA_CHECK(ninfer::pdl::launch_dependent(
+                {dim3(static_cast<unsigned>(a.queries)), dim3(512), 0, stream},
+                indexer_merge_kernel<false, kPrefillWidth, kPrefillPitch>, a));
+            return;
+        }
+    }
+
+    const int cap_slot = static_cast<int>(a.candidate_bytes / (sizeof(Key) * a.geom.top_k));
+    a.pool             = std::max(1, std::min({a.queries * max_s, a.sm_count * 2, cap_slot}));
 
     auto run = [&]<bool Cp>() {
         indexer_plan_kernel<Cp><<<1, 512, 0, stream>>>(a);

@@ -1089,6 +1089,41 @@ inline constexpr std::int32_t kSwigluRowStrip   = 256;
 inline constexpr std::int32_t kSwigluTokenStrip = 256;
 inline constexpr std::size_t kSwigluCublasWs    = 1ULL << 20;
 
+struct CublasStripPlan {
+    int m_strip;
+    int t_strip;
+    bool stage_all_x;
+};
+
+CublasStripPlan choose_cublas_strips(int n, int tokens, int k_pad, std::size_t avail_bytes) {
+    const std::size_t k_p    = static_cast<std::size_t>(k_pad);
+    const std::size_t t_all  = static_cast<std::size_t>(common::round_up(tokens, 8));
+    auto needed = [&](int ms, int ts, bool all_x) -> std::size_t {
+        const std::size_t mp = static_cast<std::size_t>(common::round_up(ms, 8));
+        const std::size_t tp = static_cast<std::size_t>(common::round_up(ts, 8));
+        const std::size_t xp = all_x ? t_all : tp;
+        return common::align_up<256>(mp * k_p * sizeof(half)) +
+               common::align_up<256>(xp * k_p * sizeof(half)) +
+               common::align_up<256>(mp * tp * sizeof(float)) +
+               common::align_up<256>(mp) * 2ULL + common::align_up<256>(xp) * 2ULL +
+               common::align_up<256>(kCublasWorkspaceBytes) + 4096ULL;
+    };
+    struct Cand { int m; int t; bool all_x; };
+    const Cand cands[] = {
+        {std::min(n, 4096), std::min(tokens, 8192), true},
+        {std::min(n, 4096), std::min(tokens, 4096), true},
+        {std::min(n, 4096), std::min(tokens, 4096), false},
+        {std::min(n, 2048), std::min(tokens, 4096), true},
+        {std::min(n, 2048), std::min(tokens, 2048), true},
+    };
+    for (const auto& c : cands) {
+        if (needed(c.m, c.t, c.all_x) <= avail_bytes) {
+            return {c.m, c.t, c.all_x};
+        }
+    }
+    return {std::min(n, kLinearRowStrip), std::min(tokens, kLinearTokenStrip), false};
+}
+
 } // namespace
 
 std::size_t v100_linear_ws_bytes(QType qtype, QuantLayout, std::int32_t n, std::int32_t k,
@@ -1161,23 +1196,25 @@ void launch_v100_cublas_linear(const Tensor& x, const Weight& w, Tensor& out,
     const int tokens = x.ne[1];
     if (tokens <= 0) { return; }
 
-    auto scope             = workspace.scope();
-    const int m_strip_max  = std::min(w.n, kLinearRowStrip);
-    const int t_strip_max  = std::min(tokens, kLinearTokenStrip);
-    const int m_pad_max    = common::round_up(m_strip_max, 8);
-    const int t_pad_max    = common::round_up(t_strip_max, 8);
-    const int k_pad        = common::round_up(w.k, 8);
+    auto scope            = workspace.scope();
+    const int k_pad       = common::round_up(w.k, 8);
+    const auto plan       = choose_cublas_strips(w.n, tokens, k_pad, workspace.remaining_bytes());
+    const int m_strip_max = plan.m_strip;
+    const int t_strip_max = plan.t_strip;
+    const int m_pad_max   = common::round_up(m_strip_max, 8);
+    const int t_pad_max   = common::round_up(t_strip_max, 8);
+    const int x_pad_max   = plan.stage_all_x ? common::round_up(tokens, 8) : t_pad_max;
 
     auto* w_fp16 = reinterpret_cast<half*>(
         workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max) * k_pad * sizeof(half), 256ULL).data);
     auto* x_fp16 = reinterpret_cast<half*>(
-        workspace.alloc_bytes(static_cast<std::size_t>(t_pad_max) * k_pad * sizeof(half), 256ULL).data);
+        workspace.alloc_bytes(static_cast<std::size_t>(x_pad_max) * k_pad * sizeof(half), 256ULL).data);
     auto* c_f32 = reinterpret_cast<float*>(
         workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max) * t_pad_max * sizeof(float), 256ULL).data);
     auto* w_shift = reinterpret_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max), 256ULL).data);
     auto* w_fb    = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max), 256ULL).data);
-    auto* x_shift = reinterpret_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(t_pad_max), 256ULL).data);
-    auto* x_fb    = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(t_pad_max), 256ULL).data);
+    auto* x_shift = reinterpret_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(x_pad_max), 256ULL).data);
+    auto* x_fb    = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(x_pad_max), 256ULL).data);
     void* cb_ws   = workspace.alloc_bytes(kCublasWorkspaceBytes, 256ULL).data;
 
     const auto* x_ptr = static_cast<const __nv_bfloat16*>(x.data);
@@ -1189,6 +1226,37 @@ void launch_v100_cublas_linear(const Tensor& x, const Weight& w, Tensor& out,
     const WeightDevView wv = make_weight_dev_view(w);
     float global_alpha     = 1.0f;
     const int scale_mode   = cublas_weight_scale_mode(w, global_alpha);
+
+    if (plan.stage_all_x) {
+        stage_bf16_x_to_fp16_kernel<<<static_cast<unsigned>(x_pad_max), 128, 0, stream>>>(
+            x_ptr, w.k, k_pad, tokens, x_pad_max, x_fp16, x_shift, x_fb);
+        CUDA_CHECK(cudaGetLastError());
+
+        for (int row0 = 0; row0 < w.n; row0 += m_strip_max) {
+            const int m_cur = std::min(m_strip_max, w.n - row0);
+            const int m_pad = common::round_up(m_cur, 8);
+            stage_weight_strip(w, row0, m_cur, m_pad, k_pad, scale_mode, w_fp16, w_shift, w_fb,
+                               stream);
+
+            for (int t0 = 0; t0 < tokens; t0 += t_strip_max) {
+                const int t_cur = std::min(t_strip_max, tokens - t0);
+                const int t_pad = common::round_up(t_cur, 8);
+                cublas_gemm_f16_tn(w_fp16, k_pad,
+                                   x_fp16 + static_cast<std::int64_t>(t0) * k_pad, k_pad, c_f32,
+                                   m_pad, m_pad, t_pad, k_pad, 1.0f, 0.0f, cb_ws,
+                                   kCublasWorkspaceBytes, device_id, stream);
+
+                const bool vec4 = (m_cur & 3) == 0 && (row0 & 3) == 0 && (w.n & 3) == 0 && (m_pad & 3) == 0;
+                const std::int64_t elems = static_cast<std::int64_t>(vec4 ? (m_cur >> 2) : m_cur) * t_cur;
+                const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((elems + 255) / 256, 65535));
+                cublas_linear_epilogue_kernel<<<blocks, 256, 0, stream>>>(
+                    c_f32, w_shift, w_fb, x_shift + t0, x_fb + t0, x_ptr, wv, b_ptr, r_ptr, o_ptr,
+                    row0, m_cur, m_pad, t0, t_cur, scale_mode, global_alpha);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        return;
+    }
 
     for (int t0 = 0; t0 < tokens; t0 += t_strip_max) {
         const int t_cur = std::min(t_strip_max, tokens - t0);
@@ -1225,22 +1293,24 @@ void launch_v100_cublas_split(const Tensor& x, const Weight& w,
     if (tokens <= 0) { return; }
 
     auto scope            = workspace.scope();
-    const int m_strip_max = std::min(w.n, kLinearRowStrip);
-    const int t_strip_max = std::min(tokens, kLinearTokenStrip);
+    const int k_pad       = common::round_up(w.k, 8);
+    const auto splan      = choose_cublas_strips(w.n, tokens, k_pad, workspace.remaining_bytes());
+    const int m_strip_max = splan.m_strip;
+    const int t_strip_max = splan.t_strip;
     const int m_pad_max   = common::round_up(m_strip_max, 8);
     const int t_pad_max   = common::round_up(t_strip_max, 8);
-    const int k_pad       = common::round_up(w.k, 8);
+    const int x_pad_max   = splan.stage_all_x ? common::round_up(tokens, 8) : t_pad_max;
 
     auto* w_fp16 = reinterpret_cast<half*>(
         workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max) * k_pad * sizeof(half), 256ULL).data);
     auto* x_fp16 = reinterpret_cast<half*>(
-        workspace.alloc_bytes(static_cast<std::size_t>(t_pad_max) * k_pad * sizeof(half), 256ULL).data);
+        workspace.alloc_bytes(static_cast<std::size_t>(x_pad_max) * k_pad * sizeof(half), 256ULL).data);
     auto* c_f32 = reinterpret_cast<float*>(
         workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max) * t_pad_max * sizeof(float), 256ULL).data);
     auto* w_shift = reinterpret_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max), 256ULL).data);
     auto* w_fb    = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(m_pad_max), 256ULL).data);
-    auto* x_shift = reinterpret_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(t_pad_max), 256ULL).data);
-    auto* x_fb    = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(t_pad_max), 256ULL).data);
+    auto* x_shift = reinterpret_cast<std::int8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(x_pad_max), 256ULL).data);
+    auto* x_fb    = reinterpret_cast<std::uint8_t*>(workspace.alloc_bytes(static_cast<std::size_t>(x_pad_max), 256ULL).data);
     void* cb_ws   = workspace.alloc_bytes(kCublasWorkspaceBytes, 256ULL).data;
 
     const auto* x_ptr      = static_cast<const __nv_bfloat16*>(x.data);
@@ -1249,6 +1319,37 @@ void launch_v100_cublas_split(const Tensor& x, const Weight& w,
     const SplitPlanDevC sp = make_split_plan_dev_c(plan);
     float global_alpha     = 1.0f;
     const int scale_mode   = cublas_weight_scale_mode(w, global_alpha);
+
+    if (splan.stage_all_x) {
+        stage_bf16_x_to_fp16_kernel<<<static_cast<unsigned>(x_pad_max), 128, 0, stream>>>(
+            x_ptr, w.k, k_pad, tokens, x_pad_max, x_fp16, x_shift, x_fb);
+        CUDA_CHECK(cudaGetLastError());
+
+        for (int row0 = 0; row0 < w.n; row0 += m_strip_max) {
+            const int m_cur = std::min(m_strip_max, w.n - row0);
+            const int m_pad = common::round_up(m_cur, 8);
+            stage_weight_strip(w, row0, m_cur, m_pad, k_pad, scale_mode, w_fp16, w_shift, w_fb,
+                               stream);
+
+            for (int t0 = 0; t0 < tokens; t0 += t_strip_max) {
+                const int t_cur = std::min(t_strip_max, tokens - t0);
+                const int t_pad = common::round_up(t_cur, 8);
+                cublas_gemm_f16_tn(w_fp16, k_pad,
+                                   x_fp16 + static_cast<std::int64_t>(t0) * k_pad, k_pad, c_f32,
+                                   m_pad, m_pad, t_pad, k_pad, 1.0f, 0.0f, cb_ws,
+                                   kCublasWorkspaceBytes, device_id, stream);
+
+                const std::int64_t elems = static_cast<std::int64_t>(m_cur) * t_cur;
+                const std::int64_t work  = ((m_cur & 3) == 0 && (m_pad & 3) == 0) ? (elems >> 2) : elems;
+                const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((work + 255) / 256, 65535));
+                cublas_split_epilogue_kernel<<<blocks, 256, 0, stream>>>(
+                    c_f32, w_shift, w_fb, x_shift + t0, x_fb + t0, x_ptr, wv, b_ptr, sp, row0,
+                    m_cur, m_pad, t0, t_cur, scale_mode, global_alpha);
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        return;
+    }
 
     for (int t0 = 0; t0 < tokens; t0 += t_strip_max) {
         const int t_cur = std::min(t_strip_max, tokens - t0);

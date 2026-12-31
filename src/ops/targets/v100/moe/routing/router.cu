@@ -635,7 +635,7 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
         } else if (tokens <= 4) {
             router_token_tile_kernel<4><<<static_cast<unsigned>(ctrl_rows), 256, 0, stream>>>(
                 x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens, mask);
-        } else if (tokens <= 16 || (spec.hidden % 64) != 0) {
+        } else if (tokens <= 64 || (spec.hidden % 64) != 0) {
             const dim3 grid(static_cast<unsigned>(ctrl_rows),
                             static_cast<unsigned>((tokens + 7) / 8));
             router_token_tile_kernel<8><<<grid, 256, 0, stream>>>(

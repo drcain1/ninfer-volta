@@ -971,10 +971,14 @@ __global__ __launch_bounds__(256, 2) void shared_gate_up_fp8_t8_hmma_kernel(
     const int is_up    = qp & 1;
     const int r        = (lane & 3) + ((lane >> 4) << 2);
     const int row0     = static_cast<int>(blockIdx.x) * 8;
+    const int tok0     = static_cast<int>(blockIdx.y) * 8;
+    const int t_cnt    = min(8, tokens - tok0);
+    if (t_cnt <= 0) { return; }
 
     if (tid < 8) {
-        s_live[tid] = (tid < tokens && validity.is_valid(tid, tokens)) ? 1u : 0u;
-        s_x_fb[tid] = 0u;
+        const int gt = tok0 + tid;
+        s_live[tid]  = (tid < t_cnt && validity.is_valid(gt, tokens)) ? 1u : 0u;
+        s_x_fb[tid]  = 0u;
     }
     __syncthreads();
 
@@ -1012,7 +1016,8 @@ __global__ __launch_bounds__(256, 2) void shared_gate_up_fp8_t8_hmma_kernel(
             if (s_live[xt] != 0u) {
                 bool fb = false;
                 hx      = shared_bf16_u4_to_fp16_u4_fast(
-                    common::load_vec<uint4>(x + static_cast<std::int64_t>(xt) * hidden + k0 + xk),
+                    common::load_vec<uint4>(x + static_cast<std::int64_t>(tok0 + xt) * hidden + k0 +
+                                            xk),
                     fb);
                 if (fb) { x_fb_mask |= (1u << xt); }
             }
@@ -1064,14 +1069,15 @@ __global__ __launch_bounds__(256, 2) void shared_gate_up_fp8_t8_hmma_kernel(
         const int tl  = tid >> 3;
         const int rl  = tid & 7;
         const int row = row0 + rl;
-        if (tl < tokens && row < intermediate) {
-            float val = 0.0F;
+        if (tl < t_cnt && row < intermediate) {
+            const int gt = tok0 + tl;
+            float val    = 0.0F;
             if (s_live[tl] != 0u) {
                 const float gs = __bfloat162float(scales[row]) * 256.0F;
                 const float us = __bfloat162float(scales[row + intermediate]) * 256.0F;
                 float g, u;
                 if (__builtin_expect(s_x_fb[tl] != 0u, false)) {
-                    const auto* xr = x + static_cast<std::int64_t>(tl) * hidden;
+                    const auto* xr = x + static_cast<std::int64_t>(gt) * hidden;
                     g = exact_dot_fp8_bf16(codes, row, gs, xr, hidden, Prepacked);
                     u = exact_dot_fp8_bf16(codes, row + intermediate, us, xr, hidden, Prepacked);
                 } else {
@@ -1086,7 +1092,7 @@ __global__ __launch_bounds__(256, 2) void shared_gate_up_fp8_t8_hmma_kernel(
                 }
                 val = act(g, u);
             }
-            mid_fp32[static_cast<std::int64_t>(tl) * intermediate + row] = val;
+            mid_fp32[static_cast<std::int64_t>(gt) * intermediate + row] = val;
         }
     }
 }
@@ -1114,10 +1120,14 @@ __global__ __launch_bounds__(128, 4) void shared_down_fp8_t8_hmma_kernel(
     const int row_grp  = qp & 1;
     const int r        = (lane & 3) + ((lane >> 4) << 2);
     const int row0     = static_cast<int>(blockIdx.x) * 16;
+    const int tok0     = static_cast<int>(blockIdx.y) * 8;
+    const int t_cnt    = min(8, tokens - tok0);
+    if (t_cnt <= 0) { return; }
 
     if (tid < 8) {
-        s_live[tid] = (tid < tokens && validity.is_valid(tid, tokens)) ? 1u : 0u;
-        s_x_fb[tid] = 0u;
+        const int gt = tok0 + tid;
+        s_live[tid]  = (tid < t_cnt && validity.is_valid(gt, tokens)) ? 1u : 0u;
+        s_x_fb[tid]  = 0u;
     }
     __syncthreads();
 
@@ -1154,7 +1164,8 @@ __global__ __launch_bounds__(128, 4) void shared_down_fp8_t8_hmma_kernel(
             uint4 hx     = make_uint4(0u, 0u, 0u, 0u);
             if (s_live[xt] != 0u) {
                 bool fb            = false;
-                const float* m_ptr = mid_fp32 + static_cast<std::int64_t>(xt) * intermediate + k0 + xk;
+                const float* m_ptr =
+                    mid_fp32 + static_cast<std::int64_t>(tok0 + xt) * intermediate + k0 + xk;
                 const float4 a     = common::load_vec<float4>(m_ptr);
                 const float4 b     = common::load_vec<float4>(m_ptr + 4);
                 hx                 = shared_fp32_f4x2_to_fp16_u4_fast(a, b, fb);
@@ -1207,20 +1218,21 @@ __global__ __launch_bounds__(128, 4) void shared_down_fp8_t8_hmma_kernel(
     const int tl  = tid >> 4;
     const int rl  = tid & 15;
     const int row = row0 + rl;
-    if (tl < tokens && row < hidden) {
-        float val = 0.0F;
+    if (tl < t_cnt && row < hidden) {
+        const int gt = tok0 + tl;
+        float val    = 0.0F;
         if (s_live[tl] != 0u) {
             const float sc = __bfloat162float(scales[row]) * 256.0F;
             if (__builtin_expect(s_x_fb[tl] != 0u, false)) {
                 val = exact_dot_fp8_fp32(
-                    codes, row, sc, mid_fp32 + static_cast<std::int64_t>(tl) * intermediate,
+                    codes, row, sc, mid_fp32 + static_cast<std::int64_t>(gt) * intermediate,
                     intermediate, Prepacked);
             } else {
                 val = (s_red[0][tl][rl] + s_red[1][tl][rl] + s_red[2][tl][rl] + s_red[3][tl][rl]) *
                       sc;
             }
         }
-        shared_out[static_cast<std::int64_t>(tl) * hidden + row] = __float2bfloat16_rn(val);
+        shared_out[static_cast<std::int64_t>(gt) * hidden + row] = __float2bfloat16_rn(val);
     }
 }
 
@@ -1624,10 +1636,11 @@ void launch_v100_shared_expert(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                     shared_gate_up_fp8_t1_kernel<Pre><<<gu_blocks, 128, 0, stream>>>(
                         x_bf16, gu_codes, gu_scales, validity, act, mid_fp32, H, I);
                 });
-            } else if (tokens <= 8) {
-                const unsigned gu_blocks = static_cast<unsigned>((I + 7) / 8);
+            } else if (tokens <= 64) {
+                const dim3 gu_grid(static_cast<unsigned>((I + 7) / 8),
+                                   static_cast<unsigned>((tokens + 7) / 8));
                 dispatch_moe_activation(ffn.activation, [&](auto act) {
-                    shared_gate_up_fp8_t8_hmma_kernel<Pre><<<gu_blocks, 256, 0, stream>>>(
+                    shared_gate_up_fp8_t8_hmma_kernel<Pre><<<gu_grid, 256, 0, stream>>>(
                         x_bf16, gu_codes, gu_scales, validity, act, mid_fp32, H, I, tokens);
                 });
             } else {
@@ -1646,9 +1659,10 @@ void launch_v100_shared_expert(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                     Pre ? static_cast<unsigned>((H + 31) / 32) : static_cast<unsigned>((H + 3) / 4);
                 shared_down_fp8_t1_kernel<Pre><<<dn_blocks, 128, 0, stream>>>(
                     mid_fp32, dn_codes, dn_scales, validity, shared_out, H, I);
-            } else if (tokens <= 8) {
-                const unsigned dn_blocks = static_cast<unsigned>((H + 15) / 16);
-                shared_down_fp8_t8_hmma_kernel<Pre><<<dn_blocks, 128, 0, stream>>>(
+            } else if (tokens <= 64) {
+                const dim3 dn_grid(static_cast<unsigned>((H + 15) / 16),
+                                   static_cast<unsigned>((tokens + 7) / 8));
+                shared_down_fp8_t8_hmma_kernel<Pre><<<dn_grid, 128, 0, stream>>>(
                     mid_fp32, dn_codes, dn_scales, validity, shared_out, H, I, tokens);
             } else {
                 const dim3 dn_grid(static_cast<unsigned>((H + 63) / 64),
