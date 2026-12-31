@@ -14,7 +14,7 @@ namespace ninfer::ops::v100::moe {
 struct Nvfp4MoeScratch {
     GroupedRoutingBuffers grp{};
     bool use_volta_w4a16          = false;
-    float* mid_fp32               = nullptr; // A16 / T=1 path: [I, A] FP32
+    float* mid_fp32               = nullptr; // A16 / direct small-T path: [I, A] FP32
     std::uint16_t* x_fp16         = nullptr; // Volta W4A16 path: [H, T] K8-permuted FP16
     float* x_scale                = nullptr; // Volta W4A16 path: [T]
     std::uint8_t* x_fallback      = nullptr; // Volta W4A16 path: [T]
@@ -30,6 +30,13 @@ struct Nvfp4MoeScratch {
     std::uint8_t* mid_scales      = nullptr; // A4 path: [I/16, A]
     float* routed_sum             = nullptr; // [H, T] FP32
 };
+
+[[nodiscard]] constexpr bool use_volta_w4a16_direct_small_t(std::int32_t tokens,
+                                                            std::int32_t hidden,
+                                                            std::int32_t intermediate,
+                                                            std::int32_t top_k) noexcept {
+    return tokens >= 1 && tokens <= 4 && hidden == 2048 && intermediate == 512 && top_k == 8;
+}
 
 [[nodiscard]] bool can_use_volta_w4a16_nvfp4(const __nv_bfloat16* x_bf16,
                                              const PreQuantizedInput& preq,

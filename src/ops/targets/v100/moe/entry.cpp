@@ -317,9 +317,17 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         bool use_volta_w4a16 = v100::moe::can_use_volta_w4a16_nvfp4(x_bf16, preq, spec, experts);
 
         Nvfp4MoeScratch sc{};
-        if (use_volta_w4a16 && tokens == 1 && H == 2048U && I == 512U && spec.top_k == 8) {
-            sc.use_volta_w4a16 = true;
-            sc.mid_fp32        = reinterpret_cast<float*>(ws.alloc_bytes(A * I * sizeof(float)).data);
+        if (use_volta_w4a16 && v100::moe::use_volta_w4a16_direct_small_t(
+                                   tokens, spec.ffn.hidden, spec.ffn.intermediate, spec.top_k)) {
+            const std::size_t mid_bytes = A * I * sizeof(float);
+            const std::size_t align_pad =
+                common::moe_align_up(ws.used_bytes(), 256U) - ws.used_bytes();
+            if (ws.remaining_bytes() >= align_pad + mid_bytes) {
+                sc.use_volta_w4a16 = true;
+                sc.mid_fp32        = reinterpret_cast<float*>(ws.alloc_bytes(mid_bytes).data);
+            } else {
+                use_volta_w4a16 = false;
+            }
         } else if (use_volta_w4a16 && tokens > 1) {
             const std::size_t max_jobs = (A / 8U) + static_cast<std::size_t>(spec.experts) + 32U;
             const std::size_t grp_est =

@@ -325,12 +325,12 @@ __device__ __forceinline__ void store_prod_fp16_k8_and_max(
 }
 
 // ============================================================================
-// 1. Flagship T == 1 Direct Coalesced Vector Gate + 16-Lane Half-Warp Down
+// 1. Flagship Small-T (1 <= T <= 4) Direct Coalesced Vector Gate + 16-Lane Half-Warp Down
 //    Specialized for H == 2048, I == 512, top_k == 8 (Qwen4-35B-A3B).
 // ============================================================================
-__global__ __launch_bounds__(256, 4) void vector_gate_t1_h2048_kernel(
+__global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gate_up_bank,
-    const std::int32_t* __restrict__ ids, DeviceSubset subset, DeviceValidity validity,
+    const std::int32_t* __restrict__ ids, int tokens, DeviceSubset subset, DeviceValidity validity,
     MoeHitCounter hit_counter, MoeActivationSpec act_spec, bool is_mul,
     float* __restrict__ activation) {
     constexpr int H         = 2048;
@@ -339,24 +339,26 @@ __global__ __launch_bounds__(256, 4) void vector_gate_t1_h2048_kernel(
     constexpr int kWarps    = 8;
     constexpr int x_vectors = H / 8; // 256
 
-    observe_route_tokens(ids, 1, K, validity, hit_counter);
-    if (!validity.is_valid(0, 1)) { return; }
+    observe_route_tokens(ids, tokens, K, validity, hit_counter);
+    const int tok = static_cast<int>(blockIdx.z);
+    if (!validity.is_valid(tok, tokens)) { return; }
 
     const int route  = static_cast<int>(blockIdx.y);
-    const int expert = ids[route];
+    const int assign = tok * K + route;
+    const int expert = ids[assign];
     if (!subset.valid_route(expert)) { return; }
     if (blockIdx.x == 0 && threadIdx.x == 0 && hit_counter.base) {
         const std::uint32_t off =
             hit_counter.bank_dev ? ((*hit_counter.bank_dev & 1U) * hit_counter.bank_stride) : 0U;
         atomicAdd(hit_counter.base + off + expert, 1U);
     }
-    if (!subset.selects_valid(expert, 0)) { return; }
+    if (!subset.selects_valid(expert, tok)) { return; }
 
     const int row  = static_cast<int>(blockIdx.x) * kWarps + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const auto mat = resolve_expert_matrix(gate_up_bank, expert);
     if (!mat.valid) {
-        if (lane == 0) { activation[route * I + row] = 0.0f; }
+        if (lane == 0) { activation[assign * I + row] = 0.0f; }
         return;
     }
 
@@ -371,7 +373,8 @@ __global__ __launch_bounds__(256, 4) void vector_gate_t1_h2048_kernel(
         mat.scales + common::nvfp4_scale_byte_offset(row + I, lane * 2, H)));
 
     __shared__ uint4 s_x[x_vectors];
-    s_x[threadIdx.x] = __ldg(reinterpret_cast<const uint4*>(x) + threadIdx.x);
+    s_x[threadIdx.x] =
+        __ldg(reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * H) + threadIdx.x);
     __syncthreads();
 
     const int g2_1          = 32 + lane;
@@ -406,20 +409,32 @@ __global__ __launch_bounds__(256, 4) void vector_gate_t1_h2048_kernel(
     gate = scale_gu_val(common::warp_reduce_sum(gate), 1.0f, mat.matrix_scale, is_mul);
     up   = scale_gu_val(common::warp_reduce_sum(up), 1.0f, mat.matrix_scale, is_mul);
     if (lane == 0) {
-        activation[route * I + row] = eval_moe_activation(act_spec, gate, up);
+        activation[assign * I + row] = eval_moe_activation(act_spec, gate, up);
     }
 }
 
-__global__ __launch_bounds__(256, 4) void vector_down_t1_i512_k8_kernel(
+__global__ __launch_bounds__(256, 4) void vector_down_small_t_i512_k8_kernel(
     const float* __restrict__ activation, ExpertMatrixDeviceView down_bank,
-    const std::int32_t* __restrict__ ids, const float* __restrict__ coefficients,
+    const std::int32_t* __restrict__ ids, const float* __restrict__ coefficients, int tokens,
     DeviceSubset subset, DeviceValidity validity, const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_coeff, const void* __restrict__ residual,
     void* __restrict__ out, DType out_dtype, MoeEpilogue epilogue, bool is_mul) {
+    constexpr int H         = 2048;
     constexpr int I         = 512;
     constexpr int K         = 8;
     constexpr int kRows     = 8;
     constexpr int kHalfRows = kRows / 2;
+
+    const int tok = static_cast<int>(blockIdx.y);
+    if (!validity.is_valid(tok, tokens)) {
+        if (static_cast<int>(threadIdx.x) < kRows) {
+            const std::int64_t out_idx = static_cast<std::int64_t>(tok) * H +
+                                         static_cast<int>(blockIdx.x) * kRows +
+                                         static_cast<int>(threadIdx.x);
+            store_inactive(out_idx, residual, out, out_dtype, epilogue);
+        }
+        return;
+    }
 
     __shared__ float values[K][kRows];
     const int route          = static_cast<int>(threadIdx.x) >> 5;
@@ -427,66 +442,61 @@ __global__ __launch_bounds__(256, 4) void vector_down_t1_i512_k8_kernel(
     const int hw             = lane >> 4;
     const int lane16         = lane & 15;
     const unsigned half_mask = hw ? 0xffff0000u : 0x0000ffffu;
-    const bool live          = validity.is_valid(0, 1);
+    const int assign         = tok * K + route;
 
     float sums[kHalfRows]{};
-    if (live) {
-        const int expert = ids[route];
-        if (subset.selects(expert, 0)) {
-            const auto mat = resolve_expert_matrix(down_bank, expert);
-            if (mat.valid) {
-                const int row0 = static_cast<int>(blockIdx.x) * kRows + hw * kHalfRows;
-                uint4 codes[kHalfRows];
-                std::uint16_t sc[kHalfRows];
+    const int expert = ids[assign];
+    if (subset.selects(expert, tok)) {
+        const auto mat = resolve_expert_matrix(down_bank, expert);
+        if (mat.valid) {
+            const int row0 = static_cast<int>(blockIdx.x) * kRows + hw * kHalfRows;
+            uint4 codes[kHalfRows];
+            std::uint16_t sc[kHalfRows];
+#pragma unroll
+            for (int r = 0; r < kHalfRows; ++r) {
+                const int row = row0 + r;
+                codes[r]      = __ldcs(reinterpret_cast<const uint4*>(
+                    mat.codes + static_cast<std::int64_t>(row) * (I / 2) + lane16 * 16));
+                sc[r]         = __ldcs(reinterpret_cast<const std::uint16_t*>(
+                    mat.scales + common::nvfp4_scale_byte_offset(row, lane16 * 2, I)));
+            }
+
+            const float* xp = activation + assign * I + lane16 * 32;
+            {
+                const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 4)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 8)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 12))};
 #pragma unroll
                 for (int r = 0; r < kHalfRows; ++r) {
-                    const int row = row0 + r;
-                    codes[r]      = __ldcs(reinterpret_cast<const uint4*>(
-                        mat.codes + static_cast<std::int64_t>(row) * (I / 2) + lane16 * 16));
-                    sc[r]         = __ldcs(reinterpret_cast<const std::uint16_t*>(
-                        mat.scales + common::nvfp4_scale_byte_offset(row, lane16 * 2, I)));
+                    sums[r] = dot_fp32_k16_perm(sums[r], make_uint2(codes[r].x, codes[r].y),
+                                                sc[r] & 255u, src);
                 }
-
-                const float* xp = activation + route * I + lane16 * 32;
-                {
-                    const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp)),
-                                        __ldg(reinterpret_cast<const float4*>(xp + 4)),
-                                        __ldg(reinterpret_cast<const float4*>(xp + 8)),
-                                        __ldg(reinterpret_cast<const float4*>(xp + 12))};
-#pragma unroll
-                    for (int r = 0; r < kHalfRows; ++r) {
-                        sums[r] = dot_fp32_k16_perm(sums[r], make_uint2(codes[r].x, codes[r].y),
-                                                    sc[r] & 255u, src);
-                    }
-                }
-                {
-                    const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp + 16)),
-                                        __ldg(reinterpret_cast<const float4*>(xp + 20)),
-                                        __ldg(reinterpret_cast<const float4*>(xp + 24)),
-                                        __ldg(reinterpret_cast<const float4*>(xp + 28))};
-#pragma unroll
-                    for (int r = 0; r < kHalfRows; ++r) {
-                        sums[r] = dot_fp32_k16_perm(sums[r], make_uint2(codes[r].z, codes[r].w),
-                                                    (sc[r] >> 8) & 255u, src);
-                    }
-                }
-
-                const float coeff = coefficients[route];
+            }
+            {
+                const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp + 16)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 20)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 24)),
+                                    __ldg(reinterpret_cast<const float4*>(xp + 28))};
 #pragma unroll
                 for (int r = 0; r < kHalfRows; ++r) {
-                    float v = sums[r];
-#pragma unroll
-                    for (int off = 8; off > 0; off >>= 1) {
-                        v += __shfl_xor_sync(half_mask, v, off, 16);
-                    }
-                    if (lane16 == 0) {
-                        values[route][hw * kHalfRows + r] =
-                            scale_dn_val(v, 1.0f, mat.matrix_scale, coeff, is_mul);
-                    }
+                    sums[r] = dot_fp32_k16_perm(sums[r], make_uint2(codes[r].z, codes[r].w),
+                                                (sc[r] >> 8) & 255u, src);
                 }
-            } else if (lane16 == 0) {
+            }
+
+            const float coeff = coefficients[assign];
 #pragma unroll
-                for (int r = 0; r < kHalfRows; ++r) { values[route][hw * kHalfRows + r] = 0.0f; }
+            for (int r = 0; r < kHalfRows; ++r) {
+                float v = sums[r];
+#pragma unroll
+                for (int off = 8; off > 0; off >>= 1) {
+                    v += __shfl_xor_sync(half_mask, v, off, 16);
+                }
+                if (lane16 == 0) {
+                    values[route][hw * kHalfRows + r] =
+                        scale_dn_val(v, 1.0f, mat.matrix_scale, coeff, is_mul);
+                }
             }
         } else if (lane16 == 0) {
 #pragma unroll
@@ -499,16 +509,14 @@ __global__ __launch_bounds__(256, 4) void vector_down_t1_i512_k8_kernel(
     __syncthreads();
 
     if (static_cast<int>(threadIdx.x) < kRows) {
-        const int row = static_cast<int>(blockIdx.x) * kRows + static_cast<int>(threadIdx.x);
-        if (!live) {
-            store_inactive(row, residual, out, out_dtype, epilogue);
-        } else {
-            float result = 0.0f;
+        const std::int64_t out_idx = static_cast<std::int64_t>(tok) * H +
+                                     static_cast<int>(blockIdx.x) * kRows +
+                                     static_cast<int>(threadIdx.x);
+        float result = 0.0f;
 #pragma unroll
-            for (int j = 0; j < K; ++j) { result += values[j][threadIdx.x]; }
-            store_epilogue_elem(row, result, shared_out, shared_coeff, 0, residual, out, out_dtype,
-                                epilogue);
-        }
+        for (int j = 0; j < K; ++j) { result += values[j][threadIdx.x]; }
+        store_epilogue_elem(out_idx, result, shared_out, shared_coeff, tok, residual, out,
+                            out_dtype, epilogue);
     }
 }
 
@@ -2332,17 +2340,19 @@ void launch_v100_nvfp4_w4a16(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     const bool is_mul_gu = (spec.ffn.gate_up_qtype == QType::NVFP4_MUL);
     const bool is_mul_dn = (spec.ffn.down_qtype == QType::NVFP4_MUL);
 
-    // Flagship T == 1 direct path for H=2048, I=512, K=8 (Qwen4-35B-A3B).
-    if (tokens == 1 && H == 2048 && I == 512 && K == 8) {
-        vector_gate_t1_h2048_kernel<<<dim3(I / 8, K), 256, 0, stream>>>(
-            x_bf16, experts.bank.gate_up, route_ids, subset, validity, hit_counter,
+    // Flagship direct small-T (1 <= T <= 4) path for H=2048, I=512, K=8 (Qwen4-35B-A3B).
+    if (use_volta_w4a16_direct_small_t(tokens, H, I, K)) {
+        vector_gate_small_t_h2048_kernel<<<dim3(I / 8, K, static_cast<unsigned>(tokens)), 256, 0,
+                                           stream>>>(
+            x_bf16, experts.bank.gate_up, route_ids, tokens, subset, validity, hit_counter,
             spec.ffn.activation, is_mul_gu, sc.mid_fp32);
         CUDA_CHECK(cudaGetLastError());
 
         if (shared_ready != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready, 0)); }
-        vector_down_t1_i512_k8_kernel<<<dim3(H / 8, 1), K * 32, 0, stream>>>(
-            sc.mid_fp32, experts.bank.down, route_ids, route_weights, subset, validity, shared_out,
-            shared_coeff, residual, out, out_dtype, epilogue, is_mul_dn);
+        vector_down_small_t_i512_k8_kernel<<<dim3(H / 8, static_cast<unsigned>(tokens)), K * 32, 0,
+                                             stream>>>(
+            sc.mid_fp32, experts.bank.down, route_ids, route_weights, tokens, subset, validity,
+            shared_out, shared_coeff, residual, out, out_dtype, epilogue, is_mul_dn);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
