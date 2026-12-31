@@ -1,6 +1,7 @@
 include("${PROJECT_SOURCE_DIR}/src/ops/cmake/NinferOpsTarget.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/base/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/sources.cmake")
 
 ninfer_init_ops_target(
   HW_PROFILE_SOURCE hw_profile.cpp
@@ -23,7 +24,8 @@ ninfer_add_ops_domain(
 
 ninfer_add_ops_domain(
   NAME linear_attention
-  HOST_SOURCES linear_attention/entry.cpp)
+  NON_RDC_SOURCES ${NINFER_V100_LINEAR_ATTENTION_NON_RDC_SOURCES}
+  HOST_SOURCES ${NINFER_V100_LINEAR_ATTENTION_HOST_SOURCES})
 
 ninfer_add_ops_domain(
   NAME moe

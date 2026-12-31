@@ -1,0 +1,19 @@
+set(NINFER_V100_LINEAR_ATTENTION_NON_RDC_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/core/ragged_index.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/causal_conv/conv_batched.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/causal_conv/conv_ragged.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gdn/control.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gdn/recurrent.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gdn/chunk64.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gdn/replay_record.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/gdn/replay_fold.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kda/recurrent.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kda/chunked_prepare.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kda/chunked_recurrence.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kda/replay_record.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kda/replay_fold.cu"
+)
+
+set(NINFER_V100_LINEAR_ATTENTION_HOST_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/entry.cpp"
+)
