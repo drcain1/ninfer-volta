@@ -2,6 +2,7 @@
 #include "common/numeric/math.h"
 #include "common/testing/linear/reference.h"
 #include "common/testing/linear/weight_factory.h"
+#include "common/testing/residual/reference.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
@@ -13,6 +14,7 @@
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
+#include "ninfer/ops/residual/gated_residual.h"
 #include "ninfer/eplb/types.h"
 #include "ninfer/ops/weight_preparer.h"
 #include "../ops/common/poison_arena.cuh"
@@ -1338,6 +1340,337 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
             }
             CHECK(sp_nan_missing == 0);
             CHECK(sp_nan_bleed == 0);
+        }
+    }
+}
+
+// Regression #9: Fused V100 HC combine_mix HMMA path extended to M = 17..32.
+TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMMA + fallbacks + exact workspace") {
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    constexpr std::int32_t H = 2048;
+    constexpr std::int32_t R = 256;
+    constexpr std::int32_t D = H * kHcStreams;
+    constexpr float kEps     = 1e-6F;
+
+    auto rel_l2_f32_vs_f64 = [](const std::vector<float>& got, const std::vector<double>& ref) {
+        REQUIRE(got.size() == ref.size());
+        double num = 0.0;
+        double den = 0.0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            const double d = static_cast<double>(got[i]) - ref[i];
+            num += d * d;
+            den += ref[i] * ref[i];
+        }
+        return std::sqrt(num / std::max(den, 1e-12));
+    };
+
+    const float dn_scale = 2.0F / std::sqrt(static_cast<float>(D));
+    const float up_scale = 1.0F / std::sqrt(static_cast<float>(R));
+    auto wd = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, R, D, 0x9A01ULL, dn_scale);
+    auto wu = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, D, R, 0x9A02ULL, up_scale);
+    auto wi_fp8 =
+        make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, kHcStreams, D, 0x9A03ULL, dn_scale);
+    auto wi_bf16 = make_test_weight(dev, QType::BF16, kHcStreams, D, 0x9A04ULL, dn_scale);
+    const auto hnw = make_host_bf16(D, 0x9A05ULL, 0.25F);
+    DeviceBuffer d_nw(dev.device_id(), static_cast<std::size_t>(D) * 2U);
+    h2d_sync(d_nw.data(), hnw.data(), static_cast<std::size_t>(D) * 2U);
+    Tensor t_nw(d_nw.span(), DType::BF16, {H, kHcStreams});
+
+    const HcMixOptions opts{ActivationPolicy::AllowA8, false};
+
+    // 1. Normal inputs at M = 17, 24, 32 (plus boundary M = 33): unit & weighted, in-place &
+    //    out-of-place, FP8 & BF16 inject & final (no inject), exact-capacity canary workspace,
+    //    and CUDA graph replay.
+    for (const bool inj_fp8 : {true, false}) {
+        const HcMixWeights w{wd.weight, wu.weight, inj_fp8 ? wi_fp8.weight : wi_bf16.weight};
+        const HostWeightView& wi_host = inj_fp8 ? wi_fp8.host_view : wi_bf16.host_view;
+        for (const std::int32_t M : {17, 24, 32, 33}) {
+            CAPTURE(inj_fp8);
+            CAPTURE(M);
+            const auto hres = make_host_bf16(static_cast<std::size_t>(D) * M, 0x9B00ULL + M, 0.8F);
+            const auto hblk = make_host_bf16(static_cast<std::size_t>(H) * M, 0x9C00ULL + M, 0.5F);
+            const auto hinj =
+                make_host_f32(static_cast<std::size_t>(kHcStreams) * M, 0x9D00ULL + M, 1.0F);
+
+            for (const bool unit : {false, true}) {
+                CAPTURE(unit);
+                const bool in_place = !unit;
+                std::vector<std::uint16_t> ref_upd;
+                std::vector<double> ref_x, ref_next;
+                reference_hc_combine_mix_f64(
+                    hres, hblk, unit ? std::span<const float>{} : std::span<const float>{hinj},
+                    hnw, kEps, wd.host_view, wu.host_view, wi_host, H, M, ref_upd, ref_x,
+                    ref_next);
+
+                DeviceBuffer d_res(dev.device_id(), static_cast<std::size_t>(D) * M * 2U);
+                DeviceBuffer d_upd(dev.device_id(), static_cast<std::size_t>(D) * M * 2U);
+                DeviceBuffer d_blk(dev.device_id(), static_cast<std::size_t>(H) * M * 2U);
+                DeviceBuffer d_inj(dev.device_id(),
+                                   static_cast<std::size_t>(kHcStreams) * M * sizeof(float));
+                DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(H) * M * 2U);
+                DeviceBuffer d_next(dev.device_id(),
+                                    static_cast<std::size_t>(kHcStreams) * M * sizeof(float));
+                h2d_sync(d_res.data(), hres.data(), hres.size() * 2U);
+                h2d_sync(d_blk.data(), hblk.data(), hblk.size() * 2U);
+                h2d_sync(d_inj.data(), hinj.data(), hinj.size() * sizeof(float));
+
+                Tensor t_res(d_res.span(), DType::BF16, {H, kHcStreams, M});
+                Tensor t_upd(d_upd.span(), DType::BF16, {H, kHcStreams, M});
+                Tensor t_blk(d_blk.span(), DType::BF16, {H, M});
+                Tensor t_inj(d_inj.span(), DType::FP32, {kHcStreams, M});
+                Tensor t_x(d_x.span(), DType::BF16, {H, M});
+                Tensor t_next(d_next.span(), DType::FP32, {kHcStreams, M});
+                Tensor empty_inj{};
+
+                const std::size_t cap =
+                    hc_combine_mix_workspace_capacity_bytes(w, H, M, M, opts);
+                CanaryDeviceBuffer scratch(dev.device_id(), cap);
+                test_poison::poison_u8_ff(scratch.span(), stream);
+                test_poison::poison_bf16_qnan(d_x, stream);
+                test_poison::poison_f32_qnan(d_next, stream);
+                if (!in_place) { test_poison::poison_bf16_qnan(d_upd, stream); }
+                WorkspaceArena ws(scratch.span());
+
+                Tensor& dst = in_place ? t_res : t_upd;
+                const Tensor& prev = unit ? empty_inj : t_inj;
+                const bool use_graph = (M == 17 || M == 24 || M == 32) && inj_fp8 && !unit;
+                if (use_graph) {
+                    cudaGraph_t graph{};
+                    cudaGraphExec_t gexec{};
+                    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                    hc_combine_mix(t_res, t_blk, prev, t_nw, kEps, w, ws, dst, t_x, t_next, exec,
+                                   opts);
+                    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+                    CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+                    dev.synchronize();
+                    CUDA_CHECK(cudaGraphExecDestroy(gexec));
+                    CUDA_CHECK(cudaGraphDestroy(graph));
+                } else {
+                    hc_combine_mix(t_res, t_blk, prev, t_nw, kEps, w, ws, dst, t_x, t_next, exec,
+                                   opts);
+                    dev.synchronize();
+                }
+
+                CHECK(scratch.verify_guards());
+                std::vector<std::uint16_t> got_upd(ref_upd.size());
+                std::vector<std::uint16_t> got_x(ref_x.size());
+                std::vector<float> got_next(ref_next.size());
+                CUDA_CHECK(
+                    cudaMemcpy(got_upd.data(), dst.data, got_upd.size() * 2U, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(
+                    cudaMemcpy(got_x.data(), d_x.data(), got_x.size() * 2U, cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(got_next.data(), d_next.data(), got_next.size() * 4U,
+                                      cudaMemcpyDeviceToHost));
+                CHECK(got_upd == ref_upd);
+                CHECK(compare_bf16_vs_f64(got_x, ref_x).rel_l2 < 8.0e-3);
+                CHECK(rel_l2_f32_vs_f64(got_next, ref_next) < 8.0e-3);
+            }
+        }
+    }
+
+    // 2. Final HC combine_mix (has_inject == false) + range workspace [1, 33] covering M = 17, 24, 32, 33.
+    {
+        const HcFinalMixWeights fw{wd.weight, wu.weight};
+        const std::size_t range_cap =
+            hc_combine_mix_workspace_capacity_bytes(fw, H, 1, 33, opts);
+        CanaryDeviceBuffer scratch(dev.device_id(), range_cap);
+        WorkspaceArena ws(scratch.span());
+        for (const std::int32_t M : {17, 24, 32, 33}) {
+            CAPTURE(M);
+            const auto hres = make_host_bf16(static_cast<std::size_t>(D) * M, 0x9E00ULL + M, 0.8F);
+            const auto hblk = make_host_bf16(static_cast<std::size_t>(H) * M, 0x9F00ULL + M, 0.5F);
+            std::vector<std::uint16_t> ref_upd;
+            std::vector<double> ref_x;
+            reference_hc_combine_mix_f64(hres, hblk, {}, hnw, kEps, wd.host_view, wu.host_view, H,
+                                         M, ref_upd, ref_x);
+            DeviceBuffer d_res(dev.device_id(), hres.size() * 2U);
+            DeviceBuffer d_blk(dev.device_id(), hblk.size() * 2U);
+            DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(H) * M * 2U);
+            h2d_sync(d_res.data(), hres.data(), hres.size() * 2U);
+            h2d_sync(d_blk.data(), hblk.data(), hblk.size() * 2U);
+            Tensor t_res(d_res.span(), DType::BF16, {H, kHcStreams, M});
+            Tensor t_blk(d_blk.span(), DType::BF16, {H, M});
+            Tensor t_x(d_x.span(), DType::BF16, {H, M});
+            Tensor empty_inj{};
+            test_poison::poison_u8_ff(scratch.span(), stream);
+            test_poison::poison_bf16_qnan(d_x, stream);
+            hc_combine_mix(t_res, t_blk, empty_inj, t_nw, kEps, fw, ws, t_res, t_x, exec, opts);
+            dev.synchronize();
+            CHECK(scratch.verify_guards());
+            std::vector<std::uint16_t> got_upd(ref_upd.size());
+            std::vector<std::uint16_t> got_x(ref_x.size());
+            CUDA_CHECK(cudaMemcpy(got_upd.data(), d_res.data(), got_upd.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_x.data(), d_x.data(), got_x.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            CHECK(got_upd == ref_upd);
+            CHECK(compare_bf16_vs_f64(got_x, ref_x).rel_l2 < 8.0e-3);
+        }
+    }
+
+    // 3. Exact lossless fallback paths at M = 17, 24, 32:
+    //    - Catastrophic cancellation (down_acc_may_corrupt_silu)
+    //    - BF16->FP16 conversion error (dn_err_bnd > 0)
+    //    - Extreme u scale (u_fb = true -> u_bf_s fallback in up epilogue)
+    //    - Subnormal u conversion loss (u_el1 > 0 -> u_bf_s fallback in up epilogue)
+    //    - Isolated non-finite token without cross-token NaN bleed
+    {
+        auto wd_fb = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, R, D, 0xA101ULL, dn_scale);
+        const std::size_t scale_off = align256(static_cast<std::size_t>(R) * D);
+        auto* fb_scales             = reinterpret_cast<std::uint16_t*>(wd_fb.host_bytes.data() + scale_off);
+        // Row 0..3: exact +1 / -1 cancelling halves with large scale to force down_acc_may_corrupt_silu.
+        const std::uint8_t fp8_pos = encode_fp8_e4m3(16.0F);
+        const std::uint8_t fp8_neg = encode_fp8_e4m3(-16.0F);
+        for (int r = 0; r < 4; ++r) {
+            for (int k = 0; k < D / 2; ++k) {
+                wd_fb.host_bytes[static_cast<std::size_t>(r) * D + k] = fp8_pos;
+            }
+            for (int k = D / 2; k < D; ++k) {
+                wd_fb.host_bytes[static_cast<std::size_t>(r) * D + k] = fp8_neg;
+            }
+            // Small perturbation at k = 0 so the true sum cancels to an O(1) value near SiLU knee.
+            wd_fb.host_bytes[static_cast<std::size_t>(r) * D + 0] = encode_fp8_e4m3(15.0F);
+            fb_scales[static_cast<std::size_t>(r)]                = float_to_bf16_bits_rn(1.0F);
+        }
+        // Row 5: huge scale (2^108) to force u_fb = true; also test a second weight with
+        // moderate-large scale (2^20) + small scale (2^-20) to force !u_fb && u_el1 > 0 fallback.
+        auto wd_el1 = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, R, D, 0xA111ULL, dn_scale);
+        auto* el1_scales = reinterpret_cast<std::uint16_t*>(wd_el1.host_bytes.data() + scale_off);
+        el1_scales[5]    = float_to_bf16_bits_rn(std::ldexp(1.0F, 20));
+        el1_scales[6]    = float_to_bf16_bits_rn(std::ldexp(1.0F, -20));
+        h2d_sync(wd_el1.dev_buf.data(), wd_el1.host_bytes.data(), wd_el1.host_bytes.size());
+        fb_scales[5] = float_to_bf16_bits_rn(std::ldexp(1.0F, 108));
+        fb_scales[6] = float_to_bf16_bits_rn(std::ldexp(1.0F, -34));
+        h2d_sync(wd_fb.dev_buf.data(), wd_fb.host_bytes.data(), wd_fb.host_bytes.size());
+
+        const HcMixWeights w_fb{wd_fb.weight, wu.weight, wi_fp8.weight};
+        const HcMixWeights w_el1{wd_el1.weight, wu.weight, wi_fp8.weight};
+        const auto hnw_ext = [&] {
+            auto v = make_host_bf16(D, 0xA105ULL, 0.25F);
+            // Force one gain element near 1e-18 (subnormal in FP16 after scale) and one large (2^20).
+            v[0] = float_to_bf16_bits_rn(0.0F);
+            return v;
+        }();
+        DeviceBuffer d_nw_ext(dev.device_id(), static_cast<std::size_t>(D) * 2U);
+        h2d_sync(d_nw_ext.data(), hnw_ext.data(), static_cast<std::size_t>(D) * 2U);
+        Tensor t_nw_ext(d_nw_ext.span(), DType::BF16, {H, kHcStreams});
+
+        for (const std::int32_t M : {17, 24, 32}) {
+            CAPTURE(M);
+            auto hres = make_host_bf16(static_cast<std::size_t>(D) * M, 0xA200ULL + M, 0.8F);
+            auto hblk = make_host_bf16(static_cast<std::size_t>(H) * M, 0xA300ULL + M, 0.1F);
+            const auto hinj =
+                make_host_f32(static_cast<std::size_t>(kHcStreams) * M, 0xA400ULL + M, 1.0F);
+
+            // Token 0 & Token 16 (boundary of upper half-warp): uniform magnitude so rows 0..3 cancel catastrophically.
+            for (int tok : {0, 16, M - 1}) {
+                for (int k = 0; k < D; ++k) {
+                    hres[static_cast<std::size_t>(tok) * D + k] = float_to_bf16_bits_rn(1.0F);
+                }
+                for (int k = 0; k < H; ++k) {
+                    hblk[static_cast<std::size_t>(tok) * H + k] = float_to_bf16_bits_rn(0.0F);
+                }
+            }
+            // Token 1: inject tiny subnormal-after-norm entry to force dn_err_bnd > 0.
+            hres[static_cast<std::size_t>(1) * D + 0] = float_to_bf16_bits_rn(std::ldexp(1.0F, -25));
+            hblk[static_cast<std::size_t>(1) * H + 0] = float_to_bf16_bits_rn(0.0F);
+
+            const std::size_t cap =
+                hc_combine_mix_workspace_capacity_bytes(w_fb, H, M, M, opts);
+            CanaryDeviceBuffer scratch(dev.device_id(), cap);
+            WorkspaceArena ws(scratch.span());
+
+            DeviceBuffer d_res(dev.device_id(), hres.size() * 2U);
+            DeviceBuffer d_blk(dev.device_id(), hblk.size() * 2U);
+            DeviceBuffer d_inj(dev.device_id(), hinj.size() * sizeof(float));
+            DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(H) * M * 2U);
+            DeviceBuffer d_next(dev.device_id(),
+                                static_cast<std::size_t>(kHcStreams) * M * sizeof(float));
+            h2d_sync(d_blk.data(), hblk.data(), hblk.size() * 2U);
+            h2d_sync(d_inj.data(), hinj.data(), hinj.size() * sizeof(float));
+            Tensor t_res(d_res.span(), DType::BF16, {H, kHcStreams, M});
+            Tensor t_blk(d_blk.span(), DType::BF16, {H, M});
+            Tensor t_inj(d_inj.span(), DType::FP32, {kHcStreams, M});
+            Tensor t_x(d_x.span(), DType::BF16, {H, M});
+            Tensor t_next(d_next.span(), DType::FP32, {kHcStreams, M});
+
+            std::vector<std::uint16_t> got_x(static_cast<std::size_t>(H) * M);
+            for (const bool use_el1 : {false, true}) {
+                CAPTURE(use_el1);
+                const HcMixWeights& w_cur      = use_el1 ? w_el1 : w_fb;
+                const HostWeightView& wd_host  = use_el1 ? wd_el1.host_view : wd_fb.host_view;
+                std::vector<std::uint16_t> ref_upd;
+                std::vector<double> ref_x, ref_next;
+                reference_hc_combine_mix_f64(hres, hblk, hinj, hnw_ext, kEps, wd_host,
+                                             wu.host_view, wi_fp8.host_view, H, M, ref_upd, ref_x,
+                                             ref_next);
+
+                h2d_sync(d_res.data(), hres.data(), hres.size() * 2U);
+                test_poison::poison_u8_ff(scratch.span(), stream);
+                test_poison::poison_bf16_qnan(d_x, stream);
+                test_poison::poison_f32_qnan(d_next, stream);
+                hc_combine_mix(t_res, t_blk, t_inj, t_nw_ext, kEps, w_cur, ws, t_res, t_x, t_next,
+                               exec, opts);
+                dev.synchronize();
+                CHECK(scratch.verify_guards());
+
+                std::vector<std::uint16_t> got_upd(ref_upd.size());
+                std::vector<float> got_next(ref_next.size());
+                CUDA_CHECK(cudaMemcpy(got_upd.data(), d_res.data(), got_upd.size() * 2U,
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(got_x.data(), d_x.data(), got_x.size() * 2U,
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(got_next.data(), d_next.data(), got_next.size() * 4U,
+                                      cudaMemcpyDeviceToHost));
+                CHECK(got_upd == ref_upd);
+                CHECK(rel_l2_f32_vs_f64(got_next, ref_next) < 8.0e-3);
+                // Spot-check every fallback token individually so normal tokens cannot mask errors.
+                for (int tok : {0, 1, 16, M - 1}) {
+                    CAPTURE(tok);
+                    std::vector<std::uint16_t> tok_got(static_cast<std::size_t>(H));
+                    std::vector<double> tok_ref(static_cast<std::size_t>(H));
+                    for (int h = 0; h < H; ++h) {
+                        const std::size_t idx = static_cast<std::size_t>(tok) * H + h;
+                        tok_got[h]            = got_x[idx];
+                        tok_ref[h]            = ref_x[idx];
+                    }
+                    CHECK(compare_bf16_vs_f64(tok_got, tok_ref).rel_l2 < 8.0e-3);
+                }
+            }
+
+            // Isolated NaN on token 16 must not bleed into any other token.
+            auto hres_nan = make_host_bf16(static_cast<std::size_t>(D) * M, 0xA500ULL + M, 0.8F);
+            auto hblk_nan = make_host_bf16(static_cast<std::size_t>(H) * M, 0xA600ULL + M, 0.5F);
+            hres_nan[static_cast<std::size_t>(16) * D + 7] = 0x7FC0U; // qNaN
+            h2d_sync(d_res.data(), hres_nan.data(), hres_nan.size() * 2U);
+            h2d_sync(d_blk.data(), hblk_nan.data(), hblk_nan.size() * 2U);
+            test_poison::poison_u8_ff(scratch.span(), stream);
+            test_poison::poison_bf16_qnan(d_x, stream);
+            const HcMixWeights w_norm{wd.weight, wu.weight, wi_fp8.weight};
+            hc_combine_mix(t_res, t_blk, t_inj, t_nw, kEps, w_norm, ws, t_res, t_x, t_next, exec,
+                           opts);
+            dev.synchronize();
+            CHECK(scratch.verify_guards());
+            CUDA_CHECK(cudaMemcpy(got_x.data(), d_x.data(), got_x.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            int nan_bleed = 0;
+            int tok16_nan = 0;
+            for (int tok = 0; tok < M; ++tok) {
+                for (int h = 0; h < H; ++h) {
+                    const float v = bf16_bits_to_float(got_x[static_cast<std::size_t>(tok) * H + h]);
+                    if (tok == 16) {
+                        if (std::isnan(v)) { ++tok16_nan; }
+                    } else if (!std::isfinite(v)) {
+                        ++nan_bleed;
+                    }
+                }
+            }
+            CHECK(tok16_nan == H);
+            CHECK(nan_bleed == 0);
         }
     }
 }
