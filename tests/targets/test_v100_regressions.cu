@@ -9,6 +9,7 @@
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
@@ -1028,6 +1029,315 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
 
             CUDA_CHECK(cudaGraphExecDestroy(gexec));
             CUDA_CHECK(cudaGraphDestroy(graph));
+        }
+    }
+}
+
+// Regression #11: Prepared VoltaQpn FP8 Linear and Split across T={16,17,24,32},
+// covering Split-K (N=2048 K=4096; N=4096 K=2048) and single-pass Tiles=4 (N=6144 K=2048),
+// tight-workspace fallback, x_fb overflow/subnormal fallback, Split with bias, and weight NaN propagation.
+TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24,32") {
+    using namespace ninfer::test_poison;
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    struct Shape {
+        std::int32_t n;
+        std::int32_t k;
+        std::array<std::int32_t, 3> split_rows;
+    };
+    const std::array<Shape, 3> shapes{{
+        {2048, 4096, {512, 768, 768}},
+        {4096, 2048, {1024, 1536, 1536}},
+        {6144, 2048, {2048, 2048, 2048}},
+    }};
+
+    for (const auto& s : shapes) {
+        CAPTURE(s.n);
+        CAPTURE(s.k);
+        auto wb = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, s.n, s.k,
+                                   0xF800ULL + static_cast<std::uint64_t>(s.n) * 31ULL, 0.25F);
+        prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
+        dev.synchronize();
+        REQUIRE(wb.weight.prepared.storage_tag != 0U);
+
+        const auto h_bias = make_host_bf16(static_cast<std::size_t>(s.n), 0xF810ULL + s.n);
+        DeviceBuffer d_bias(dev.device_id(), h_bias.size() * 2U);
+        h2d_sync(d_bias.data(), h_bias.data(), d_bias.size());
+        Tensor t_bias(d_bias.span(), DType::BF16, {s.n});
+
+        const auto all_rows = iota_rows(s.n);
+
+        // 1. Accuracy across T={16, 17, 24, 32} for Linear (with bias+residual) and Split (with bias),
+        //    plus tight-workspace non-Split-K/unstaged fallback on N=2048 K=4096.
+        for (const std::int32_t T : {16, 17, 24, 32}) {
+            CAPTURE(T);
+            auto h_x = make_host_bf16(static_cast<std::size_t>(s.k) * T, 0xF820ULL + s.n + T);
+            auto h_res = make_host_bf16(static_cast<std::size_t>(s.n) * T, 0xF830ULL + s.n + T);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            DeviceBuffer d_res(dev.device_id(), h_res.size() * 2U);
+            test_util::CanaryDeviceBuffer d_out(dev.device_id(),
+                                                static_cast<std::size_t>(s.n) * T * 2U);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            h2d_sync(d_res.data(), h_res.data(), d_res.size());
+
+            Tensor t_x(d_x.span(), DType::BF16, {s.k, T});
+            Tensor t_res(d_res.span(), DType::BF16, {s.n, T});
+            Tensor t_out(d_out.span(), DType::BF16, {s.n, T});
+
+            const std::size_t ws_bytes = linear_workspace_capacity_bytes(
+                QType::FP8_E4M3FN_ROW_BF16, wb.weight.layout, s.n, s.k,
+                ActivationPolicy::A16Only, T, T, true, true);
+            test_util::CanaryDeviceBuffer d_ws(dev.device_id(),
+                                               std::max<std::size_t>(ws_bytes, 256U));
+            poison_u8_ff(d_ws.span(), stream);
+            WorkspaceArena ws(d_ws.span());
+
+            linear(t_x, wb.weight, t_out, ActivationPolicy::A16Only, ws, exec, {&t_bias, &t_res});
+            dev.synchronize();
+            CHECK(d_ws.verify_guards());
+            CHECK(d_out.verify_guards());
+
+            std::vector<std::uint16_t> h_out(static_cast<std::size_t>(s.n) * T);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.span().data, h_out.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            std::vector<double> ref_lin;
+            reference_linear_f64(wb.host_view, h_x.data(), T, h_bias.data(), h_res.data(),
+                                 all_rows, ref_lin);
+            const auto m_lin = compare_bf16_vs_f64(h_out, ref_lin);
+            CHECK(m_lin.rel_l2 < 0.015);
+
+            // Split with 3 slices (including non-zero row_offset into a shared destination) + bias.
+            const std::int32_t s0 = s.split_rows[0];
+            const std::int32_t s1 = s.split_rows[1];
+            const std::int32_t s2 = s.split_rows[2];
+            test_util::CanaryDeviceBuffer d_seg0(dev.device_id(),
+                                                 static_cast<std::size_t>(s0) * T * 2U);
+            test_util::CanaryDeviceBuffer d_seg12(dev.device_id(),
+                                                  static_cast<std::size_t>(s1 + s2) * T * 2U);
+            Tensor t_seg0(d_seg0.span(), DType::BF16, {s0, T});
+            Tensor t_seg12(d_seg12.span(), DType::BF16, {s1 + s2, T});
+            const std::array<SplitOutputSlice, 3> slices{{
+                {t_seg0, 0, s0},
+                {t_seg12, 0, s1},
+                {t_seg12, s1, s2},
+            }};
+            poison_u8_ff(d_ws.span(), stream);
+            linear_split(t_x, wb.weight, slices, ActivationPolicy::A16Only, ws, exec, &t_bias);
+            dev.synchronize();
+            CHECK(d_ws.verify_guards());
+            CHECK(d_seg0.verify_guards());
+            CHECK(d_seg12.verify_guards());
+
+            std::vector<std::uint16_t> h_seg0(static_cast<std::size_t>(s0) * T);
+            std::vector<std::uint16_t> h_seg12(static_cast<std::size_t>(s1 + s2) * T);
+            CUDA_CHECK(cudaMemcpy(h_seg0.data(), d_seg0.span().data, h_seg0.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_seg12.data(), d_seg12.span().data, h_seg12.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            std::vector<std::uint16_t> h_split(static_cast<std::size_t>(s.n) * T);
+            for (int t = 0; t < T; ++t) {
+                std::memcpy(h_split.data() + static_cast<std::size_t>(t) * s.n,
+                            h_seg0.data() + static_cast<std::size_t>(t) * s0,
+                            static_cast<std::size_t>(s0) * 2U);
+                std::memcpy(h_split.data() + static_cast<std::size_t>(t) * s.n + s0,
+                            h_seg12.data() + static_cast<std::size_t>(t) * (s1 + s2),
+                            static_cast<std::size_t>(s1 + s2) * 2U);
+            }
+            std::vector<double> ref_sp;
+            reference_linear_f64(wb.host_view, h_x.data(), T, h_bias.data(), nullptr, all_rows,
+                                 ref_sp);
+            const auto m_sp = compare_bf16_vs_f64(h_split, ref_sp);
+            CHECK(m_sp.rel_l2 < 0.015);
+
+            // Tight workspace (256B) exercises non-Split-K, non-staged direct path (Staged=false).
+            if (s.n == 2048 && (T == 17 || T == 32)) {
+                test_util::CanaryDeviceBuffer d_tiny(dev.device_id(), 256U);
+                WorkspaceArena tiny_ws(d_tiny.span());
+                linear(t_x, wb.weight, t_out, ActivationPolicy::A16Only, tiny_ws, exec,
+                       {&t_bias, &t_res});
+                dev.synchronize();
+                CHECK(d_tiny.verify_guards());
+                CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.span().data, h_out.size() * 2U,
+                                      cudaMemcpyDeviceToHost));
+                const auto m_tiny = compare_bf16_vs_f64(h_out, ref_lin);
+                CHECK(m_tiny.rel_l2 < 0.015);
+            }
+        }
+
+        // 2. x_fb overflow (> FP16 max) & subnormal-risk (< 0x3d80) fallback across Linear and Split.
+        for (const std::int32_t T : {16, 17, 32}) {
+            CAPTURE(T);
+            auto h_x = make_host_bf16(static_cast<std::size_t>(s.k) * T, 0xF840ULL + s.n + T);
+            // Token 1: overflow trigger (65536.0 > FP16 max 65504) at col=0, zeros elsewhere.
+            for (int c = 0; c < s.k; ++c) { h_x[static_cast<std::size_t>(1) * s.k + c] = 0U; }
+            h_x[static_cast<std::size_t>(1) * s.k + 0] = float_to_bf16_bits_rn(65536.0F);
+            // Token T-1: subnormal-risk trigger (1e-4 < 2^-4 = 0x3d80) across all cols.
+            for (int c = 0; c < s.k; ++c) {
+                h_x[static_cast<std::size_t>(T - 1) * s.k + c] =
+                    float_to_bf16_bits_rn((c & 1) ? 1.0e-4F : -5.0e-5F);
+            }
+
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(s.n) * T * 2U);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            Tensor t_x(d_x.span(), DType::BF16, {s.k, T});
+            Tensor t_out(d_out.span(), DType::BF16, {s.n, T});
+
+            const std::size_t ws_bytes = linear_workspace_capacity_bytes(
+                QType::FP8_E4M3FN_ROW_BF16, wb.weight.layout, s.n, s.k,
+                ActivationPolicy::A16Only, T, T, true, false);
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
+            WorkspaceArena ws(d_ws.span());
+
+            linear(t_x, wb.weight, t_out, ActivationPolicy::A16Only, ws, exec, {&t_bias, nullptr});
+            dev.synchronize();
+
+            std::vector<std::uint16_t> h_out(static_cast<std::size_t>(s.n) * T);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.data(), h_out.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            std::vector<double> ref_fb;
+            reference_linear_f64(wb.host_view, h_x.data(), T, h_bias.data(), nullptr, all_rows,
+                                 ref_fb);
+            const auto m_fb_lin = compare_bf16_vs_f64(h_out, ref_fb);
+            CHECK(m_fb_lin.rel_l2 < 0.015);
+            // Spot-check the subnormal-risk token T-1 individually so large token 1 cannot mask error.
+            std::vector<std::uint16_t> h_sub(static_cast<std::size_t>(s.n));
+            std::vector<double> ref_sub(static_cast<std::size_t>(s.n));
+            for (int r = 0; r < s.n; ++r) {
+                const std::size_t idx = static_cast<std::size_t>(T - 1) * s.n + r;
+                h_sub[r]              = h_out[idx];
+                ref_sub[r]            = ref_fb[idx];
+            }
+            const auto m_sub = compare_bf16_vs_f64(h_sub, ref_sub);
+            CHECK(m_sub.rel_l2 < 0.015);
+
+            // Split path with the same x_fb triggers + bias.
+            const std::int32_t s0 = s.split_rows[0];
+            const std::int32_t s1 = s.split_rows[1];
+            const std::int32_t s2 = s.split_rows[2];
+            DeviceBuffer d_seg0(dev.device_id(), static_cast<std::size_t>(s0) * T * 2U);
+            DeviceBuffer d_seg1(dev.device_id(), static_cast<std::size_t>(s1) * T * 2U);
+            DeviceBuffer d_seg2(dev.device_id(), static_cast<std::size_t>(s2) * T * 2U);
+            Tensor t_seg0(d_seg0.span(), DType::BF16, {s0, T});
+            Tensor t_seg1(d_seg1.span(), DType::BF16, {s1, T});
+            Tensor t_seg2(d_seg2.span(), DType::BF16, {s2, T});
+            const std::array<SplitOutputSlice, 3> slices{{
+                {t_seg0, 0, s0},
+                {t_seg1, 0, s1},
+                {t_seg2, 0, s2},
+            }};
+            linear_split(t_x, wb.weight, slices, ActivationPolicy::A16Only, ws, exec, &t_bias);
+            dev.synchronize();
+
+            std::vector<std::uint16_t> h_seg0(static_cast<std::size_t>(s0) * T);
+            std::vector<std::uint16_t> h_seg1(static_cast<std::size_t>(s1) * T);
+            std::vector<std::uint16_t> h_seg2(static_cast<std::size_t>(s2) * T);
+            CUDA_CHECK(cudaMemcpy(h_seg0.data(), d_seg0.data(), h_seg0.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_seg1.data(), d_seg1.data(), h_seg1.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_seg2.data(), d_seg2.data(), h_seg2.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            std::vector<std::uint16_t> h_sp(static_cast<std::size_t>(s.n) * T);
+            for (int t = 0; t < T; ++t) {
+                std::memcpy(h_sp.data() + static_cast<std::size_t>(t) * s.n,
+                            h_seg0.data() + static_cast<std::size_t>(t) * s0,
+                            static_cast<std::size_t>(s0) * 2U);
+                std::memcpy(h_sp.data() + static_cast<std::size_t>(t) * s.n + s0,
+                            h_seg1.data() + static_cast<std::size_t>(t) * s1,
+                            static_cast<std::size_t>(s1) * 2U);
+                std::memcpy(h_sp.data() + static_cast<std::size_t>(t) * s.n + s0 + s1,
+                            h_seg2.data() + static_cast<std::size_t>(t) * s2,
+                            static_cast<std::size_t>(s2) * 2U);
+            }
+            const auto m_fb_sp = compare_bf16_vs_f64(h_sp, ref_fb);
+            CHECK(m_fb_sp.rel_l2 < 0.015);
+        }
+    }
+
+    // 3. Weight NaN propagation without lane bleed across Split-K=5, Split-K=3, and direct Tiles=4.
+    for (const auto& nk : std::array<std::pair<std::int32_t, std::int32_t>, 2>{{{2048, 4096}, {4096, 2048}}}) {
+        const std::int32_t N = nk.first;
+        const std::int32_t K = nk.second;
+        CAPTURE(N);
+        CAPTURE(K);
+        auto wb = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, N, K, 0xF890ULL + N, 0.25F);
+        const std::int32_t nan_row_a = 3;
+        const std::int32_t nan_row_b = N - 5;
+        wb.host_bytes[static_cast<std::size_t>(nan_row_a) * K + 17]       = 0x7FU; // +NaN
+        wb.host_bytes[static_cast<std::size_t>(nan_row_b) * K + (K - 13)] = 0xFFU; // -NaN
+        h2d_sync(wb.dev_buf.data(), wb.host_bytes.data(), wb.host_bytes.size());
+        prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
+        dev.synchronize();
+        REQUIRE(wb.weight.prepared.storage_tag != 0U);
+
+        for (const std::int32_t T : {16, 17, 32}) {
+            CAPTURE(T);
+            auto h_x = make_host_bf16(static_cast<std::size_t>(K) * T, 0xF8A0ULL + N + T);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(N) * T * 2U);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            Tensor t_x(d_x.span(), DType::BF16, {K, T});
+            Tensor t_out(d_out.span(), DType::BF16, {N, T});
+
+            const std::size_t ws_bytes = linear_workspace_capacity_bytes(
+                QType::FP8_E4M3FN_ROW_BF16, wb.weight.layout, N, K,
+                ActivationPolicy::A16Only, T, T, false, false);
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
+            WorkspaceArena ws(d_ws.span());
+
+            linear(t_x, wb.weight, t_out, ActivationPolicy::A16Only, ws, exec, {});
+            dev.synchronize();
+
+            std::vector<std::uint16_t> h_out(static_cast<std::size_t>(N) * T);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.data(), h_out.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            int nan_missing = 0;
+            int nan_bleed   = 0;
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < N; ++r) {
+                    const float v     = bf16_bits_to_float(h_out[static_cast<std::size_t>(t) * N + r]);
+                    const bool is_nan = (r == nan_row_a || r == nan_row_b);
+                    if (is_nan && !std::isnan(v)) { ++nan_missing; }
+                    if (!is_nan && !std::isfinite(v)) { ++nan_bleed; }
+                }
+            }
+            CHECK(nan_missing == 0);
+            CHECK(nan_bleed == 0);
+
+            // Also verify NaN propagation through linear_split (Split-K reduce + direct Tiles=4).
+            const std::int32_t half_n = N / 2;
+            DeviceBuffer d_s0(dev.device_id(), static_cast<std::size_t>(half_n) * T * 2U);
+            DeviceBuffer d_s1(dev.device_id(), static_cast<std::size_t>(half_n) * T * 2U);
+            Tensor t_s0(d_s0.span(), DType::BF16, {half_n, T});
+            Tensor t_s1(d_s1.span(), DType::BF16, {half_n, T});
+            const std::array<SplitOutputSlice, 2> slices{{{t_s0, 0, half_n}, {t_s1, 0, half_n}}};
+            linear_split(t_x, wb.weight, slices, ActivationPolicy::A16Only, ws, exec, nullptr);
+            dev.synchronize();
+
+            std::vector<std::uint16_t> h_s0(static_cast<std::size_t>(half_n) * T);
+            std::vector<std::uint16_t> h_s1(static_cast<std::size_t>(half_n) * T);
+            CUDA_CHECK(cudaMemcpy(h_s0.data(), d_s0.data(), h_s0.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_s1.data(), d_s1.data(), h_s1.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+            int sp_nan_missing = 0;
+            int sp_nan_bleed   = 0;
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < N; ++r) {
+                    const std::uint16_t bits =
+                        (r < half_n) ? h_s0[static_cast<std::size_t>(t) * half_n + r]
+                                     : h_s1[static_cast<std::size_t>(t) * half_n + (r - half_n)];
+                    const float v     = bf16_bits_to_float(bits);
+                    const bool is_nan = (r == nan_row_a || r == nan_row_b);
+                    if (is_nan && !std::isnan(v)) { ++sp_nan_missing; }
+                    if (!is_nan && !std::isfinite(v)) { ++sp_nan_bleed; }
+                }
+            }
+            CHECK(sp_nan_missing == 0);
+            CHECK(sp_nan_bleed == 0);
         }
     }
 }

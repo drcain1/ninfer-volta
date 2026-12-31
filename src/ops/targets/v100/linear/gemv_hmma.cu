@@ -694,6 +694,50 @@ __global__ __launch_bounds__(128) void v100_gemv_stage_x_fp16_kernel(
     }
 }
 
+__global__ __launch_bounds__(128) void v100_gemv_stage_x_fp16_qpn_kernel(
+    const __nv_bfloat16* __restrict__ x, half* __restrict__ x_fp16,
+    std::uint8_t* __restrict__ x_fb, int k, int tokens, int padded_tiles) {
+    const int tok   = static_cast<int>(blockIdx.x);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int k8    = k >> 3;
+    const int tile  = tok >> 3;
+    const int r_tok = tok & 7;
+    auto* dst_u4    = reinterpret_cast<uint4*>(x_fp16);
+
+    if (tok >= tokens) {
+        const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+        for (int idx = tid; idx < k8; idx += 128) {
+            const std::int64_t dst_idx =
+                ((static_cast<std::int64_t>(idx >> 1) * padded_tiles + tile) * 2 + (idx & 1)) * 8 +
+                r_tok;
+            dst_u4[dst_idx] = zero;
+        }
+        return;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const auto* src_u4 =
+        reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * k);
+
+    unsigned mx = 0u;
+    for (int idx = tid; idx < k8; idx += 128) {
+        const std::int64_t dst_idx =
+            ((static_cast<std::int64_t>(idx >> 1) * padded_tiles + tile) * 2 + (idx & 1)) * 8 +
+            r_tok;
+        dst_u4[dst_idx] = bf16_u4_to_fp16_u4_track(__ldg(src_u4 + idx), mx);
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) { mx = max(mx, __shfl_down_sync(0xffffffffu, mx, d)); }
+    __shared__ unsigned s_mx[4];
+    if (lane == 0) { s_mx[warp] = mx; }
+    __syncthreads();
+    if (tid == 0) {
+        const unsigned m = max(max(s_mx[0], s_mx[1]), max(s_mx[2], s_mx[3]));
+        x_fb[tok]        = ((m >= 0x4700u) || (m != 0u && m < 0x3d80u)) ? 1u : 0u;
+    }
+}
+
 __device__ __forceinline__ void fp8_t1_accum_word(unsigned cw_word, unsigned x0, unsigned x1,
                                                   float& acc, unsigned& nan_acc) noexcept {
     half2 h0, h1;
@@ -908,7 +952,7 @@ __global__ __launch_bounds__(128, 4) void volta_qpn_fp8_gemv_t1_splitk_reduce(
 }
 
 // ============================================================================
-// 2. Pipelined Volta Direct QPN FP8 HMMA.884 (2 <= T <= 16, Linear/Split/SwiGlu)
+// 2. Pipelined Volta Direct QPN FP8 HMMA.884 (2 <= T <= 32, Linear/Split/SwiGlu)
 // Zero barriers inside K-loop; 2x software-pipelined uint4 __ldcs loads;
 // zero-bank-conflict partial reduction; exact SWAR NaN + per-token FP32 fallback.
 // ============================================================================
@@ -937,11 +981,13 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
     const int token0 = static_cast<int>(blockIdx.y) * (Tiles * 8);
     const int tokens = min(Tiles * 8, total_tokens - token0);
     if (tokens <= 0) { return; }
-    const auto* x      = x_all + static_cast<std::int64_t>(token0) * k;
-    const auto* x_fp16 = UseStagedX ? (x_fp16_all + static_cast<std::int64_t>(token0) * k) : nullptr;
 
     bool thread_fb = false;
     {
+        const auto* x_k =
+            UseStagedX ? nullptr : (x_all + static_cast<std::int64_t>(token0) * k);
+        const auto* x_fp16 =
+            UseStagedX ? (x_fp16_all + static_cast<std::int64_t>(token0) * k) : nullptr;
         const int weight_row = qpn_logical_row<kPaired>(qp * 8 + r, rows);
         const int safe_row   = min(weight_row, rows - 1);
         float c[Tiles][8]{};
@@ -955,27 +1001,42 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
 
         auto consume_act = [&](int group, const half2 (&b)[8]) {
             const auto* bv = reinterpret_cast<const unsigned*>(b);
+            if constexpr (UseStagedX && Tiles > 1) {
+                const auto* xp_g = reinterpret_cast<const uint4*>(x_fp16) +
+                                   static_cast<std::int64_t>(group) * (Tiles * 16) + r;
 #pragma unroll
-            for (int tile = 0; tile < Tiles; ++tile) {
-                uint4 raw[2]{};
-                const int tok = tile * 8 + r;
-                if (tok < tokens) {
-                    if constexpr (UseStagedX) {
-                        const auto* src = x_fp16 + static_cast<std::int64_t>(tok) * k + group * 16;
-                        raw[0]          = __ldg(reinterpret_cast<const uint4*>(src));
-                        raw[1]          = __ldg(reinterpret_cast<const uint4*>(src + 8));
-                    } else {
-                        const auto* src = x + static_cast<std::int64_t>(tok) * k + group * 16;
-                        raw[0]          = bf16_u4_to_fp16_u4_track(
-                            __ldg(reinterpret_cast<const uint4*>(src)), tok_max[tile]);
-                        raw[1]          = bf16_u4_to_fp16_u4_track(
-                            __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max[tile]);
-                    }
+                for (int tile = 0; tile < Tiles; ++tile) {
+                    const uint4 r0 = __ldg(xp_g + tile * 16);
+                    const uint4 r1 = __ldg(xp_g + tile * 16 + 8);
+                    volta_qpn_mma(c[tile], r0.x, r0.y, bv[0], bv[1]);
+                    volta_qpn_mma(c[tile], r0.z, r0.w, bv[2], bv[3]);
+                    volta_qpn_mma(c[tile], r1.x, r1.y, bv[4], bv[5]);
+                    volta_qpn_mma(c[tile], r1.z, r1.w, bv[6], bv[7]);
                 }
-                const auto* av = reinterpret_cast<const unsigned*>(raw);
+            } else {
 #pragma unroll
-                for (int j = 0; j < 8; j += 2) {
-                    volta_qpn_mma(c[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
+                for (int tile = 0; tile < Tiles; ++tile) {
+                    uint4 raw[2]{};
+                    const int tok = tile * 8 + r;
+                    if (tok < tokens) {
+                        if constexpr (UseStagedX) {
+                            const auto* src =
+                                x_fp16 + static_cast<std::int64_t>(tok) * k + group * 16;
+                            raw[0] = __ldg(reinterpret_cast<const uint4*>(src));
+                            raw[1] = __ldg(reinterpret_cast<const uint4*>(src + 8));
+                        } else {
+                            const auto* src = x_k + static_cast<std::int64_t>(tok) * k + group * 16;
+                            raw[0]          = bf16_u4_to_fp16_u4_track(
+                                __ldg(reinterpret_cast<const uint4*>(src)), tok_max[tile]);
+                            raw[1]          = bf16_u4_to_fp16_u4_track(
+                                __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max[tile]);
+                        }
+                    }
+                    const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+                    for (int j = 0; j < 8; j += 2) {
+                        volta_qpn_mma(c[tile], av[j], av[j + 1], bv[j], bv[j + 1]);
+                    }
                 }
             }
         };
@@ -1001,20 +1062,20 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
                     const uint4 nxt0 = __ldcs(cp);
                     const uint4 nxt1 = __ldcs(cp + 32);
                     cp += 64;
-                    half2 b0[8], b1[8];
-                    decode_fp8_u4_track_nan(cur0, b0, weight_nan);
-                    consume_act(cb, b0);
-                    decode_fp8_u4_track_nan(cur1, b1, weight_nan);
-                    consume_act(cb + 1, b1);
+                    half2 b[8];
+                    decode_fp8_u4_track_nan(cur0, b, weight_nan);
+                    consume_act(cb, b);
+                    decode_fp8_u4_track_nan(cur1, b, weight_nan);
+                    consume_act(cb + 1, b);
                     cur0 = nxt0;
                     cur1 = nxt1;
                 }
                 {
-                    half2 b0[8], b1[8];
-                    decode_fp8_u4_track_nan(cur0, b0, weight_nan);
-                    consume_act(cb, b0);
-                    decode_fp8_u4_track_nan(cur1, b1, weight_nan);
-                    consume_act(cb + 1, b1);
+                    half2 b[8];
+                    decode_fp8_u4_track_nan(cur0, b, weight_nan);
+                    consume_act(cb, b);
+                    decode_fp8_u4_track_nan(cur1, b, weight_nan);
+                    consume_act(cb + 1, b);
                 }
                 cb += 2;
             }
@@ -1037,20 +1098,20 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
                     const uint4 nxt0 = __ldcs(cp);
                     const uint4 nxt1 = __ldcs(cp + 1);
                     cp += 2;
-                    half2 b0[8], b1[8];
-                    decode_fp8_u4_track_nan(cur0, b0, weight_nan);
-                    consume_act(cb, b0);
-                    decode_fp8_u4_track_nan(cur1, b1, weight_nan);
-                    consume_act(cb + 1, b1);
+                    half2 b[8];
+                    decode_fp8_u4_track_nan(cur0, b, weight_nan);
+                    consume_act(cb, b);
+                    decode_fp8_u4_track_nan(cur1, b, weight_nan);
+                    consume_act(cb + 1, b);
                     cur0 = nxt0;
                     cur1 = nxt1;
                 }
                 {
-                    half2 b0[8], b1[8];
-                    decode_fp8_u4_track_nan(cur0, b0, weight_nan);
-                    consume_act(cb, b0);
-                    decode_fp8_u4_track_nan(cur1, b1, weight_nan);
-                    consume_act(cb + 1, b1);
+                    half2 b[8];
+                    decode_fp8_u4_track_nan(cur0, b, weight_nan);
+                    consume_act(cb, b);
+                    decode_fp8_u4_track_nan(cur1, b, weight_nan);
+                    consume_act(cb + 1, b);
                 }
                 cb += 2;
             }
@@ -1086,9 +1147,9 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
                 unsigned mx = 0u;
 #pragma unroll
                 for (int w = 0; w < Warps; ++w) { mx = max(mx, s_max[w][tid]); }
-                fb = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
+                fb            = (mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u);
+                s_tok_fb[tid] = fb ? 1u : 0u;
             }
-            s_tok_fb[tid] = fb ? 1u : 0u;
             if (fb) { thread_fb = true; }
         }
         for (int e = tid; e < tokens * 32; e += kThreads) {
@@ -1108,13 +1169,16 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
     if (__builtin_expect(any_fb, false)) {
         for (int e = warp; e < tokens * 32; e += Warps) {
             const int ltok = e >> 5;
-            if (!s_tok_fb[ltok]) { continue; }
+            const bool tok_fb =
+                UseStagedX ? (x_fb_all[token0 + ltok] != 0u) : (s_tok_fb[ltok] != 0u);
+            if (!tok_fb) { continue; }
             const int local = e & 31;
             const int row   = qpn_logical_row<kPaired>(local, rows);
             float val       = 0.0f;
             if (row < rows) {
-                val = exact_dot_fp8_warp(x + static_cast<std::int64_t>(ltok) * k, codes,
-                                         __bfloat162float(scales[row]), row, k, lane, Prepacked);
+                val = exact_dot_fp8_warp(x_all + static_cast<std::int64_t>(token0 + ltok) * k,
+                                         codes, __bfloat162float(scales[row]), row, k, lane,
+                                         Prepacked);
             }
             if (lane == 0) { partial[0][ltok * 32 + volta_qpn_partial_col(ltok, local)] = val; }
         }
@@ -1141,16 +1205,19 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
 }
 
 // ============================================================================
-// 3. Split-K=5 VoltaQpn FP8 HMMA for narrow-N, wide-K (N <= 2048, K >= 4096, T <= 8)
-// 64 x 5 = 320 CTAs = exact 4 CTAs/SM across all 80 V100 SMs; consumes staged FP16 x.
+// 3. Split-K VoltaQpn FP8 HMMA for narrow-N, wide-K (2 <= T <= 32, Linear/Split)
+// SplitK=5 for N<=2048, K>=4096 (320 CTAs = 4 CTAs/SM);
+// SplitK=3 for 2048<N<=4096, K>=2048 (384 CTAs = 4.8 CTAs/SM); consumes staged FP16 x.
 // ============================================================================
-template <int Warps, int SplitK>
-__global__ __launch_bounds__(Warps * 32, (32 / Warps) > 0 ? (32 / Warps) : 1) void
+template <int Tiles, int Warps, int SplitK>
+__global__ __launch_bounds__(Warps * 32,
+                             (Tiles == 1) ? ((32 / Warps) > 0 ? (32 / Warps) : 1)
+                                          : ((Tiles == 4) ? 4 : 5)) void
 volta_direct_qpn_fp8_splitk_kernel(const half* __restrict__ x_fp16,
                                    const std::uint8_t* __restrict__ codes,
                                    float* __restrict__ partials, int rows, int k, int tokens) {
     constexpr int kThreads = Warps * 32;
-    __shared__ float partial[Warps][8 * 32];
+    __shared__ float partial[Warps][Tiles * 8 * 32];
 
     const int tid   = static_cast<int>(threadIdx.x);
     const int lane  = tid & 31;
@@ -1159,7 +1226,7 @@ volta_direct_qpn_fp8_splitk_kernel(const half* __restrict__ x_fp16,
     const int r     = (lane & 3) + ((lane & 16) ? 4 : 0);
     const int split = static_cast<int>(blockIdx.z);
 
-    float c[8]{};
+    float c[Tiles][8]{};
 
     const int chunks      = k >> 4;
     const int total_warps = SplitK * Warps;
@@ -1171,15 +1238,31 @@ volta_direct_qpn_fp8_splitk_kernel(const half* __restrict__ x_fp16,
 
     auto consume_fp16 = [&](int group, const half2 (&b)[8]) {
         const auto* bv = reinterpret_cast<const unsigned*>(b);
-        uint4 raw[2]{};
-        if (r < tokens) {
-            const auto* src = x_fp16 + static_cast<std::int64_t>(r) * k + group * 16;
-            raw[0]          = __ldg(reinterpret_cast<const uint4*>(src));
-            raw[1]          = __ldg(reinterpret_cast<const uint4*>(src + 8));
-        }
-        const auto* av = reinterpret_cast<const unsigned*>(raw);
+        if constexpr (Tiles > 1) {
+            const auto* xp_g = reinterpret_cast<const uint4*>(x_fp16) +
+                               static_cast<std::int64_t>(group) * (Tiles * 16) + r;
 #pragma unroll
-        for (int j = 0; j < 8; j += 2) { volta_qpn_mma(c, av[j], av[j + 1], bv[j], bv[j + 1]); }
+            for (int tile = 0; tile < Tiles; ++tile) {
+                const uint4 r0 = __ldg(xp_g + tile * 16);
+                const uint4 r1 = __ldg(xp_g + tile * 16 + 8);
+                volta_qpn_mma(c[tile], r0.x, r0.y, bv[0], bv[1]);
+                volta_qpn_mma(c[tile], r0.z, r0.w, bv[2], bv[3]);
+                volta_qpn_mma(c[tile], r1.x, r1.y, bv[4], bv[5]);
+                volta_qpn_mma(c[tile], r1.z, r1.w, bv[6], bv[7]);
+            }
+        } else {
+            uint4 raw[2]{};
+            if (r < tokens) {
+                const auto* src = x_fp16 + static_cast<std::int64_t>(r) * k + group * 16;
+                raw[0]          = __ldg(reinterpret_cast<const uint4*>(src));
+                raw[1]          = __ldg(reinterpret_cast<const uint4*>(src + 8));
+            }
+            const auto* av = reinterpret_cast<const unsigned*>(raw);
+#pragma unroll
+            for (int j = 0; j < 8; j += 2) {
+                volta_qpn_mma(c[0], av[j], av[j + 1], bv[j], bv[j + 1]);
+            }
+        }
     };
 
     const auto* cp = reinterpret_cast<const uint4*>(codes) +
@@ -1195,20 +1278,20 @@ volta_direct_qpn_fp8_splitk_kernel(const half* __restrict__ x_fp16,
             const uint4 nxt0 = __ldcs(cp);
             const uint4 nxt1 = __ldcs(cp + 32);
             cp += 64;
-            half2 b0[8], b1[8];
-            decode_fp8_u4_track_nan(cur0, b0, weight_nan);
-            consume_fp16(cb, b0);
-            decode_fp8_u4_track_nan(cur1, b1, weight_nan);
-            consume_fp16(cb + 1, b1);
+            half2 b[8];
+            decode_fp8_u4_track_nan(cur0, b, weight_nan);
+            consume_fp16(cb, b);
+            decode_fp8_u4_track_nan(cur1, b, weight_nan);
+            consume_fp16(cb + 1, b);
             cur0 = nxt0;
             cur1 = nxt1;
         }
         {
-            half2 b0[8], b1[8];
-            decode_fp8_u4_track_nan(cur0, b0, weight_nan);
-            consume_fp16(cb, b0);
-            decode_fp8_u4_track_nan(cur1, b1, weight_nan);
-            consume_fp16(cb + 1, b1);
+            half2 b[8];
+            decode_fp8_u4_track_nan(cur0, b, weight_nan);
+            consume_fp16(cb, b);
+            decode_fp8_u4_track_nan(cur1, b, weight_nan);
+            consume_fp16(cb + 1, b);
         }
         cb += 2;
     }
@@ -1218,22 +1301,17 @@ volta_direct_qpn_fp8_splitk_kernel(const half* __restrict__ x_fp16,
         consume_fp16(cb, b);
         cp += 32;
     }
-    const unsigned nan_lanes = __ballot_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u);
-    if (__builtin_expect(nan_lanes != 0u, false)) {
-        const float qnan = __int_as_float(0x7fc00000);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int col        = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-            const int owner_lane = (qp << 2) | (col & 3) | ((col & 4) << 2);
-            if ((nan_lanes & (1u << owner_lane)) != 0u) { c[i] = qnan; }
-        }
-    }
+    propagate_fp8_nan<Tiles>(weight_nan, lane, qp, c);
 
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int tok = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-        const int col = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-        partial[warp][tok * 32 + volta_qpn_partial_col(tok, qp * 8 + col)] = c[i];
+    for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok  = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int col  = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            const int ltok = tile * 8 + tok;
+            partial[warp][ltok * 32 + volta_qpn_partial_col(ltok, qp * 8 + col)] = c[tile][i];
+        }
     }
     __syncthreads();
 
@@ -1251,11 +1329,11 @@ volta_direct_qpn_fp8_splitk_kernel(const half* __restrict__ x_fp16,
     }
 }
 
-template <int SplitK>
+template <int SplitK, class OutDev>
 __global__ __launch_bounds__(128, 4) void volta_direct_qpn_fp8_splitk_reduce(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ x_fb,
     const std::uint8_t* __restrict__ codes, const __nv_bfloat16* __restrict__ scales,
-    const float* __restrict__ partials, LinearOutDev out, int rows, int k, int tokens) {
+    const float* __restrict__ partials, OutDev out, int rows, int k, int tokens) {
     const int tid = static_cast<int>(threadIdx.x);
     const int tok = static_cast<int>(blockIdx.y) * 4 + (tid >> 5);
     if (tok >= tokens) { return; }
@@ -1279,151 +1357,6 @@ __global__ __launch_bounds__(128, 4) void volta_direct_qpn_fp8_splitk_reduce(
         val *= 256.0f * __bfloat162float(scales[row]);
     }
     out.store(row, tok, val);
-}
-
-// ============================================================================
-// 4. Thin-M (17 <= T <= 32, N >= 2048) Single-Pass VoltaQpn FP8 HMMA.884
-// Reads VoltaQpn weights 1x across all <=32 tokens using L2-hot staged FP16 x.
-// ============================================================================
-template <bool UseStagedX, class OutDev>
-__global__ __launch_bounds__(128, 6) void volta_thin_qpn_fp8_hmma_kernel(
-    const __nv_bfloat16* __restrict__ x, const half* __restrict__ x_fp16,
-    const std::uint8_t* __restrict__ x_fb_all, const std::uint8_t* __restrict__ codes,
-    const __nv_bfloat16* __restrict__ scales, OutDev out, int rows, int k, int tokens) {
-    __shared__ uint4 w_s[4][2][32]; // 4 KiB bank-conflict-free
-    __shared__ std::uint8_t s_tok_fb[32];
-
-    const int tid       = static_cast<int>(threadIdx.x);
-    const int warp      = tid >> 5;
-    const int lane      = tid & 31;
-    const int qp        = (lane >> 2) & 3;
-    const int r         = (lane & 3) + ((lane & 16) ? 4 : 0);
-    const int warp_tok0 = warp * 8;
-    const int row0      = static_cast<int>(blockIdx.x) * 32;
-
-    const int chunks    = k >> 4;
-    const int k_blocks  = (chunks + 3) >> 2;
-    const auto* cp_base = reinterpret_cast<const uint4*>(codes) +
-                          static_cast<std::int64_t>(blockIdx.x) * chunks * 32 + lane;
-
-    float acc[8]{};
-    unsigned tok_max    = 0u;
-    unsigned weight_nan = 0u;
-
-    uint4 cw = make_uint4(0u, 0u, 0u, 0u);
-    if (warp < chunks) { cw = __ldcs(cp_base + static_cast<std::int64_t>(warp) * 32); }
-
-    const int tok = warp_tok0 + r;
-    const bool tok_live = (tok < tokens);
-
-    for (int kb = 0; kb < k_blocks; ++kb) {
-        const int load_g = kb * 4 + warp;
-        if (load_g < chunks) {
-            half2 b[8];
-            decode_fp8_u4_track_nan(cw, b, weight_nan);
-            const auto* bu4    = reinterpret_cast<const uint4*>(b);
-            w_s[warp][0][lane] = bu4[0];
-            w_s[warp][1][lane] = bu4[1];
-        }
-        __syncthreads();
-
-        const int next_g = (kb + 1) * 4 + warp;
-        if (next_g < chunks) { cw = __ldcs(cp_base + static_cast<std::int64_t>(next_g) * 32); }
-
-#pragma unroll
-        for (int c_idx = 0; c_idx < 4; ++c_idx) {
-            const int group = kb * 4 + c_idx;
-            if (group >= chunks) { break; }
-            const uint4 bw0      = w_s[c_idx][0][lane];
-            const uint4 bw1      = w_s[c_idx][1][lane];
-            const unsigned bv[8]{bw0.x, bw0.y, bw0.z, bw0.w, bw1.x, bw1.y, bw1.z, bw1.w};
-            uint4 raw[2]{};
-            if (tok_live) {
-                if constexpr (UseStagedX) {
-                    const auto* src = x_fp16 + static_cast<std::int64_t>(tok) * k + group * 16;
-                    raw[0]          = __ldg(reinterpret_cast<const uint4*>(src));
-                    raw[1]          = __ldg(reinterpret_cast<const uint4*>(src + 8));
-                } else {
-                    const auto* src = x + static_cast<std::int64_t>(tok) * k + group * 16;
-                    raw[0] = bf16_u4_to_fp16_u4_track(
-                        __ldg(reinterpret_cast<const uint4*>(src)), tok_max);
-                    raw[1] = bf16_u4_to_fp16_u4_track(
-                        __ldg(reinterpret_cast<const uint4*>(src + 8)), tok_max);
-                }
-            }
-            const auto* av = reinterpret_cast<const unsigned*>(raw);
-#pragma unroll
-            for (int j = 0; j < 8; j += 2) { volta_qpn_mma(acc, av[j], av[j + 1], bv[j], bv[j + 1]); }
-        }
-        if (kb + 1 < k_blocks) { __syncthreads(); }
-    }
-
-    // Reduce NaN flags across all 4 warps since each warp decoded 1/4 of K.
-    __shared__ unsigned s_nan[4];
-    const unsigned wn_warp = __ballot_sync(0xffffffffu, (weight_nan & 0x80808080u) != 0u);
-    if (lane == 0) { s_nan[warp] = wn_warp; }
-    __syncthreads();
-    const unsigned nan_lanes = s_nan[0] | s_nan[1] | s_nan[2] | s_nan[3];
-    if (__builtin_expect(nan_lanes != 0u, false)) {
-        const float qnan = __int_as_float(0x7fc00000);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int col        = (i & 1) | (lane & 2) | ((i >> 2) << 2);
-            const int owner_lane = (qp << 2) | (col & 3) | ((col & 4) << 2);
-            if ((nan_lanes & (1u << owner_lane)) != 0u) { acc[i] = qnan; }
-        }
-    }
-
-    bool fb_r = false;
-    if (tok_live) {
-        if constexpr (UseStagedX) {
-            fb_r = (x_fb_all[tok] != 0u);
-        } else {
-            fb_r = (tok_max >= 0x4700u) || (tok_max != 0u && tok_max < 0x3d80u);
-        }
-    }
-    if (qp == 0) { s_tok_fb[warp_tok0 + r] = fb_r ? 1u : 0u; }
-    __syncwarp();
-    const bool warp_has_fb = __any_sync(0xffffffffu, fb_r) != 0;
-
-    const int out_rows[4]{
-        row0 + qp * 8 + (lane & 2) + 0,
-        row0 + qp * 8 + (lane & 2) + 1,
-        row0 + qp * 8 + (lane & 2) + 4,
-        row0 + qp * 8 + (lane & 2) + 5,
-    };
-    float wf[4];
-#pragma unroll
-    for (int ri = 0; ri < 4; ++ri) {
-        wf[ri] = (out_rows[ri] < rows) ? (__bfloat162float(scales[out_rows[ri]]) * 256.0f) : 0.0f;
-    }
-
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int tok_in_tile = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-        const int otok        = warp_tok0 + tok_in_tile;
-        const int ri          = ((i >> 2) << 1) | (i & 1);
-        const int row         = out_rows[ri];
-        if (otok < tokens && s_tok_fb[otok] == 0u && row < rows) {
-            out.store(row, otok, acc[i] * wf[ri]);
-        }
-    }
-
-    if (__builtin_expect(warp_has_fb, false)) {
-        const int warp_tokens = min(8, max(0, tokens - warp_tok0));
-        for (int lt = 0; lt < warp_tokens; ++lt) {
-            const int otok = warp_tok0 + lt;
-            if (!s_tok_fb[otok]) { continue; }
-            for (int local = 0; local < 32; ++local) {
-                const int row = row0 + local;
-                if (row >= rows) { continue; }
-                const float val = exact_dot_fp8_warp(x + static_cast<std::int64_t>(otok) * k, codes,
-                                                     __bfloat162float(scales[row]), row, k, lane,
-                                                     true);
-                if (lane == 0) { out.store(row, otok, val); }
-            }
-        }
-    }
 }
 
 // ============================================================================
@@ -2284,30 +2217,61 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
 
     if (tokens < 2) { return false; }
 
-    // Stage BF16 activations once into L2-hot FP16 + per-token fb flags when workspace allows.
-    const std::size_t x_fp16_bytes =
-        common::align_up<256>(static_cast<std::size_t>(tokens) * static_cast<std::size_t>(w.k) *
-                              sizeof(half));
+    // Stage BF16 activations once into L2-hot FP16 + per-token fb flags:
+    //   T <= 8: contiguous [T, K] FP16 (unchanged baseline path).
+    //   9 <= T <= 32: coalesced [K/16][Tiles][2][8] FP16 (1 cache line per LDG.128, zero L1 set conflicts).
+    const int padded_tiles = (tokens <= 8) ? 1 : ((tokens <= 16) ? 2 : 4);
+    const std::size_t x_fp16_bytes = common::align_up<256>(
+        static_cast<std::size_t>(tokens <= 8 ? tokens : (padded_tiles * 8)) *
+        static_cast<std::size_t>(w.k) * sizeof(half));
     const std::size_t x_fb_bytes = common::align_up<256>(static_cast<std::size_t>(tokens));
+    auto stage_x_fp16 = [&](half* x_fp16, std::uint8_t* x_fb) {
+        if (tokens <= 8) {
+            v100_gemv_stage_x_fp16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(
+                xp, x_fp16, x_fb, w.k, tokens);
+        } else {
+            v100_gemv_stage_x_fp16_qpn_kernel<<<static_cast<unsigned>(padded_tiles * 8), 128, 0,
+                                                stream>>>(xp, x_fp16, x_fb, w.k, tokens,
+                                                          padded_tiles);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    };
 
-    // Narrow-N, wide-K Split-K=5 on Linear (e.g. 2048x4096 qsa_out / gdn_out at T=2..8).
-    if constexpr (Kind == OutKind::Linear) {
-        if (prepacked && tokens <= 8 && w.n <= 2048 && w.k >= 4096 && ws != nullptr) {
-            constexpr int kSplitK        = 5;
-            const std::size_t part_bytes = common::align_up<256>(
-                static_cast<std::size_t>(kSplitK) * static_cast<std::size_t>(tokens) *
-                static_cast<std::size_t>(w.n) * sizeof(float));
-            if (ws->remaining_bytes() >= part_bytes + x_fp16_bytes + x_fb_bytes + 256ULL) {
-                auto scope     = ws->scope();
-                auto* x_fp16   = reinterpret_cast<half*>(ws->alloc_bytes(x_fp16_bytes, 256ULL).data);
-                auto* x_fb     = reinterpret_cast<std::uint8_t*>(ws->alloc_bytes(x_fb_bytes, 256ULL).data);
-                auto* parts    = reinterpret_cast<float*>(ws->alloc_bytes(part_bytes, 256ULL).data);
-                v100_gemv_stage_x_fp16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(
-                    xp, x_fp16, x_fb, w.k, tokens);
-                CUDA_CHECK(cudaGetLastError());
-                const dim3 grid(static_cast<unsigned>(w.n / 32), 1u, static_cast<unsigned>(kSplitK));
-                volta_direct_qpn_fp8_splitk_kernel<8, kSplitK><<<grid, 256, 0, stream>>>(
-                    x_fp16, codes, parts, w.n, w.k, tokens);
+    // Narrow-N, wide-K Split-K across 2 <= T <= 32 for Linear and Split:
+    //   N <= 2048, K >= 4096 -> SplitK=5 (64*5 = 320 CTAs = 4 CTAs/SM, single wave) for 2 <= T <= 32.
+    //   2048 < N <= 4096, K >= 2048 -> SplitK=3 (128*3 = 384 CTAs = 4.8 CTAs/SM at 5/SM) for 9..16;
+    //     for 17..32, single-pass direct<4,4> (128 CTAs, 1 wave, 0 reduce overhead) is faster.
+    if constexpr (!kPaired) {
+        if (prepacked && tokens <= 32 && ws != nullptr) {
+            auto try_launch_splitk = [&]<int kSplitK>() -> bool {
+                const std::size_t part_bytes = common::align_up<256>(
+                    static_cast<std::size_t>(kSplitK) * static_cast<std::size_t>(tokens) *
+                    static_cast<std::size_t>(w.n) * sizeof(float));
+                if (ws->remaining_bytes() < part_bytes + x_fp16_bytes + x_fb_bytes + 256ULL) {
+                    return false;
+                }
+                auto scope   = ws->scope();
+                auto* x_fp16 = reinterpret_cast<half*>(ws->alloc_bytes(x_fp16_bytes, 256ULL).data);
+                auto* x_fb =
+                    reinterpret_cast<std::uint8_t*>(ws->alloc_bytes(x_fb_bytes, 256ULL).data);
+                auto* parts = reinterpret_cast<float*>(ws->alloc_bytes(part_bytes, 256ULL).data);
+                stage_x_fp16(x_fp16, x_fb);
+                const dim3 grid(static_cast<unsigned>(w.n / 32), 1u,
+                                static_cast<unsigned>(kSplitK));
+                if (tokens <= 8) {
+                    if constexpr (kSplitK == 5) {
+                        volta_direct_qpn_fp8_splitk_kernel<1, 8, kSplitK>
+                            <<<grid, 256, 0, stream>>>(x_fp16, codes, parts, w.n, w.k, tokens);
+                    }
+                } else if (tokens <= 16) {
+                    volta_direct_qpn_fp8_splitk_kernel<2, 4, kSplitK><<<grid, 128, 0, stream>>>(
+                        x_fp16, codes, parts, w.n, w.k, tokens);
+                } else {
+                    if constexpr (kSplitK == 5) {
+                        volta_direct_qpn_fp8_splitk_kernel<4, 4, kSplitK>
+                            <<<grid, 128, 0, stream>>>(x_fp16, codes, parts, w.n, w.k, tokens);
+                    }
+                }
                 CUDA_CHECK(cudaGetLastError());
                 const dim3 rgrid(static_cast<unsigned>(w.n / 32),
                                  static_cast<unsigned>(common::div_up(tokens, 4)));
@@ -2315,27 +2279,32 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
                     xp, x_fb, codes, scales, parts, out, w.n, w.k, tokens);
                 CUDA_CHECK(cudaGetLastError());
                 return true;
+            };
+
+            if (w.n <= 2048 && w.k >= 4096) {
+                if (try_launch_splitk.template operator()<5>()) { return true; }
+            } else if (tokens > 8 && tokens <= 16 && w.n > 2048 && w.n <= 4096 && w.k >= 2048) {
+                if (try_launch_splitk.template operator()<3>()) { return true; }
             }
         }
     }
 
-    // Thin-M 17 <= T <= 32 single-pass weight read on VoltaQpn matrices (C=4 DFlash2).
+    // Barrier-free single-pass 17 <= T <= 32 on VoltaQpn matrices (Tiles=4, Warps=4).
     if constexpr (!kPaired) {
-        if (prepacked && tokens > 16 && tokens <= 32 && w.n >= 2048) {
+        if (prepacked && tokens > 16 && tokens <= 32) {
             const dim3 grid(static_cast<unsigned>(w.n / 32), 1u);
-            const bool can_stage = (ws != nullptr) &&
+            const bool can_stage = (ws != nullptr) && (w.n >= 2048) &&
                                    (ws->remaining_bytes() >= x_fp16_bytes + x_fb_bytes + 256ULL);
             if (can_stage) {
                 auto scope   = ws->scope();
                 auto* x_fp16 = reinterpret_cast<half*>(ws->alloc_bytes(x_fp16_bytes, 256ULL).data);
-                auto* x_fb   = reinterpret_cast<std::uint8_t*>(ws->alloc_bytes(x_fb_bytes, 256ULL).data);
-                v100_gemv_stage_x_fp16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(
-                    xp, x_fp16, x_fb, w.k, tokens);
-                CUDA_CHECK(cudaGetLastError());
-                volta_thin_qpn_fp8_hmma_kernel<true><<<grid, 128, 0, stream>>>(
+                auto* x_fb =
+                    reinterpret_cast<std::uint8_t*>(ws->alloc_bytes(x_fb_bytes, 256ULL).data);
+                stage_x_fp16(x_fp16, x_fb);
+                volta_direct_qpn_fp8_kernel<4, 4, true, true, Kind><<<grid, 128, 0, stream>>>(
                     xp, x_fp16, x_fb, codes, scales, out, w.n, w.k, tokens);
             } else {
-                volta_thin_qpn_fp8_hmma_kernel<false><<<grid, 128, 0, stream>>>(
+                volta_direct_qpn_fp8_kernel<4, 4, true, false, Kind><<<grid, 128, 0, stream>>>(
                     xp, nullptr, nullptr, codes, scales, out, w.n, w.k, tokens);
             }
             CUDA_CHECK(cudaGetLastError());
@@ -2368,8 +2337,7 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
         auto scope   = ws->scope();
         auto* x_fp16 = reinterpret_cast<half*>(ws->alloc_bytes(x_fp16_bytes, 256ULL).data);
         auto* x_fb   = reinterpret_cast<std::uint8_t*>(ws->alloc_bytes(x_fb_bytes, 256ULL).data);
-        v100_gemv_stage_x_fp16_kernel<<<static_cast<unsigned>(tokens), 128, 0, stream>>>(
-            xp, x_fp16, x_fb, w.k, tokens);
+        stage_x_fp16(x_fp16, x_fb);
         CUDA_CHECK(cudaGetLastError());
         if (prepacked) { launch_direct.template operator()<true, true>(x_fp16, x_fb); }
         else { launch_direct.template operator()<false, true>(x_fp16, x_fb); }
