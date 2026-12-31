@@ -42,20 +42,6 @@ void require_supported_linear_geometry(QType qtype, QuantLayout layout, std::int
         throw std::invalid_argument(std::string(op_name) + ": n and k must be > 0");
     }
     switch (qtype) {
-    case QType::Q4_G64_FP16:
-    case QType::Q5_G64_FP16:
-    case QType::Q6_G64_FP16:
-        if ((k % 64) != 0) {
-            throw std::invalid_argument(std::string(op_name) +
-                                        ": no eligible kernel (groupwise 64 requires K % 64 == 0)");
-        }
-        break;
-    case QType::Q8_G32_FP16:
-        if ((k % 32) != 0) {
-            throw std::invalid_argument(std::string(op_name) +
-                                        ": no eligible kernel (Q8 requires K % 32 == 0)");
-        }
-        break;
     case QType::MXFP8:
         if (k < 64 || (k % 32) != 0) {
             throw std::invalid_argument(
