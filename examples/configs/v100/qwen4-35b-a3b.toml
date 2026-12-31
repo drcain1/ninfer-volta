@@ -1,0 +1,43 @@
+# Tesla V100 (32 GiB VRAM, sm_70) - Qwen4-35B-A3B with DFlash2 speculative decoding.
+# Requires a .ninfer artifact containing Text, Vision, and DFlash2 components.
+# On 32 GiB discrete VRAM, ngram_placement = "host" keeps the 10M-row n-gram table
+# (~10.7 GiB) in Host RAM while keeping Text, Vision, and DFlash2 resident on GPU
+# with ~7-8 GiB free for the shared FP8 KV/State context arena.
+
+[server]
+host = "127.0.0.1"        # Change to "0.0.0.0" for LAN access.
+port = 8000
+role = "unified"
+
+[model]
+artifact = "/srv/models/qwen4_35b_a3b.ninfer"
+model_id = "qwen4-35b-a3b"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+ngram_placement = "host"  # auto | device | host | disk
+speculative = "dflash"    # Auto-dispatches causal DFlash2 from artifact metadata.
+draft_tokens = 7
+proposal_head = "dedicated" # Uses bundled proposal head; set "main" to reuse main lm_head.
+vision = true
+
+[memory]
+device_headroom = "1GiB"
+host_headroom = "512MiB"
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 262144      # Per-request logical limit (clamped to physical Zone 3 capacity).
+max_batch = 4
+prefill_chunk = 8192
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = false
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

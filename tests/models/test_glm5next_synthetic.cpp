@@ -4391,8 +4391,21 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
         // UNCONDITIONAL Direct cross-64-token SpecCaptureTarget COW verification for DFlash2:
         // tests both cap_cols=1 (pos 63->64) and cap_cols=2 (pos 62->64 via DraftProposal) on
         // Pure BF16, verifying SWA K (BF16), SWA V (FP16), AND Decode(pos=64) vs cold 64-tok!
+        // Separate continuous BF16 math (all_index_blocks=true) from discrete sparse top-k flips
+        // (all_index_blocks=false, seq_len=65 > index_topk=32), matching 2.1b/TC4/TC7.
+        for (const bool all_blocks : {false, true}) {
+            CAPTURE(all_blocks);
+            const bool sparse_flip =
+                (use_g256_recipe() ||
+                 std::string_view(ops::common::target_chip_profile(0).name) == "v100") &&
+                !all_blocks;
+            SyntheticGlm5NextGpuArtifact art_cow({.recipe = SynthRecipe::DequantBf16FromA,
+                                                  .include_mtp = false,
+                                                  .include_dflash2 = true,
+                                                  .include_vision = false,
+                                                  .all_index_blocks = all_blocks});
         for (const std::uint32_t cap_cols : {1U, 2U}) {
-            auto opt          = make_bf16_kv_load_opts(art_qkv);
+            auto opt          = make_bf16_kv_load_opts(art_cow);
             opt.speculative   = model::SpeculativeKind::DFlash;
             opt.draft_tokens  = 7U;
             opt.proposal_head = model::ProposalHeadMode::Dedicated;
@@ -4481,9 +4494,10 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
                 read_state_field_all_layers(st_cold, st_cold.ctx_layout.dflash_swa_v_field_idx, 0U);
             const auto sk_m = compare_bf16_vectors(df_swa_k_cow, df_swa_k_cold);
             const auto sv_m = compare_fp16_vectors(df_swa_v_cow, df_swa_v_cold);
-            std::printf("[GLM5Next-Synth] TC2 PureBF16 DFlash2 COW SWA (cap=%u) | K CosSim=%.6f "
-                        "MaxAbs=%.5f | V CosSim=%.6f MaxAbs=%.5f\n",
-                        cap_cols, sk_m.cos_sim, sk_m.max_abs, sv_m.cos_sim, sv_m.max_abs);
+            std::printf("[GLM5Next-Synth] TC2 PureBF16 DFlash2 COW SWA (cap=%u, all_blk=%d) | K "
+                        "CosSim=%.6f MaxAbs=%.5f | V CosSim=%.6f MaxAbs=%.5f\n",
+                        cap_cols, int(all_blocks), sk_m.cos_sim, sk_m.max_abs, sv_m.cos_sim,
+                        sv_m.max_abs);
             CHECK(sk_m.nonfinite == 0);
             CHECK(sv_m.nonfinite == 0);
             CHECK(sk_m.cos_sim >= 0.999);
@@ -4500,9 +4514,14 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
                 (void)run_step_direct(st_cold, dc, staging);
             }
             const std::string tag = "TC2 PureBF16 DFlash2 cross-64 COW Decode (cap=" +
-                                    std::to_string(cap_cols) + ")";
+                                    std::to_string(cap_cols) + ", all_blk=" +
+                                    (all_blocks ? "1" : "0") + ")";
             check_finite_and_close(tag.c_str(), h_cow_dec, read_sample_hidden(st_cold, 0U),
-                                   art_qkv.host_output_head_bf16, 0.999, 0.10, 0.999);
+                                   art_cow.host_output_head_bf16,
+                                   sparse_flip ? 0.99 : 0.999,
+                                   sparse_flip ? 0.55 : 0.10,
+                                   sparse_flip ? 0.99 : 0.999);
+        }
         }
     }
 

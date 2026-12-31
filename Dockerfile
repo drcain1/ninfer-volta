@@ -7,6 +7,11 @@
 #       docker build -t ninfer:rtx5090 --build-arg NINFER_TARGET=rtx5090 .
 #   - DGX Spark (aarch64, sm_121a):
 #       docker build -t ninfer:spark --build-arg NINFER_TARGET=spark .
+#   - Tesla V100 (x86_64, sm_70, CUDA 12.8.1):
+#       docker build -t ninfer:v100 \
+#         --build-arg NINFER_TARGET=v100 \
+#         --build-arg CUDA_DEVEL_IMAGE=nvidia/cuda:12.8.1-devel-ubuntu24.04 \
+#         --build-arg CUDA_RUNTIME_IMAGE=nvidia/cuda:12.8.1-runtime-ubuntu24.04 .
 #
 # Lightweight pure-CPU cluster router (zero CUDA dependency):
 #   docker build --target router -t ninfer-router:latest .

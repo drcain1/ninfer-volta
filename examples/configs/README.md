@@ -1,8 +1,8 @@
 # Deployment Configuration Templates
 
 Production starting-point TOML configurations for `ninfer-serve` and `ninfer-router`, organized
-orthogonally by hardware target (`rtx5090/`, `spark/`) and the target-agnostic CPU orchestration
-plane (`router/`).
+orthogonally by hardware target (`rtx5090/`, `spark/`, `v100/`) and the target-agnostic CPU
+orchestration plane (`router/`).
 
 ## Layout
 
@@ -10,6 +10,7 @@ plane (`router/`).
 |---|---|---|
 | [`rtx5090/`](rtx5090/) | Single RTX 5090 (32 GiB VRAM, `sm_120a`) | `qwen4-35b-a3b.toml` (DFlash, default), `qwen4-35b-a3b-mtp.toml`, `qwen3_5-35b-a3b.toml`, `qwen3_5-27b.toml` |
 | [`spark/`](spark/) | Single & Dual DGX Spark (128 GiB UMA, `sm_121a`, 200G RoCE) | `qwen4-35b-a3b.toml`, `qwen3_5-flash-next.toml`, `dual-spark-glm5_3-flash-tp2.toml`, `dual-spark-pd-prefill.toml`, `dual-spark-pd-decode.toml` |
+| [`v100/`](v100/) | Single Tesla V100 (32 GiB VRAM, `sm_70`, CUDA 12.8.1) | `qwen4-35b-a3b.toml` (DFlash2, default), `qwen4-35b-a3b-mtp.toml` |
 | [`router/`](router/) | Pure-CPU `ninfer-router` cluster front door | `unified-ha.toml`, `pd-disaggregated.toml` |
 
 ## Usage & Validation
