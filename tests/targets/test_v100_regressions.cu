@@ -10,6 +10,7 @@
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "ninfer/ops/moe/moe.h"
@@ -2671,6 +2672,370 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
                 }
                 CHECK(bleed == 0);
             }
+        }
+    }
+}
+
+TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (VoltaQpn/raw, x_fb, ties, partial rows, bias, CUDA graph)") {
+    using namespace test_poison;
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    auto check_keys = [](const std::vector<std::int64_t>& got,
+                         const std::vector<std::int64_t>& ref, int tokens, int eff_k,
+                         bool exact_bits) {
+        REQUIRE(got.size() == ref.size());
+        REQUIRE(got.size() == static_cast<std::size_t>(tokens) * static_cast<std::size_t>(eff_k));
+        for (int t = 0; t < tokens; ++t) {
+            CAPTURE(t);
+            for (int r = 0; r < eff_k; ++r) {
+                const auto g = static_cast<std::uint64_t>(got[static_cast<std::size_t>(t) * eff_k + r]);
+                const auto e = static_cast<std::uint64_t>(ref[static_cast<std::size_t>(t) * eff_k + r]);
+                if (r > 0) {
+                    const auto prev = static_cast<std::uint64_t>(
+                        got[static_cast<std::size_t>(t) * eff_k + r - 1]);
+                    if (prev != 0ULL || g != 0ULL) { CHECK(prev >= g); }
+                    if (g != 0ULL) { CHECK(prev > g); }
+                }
+                if (exact_bits || e == 0ULL) {
+                    CHECK(g == e);
+                } else {
+                    const float gs = unpack_candidate_score(g);
+                    const float es = unpack_candidate_score(e);
+                    CHECK(std::abs(gs - es) <= 1.5e-2F * std::max(1.0F, std::abs(es)));
+                    if (r == 0) { CHECK(unpack_candidate_id(g) == unpack_candidate_id(e)); }
+                }
+            }
+        }
+    };
+
+    // 1. VoltaQpn prepacked & raw weights across T={4,8,16,17,24,32}, Top1 & TopK (k=5,16,32),
+    //    single-group direct (rows=96,128), partial rows (rows=160,300), and Stage-2 >32 groups (rows=4608),
+    //    with and without bias, token_begin/domain masking, and row_to_global_ids.
+    struct ShapeCfg {
+        int rows;
+        int k;
+        bool prepack;
+        bool with_bias;
+        bool use_id_map;
+    };
+    const std::array<ShapeCfg, 5> shapes{{
+        {4608, 512, true, true, false},   // 36 groups (> 32 Stage-2 2-pass filter), VoltaQpn + bias
+        {4608, 512, false, false, true},  // 36 groups (> 32 Stage-2 2-pass filter), raw + id map
+        {544, 512, true, true, false},    // non-multiple of 128 (5 groups, partial CTA), VoltaQpn
+        {300, 128, false, true, true},    // non-multiple of 32 (3 groups, partial row), raw
+        {96, 128, false, false, false},   // single-group direct output (cp.groups == 1)
+    }};
+
+    for (std::size_t si = 0; si < shapes.size(); ++si) {
+        const auto& sc = shapes[si];
+        CAPTURE(si);
+        CAPTURE(sc.rows);
+        CAPTURE(sc.k);
+        CAPTURE(sc.prepack);
+        CAPTURE(sc.with_bias);
+
+        auto wb = make_test_weight(dev, QType::Q4_G64_FP16, sc.rows, sc.k, 0xE100ULL + si * 31, 0.25F);
+        if (sc.prepack) {
+            prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
+            dev.synchronize();
+            REQUIRE(wb.weight.prepared.storage_tag != 0U);
+        } else {
+            REQUIRE(wb.weight.prepared.storage_tag == 0U);
+        }
+
+        auto h_bias = make_host_bf16(static_cast<std::size_t>(sc.rows), 0xE200ULL + si * 19, 0.5F);
+        DeviceBuffer d_bias(dev.device_id(), h_bias.size() * 2U);
+        h2d_sync(d_bias.data(), h_bias.data(), d_bias.size());
+        Tensor t_bias(d_bias.span(), DType::BF16, {sc.rows});
+        const Tensor* bias_ptr  = sc.with_bias ? &t_bias : nullptr;
+        const std::uint16_t* hb = sc.with_bias ? h_bias.data() : nullptr;
+
+        std::vector<std::int32_t> h_map(sc.rows);
+        for (int r = 0; r < sc.rows; ++r) {
+            h_map[r] = (r % 29 == 7) ? INT_MAX : (20000 + (sc.rows - 1 - r) * 3);
+        }
+        DeviceBuffer d_map(dev.device_id(), h_map.size() * sizeof(std::int32_t));
+        h2d_sync(d_map.data(), h_map.data(), d_map.size());
+        Tensor t_map(d_map.span(), DType::I32, {sc.rows});
+
+        for (const int T : {4, 8, 16, 17, 24, 32}) {
+            CAPTURE(T);
+            auto h_x = make_host_bf16(static_cast<std::size_t>(sc.k) * T,
+                                      0xE300ULL + si * 100 + T, 0.8F);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            Tensor t_x(d_x.span(), DType::BF16, {sc.k, T});
+
+            const std::array<CandidateSpec, 3> specs{{
+                CandidateSpec{.kind = CandidateKind::Top1,
+                              .k = 1,
+                              .token_begin = sc.use_id_map ? 0 : 12,
+                              .token_domain = sc.use_id_map ? 0 : (12 + sc.rows - 3),
+                              .row_to_global_ids = sc.use_id_map ? &t_map : nullptr},
+                CandidateSpec{.kind = CandidateKind::TopK,
+                              .k = (si == 4) ? 5 : 16,
+                              .token_begin = sc.use_id_map ? 0 : 7,
+                              .token_domain = sc.use_id_map ? 0 : (7 + sc.rows - 2),
+                              .row_to_global_ids = sc.use_id_map ? &t_map : nullptr},
+                CandidateSpec{.kind = CandidateKind::TopK,
+                              .k = 32,
+                              .token_begin = 0,
+                              .token_domain = sc.rows,
+                              .row_to_global_ids = sc.use_id_map ? &t_map : nullptr},
+            }};
+
+            for (const auto& spec : specs) {
+                const int eff_k = (spec.kind == CandidateKind::TopK) ? spec.k : 1;
+                if (si >= 2 && eff_k == 32 && T != 17 && T != 32) { continue; }
+                CAPTURE(static_cast<int>(spec.kind));
+                CAPTURE(eff_k);
+
+                const std::size_t ws_bytes = std::max<std::size_t>(
+                    256U, linear_candidates_workspace_capacity_bytes(
+                              QType::Q4_G64_FP16, wb.weight.layout, sc.rows, sc.k, spec,
+                              ActivationPolicy::A16Only, 1, T, sc.with_bias));
+                CanaryDeviceBuffer d_ws(dev.device_id(), ws_bytes);
+                WorkspaceArena ws(d_ws.span());
+                poison_u8_ff(d_ws.span(), stream);
+
+                CanaryDeviceBuffer d_out(
+                    dev.device_id(),
+                    static_cast<std::size_t>(eff_k) * static_cast<std::size_t>(T) * sizeof(std::int64_t));
+                poison_u8_ff(d_out.span(), stream);
+                Tensor t_out(d_out.span(), DType::I64, {eff_k, T});
+
+                linear_candidates(t_x, wb.weight, t_out, spec, ActivationPolicy::A16Only, ws, exec,
+                                  bias_ptr);
+                dev.synchronize();
+                CHECK(d_ws.verify_guards());
+                CHECK(d_out.verify_guards());
+
+                std::vector<std::int64_t> h_got(static_cast<std::size_t>(eff_k) * T);
+                CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.span().data,
+                                      h_got.size() * sizeof(std::int64_t), cudaMemcpyDeviceToHost));
+                std::vector<std::int64_t> h_ref;
+                reference_linear_candidates_f64(wb.host_view, h_x.data(), T, hb, spec,
+                                                sc.use_id_map ? h_map.data() : nullptr, h_ref);
+                check_keys(h_got, h_ref, T, eff_k, false);
+            }
+        }
+    }
+
+    // 2. x_fb overflow (>= 0x4700), subnormal (< 0x3d80), all-zero, and isolated-NaN non-bleed
+    //    across T={4,8,16,17,24,32} for both VoltaQpn prepacked and raw weights.
+    for (const bool prepack : {true, false}) {
+        CAPTURE(prepack);
+        constexpr int N = 512;
+        constexpr int K = 512;
+        auto wb         = make_test_weight(dev, QType::Q4_G64_FP16, N, K,
+                                           prepack ? 0xE401ULL : 0xE402ULL, 0.25F);
+        if (prepack) {
+            prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
+            dev.synchronize();
+            REQUIRE(wb.weight.prepared.storage_tag != 0U);
+        }
+
+        for (const int T : {4, 8, 16, 17, 24, 32}) {
+            CAPTURE(T);
+            auto h_x = make_host_bf16(static_cast<std::size_t>(K) * T, 0xE410ULL + T, 0.5F);
+            // Token 0: overflow risk (65536.0F -> BF16 0x4780 >= 0x4700 -> x_fb = 1).
+            for (int c = 0; c < K; ++c) {
+                h_x[c] = float_to_bf16_bits_rn((c == 3) ? 65536.0F : ((c == 11) ? -32768.0F : 0.0F));
+            }
+            // Token 1: subnormal risk (1.0e-35F -> BF16 < 0x3d80 -> x_fb = 1).
+            for (int c = 0; c < K; ++c) {
+                h_x[static_cast<std::size_t>(1) * K + c] =
+                    float_to_bf16_bits_rn((c & 1) ? 1.0e-35F : -5.0e-36F);
+            }
+            // Token 2: all zeros (exact 512-way tie at 0.0F).
+            for (int c = 0; c < K; ++c) { h_x[static_cast<std::size_t>(2) * K + c] = 0U; }
+            // Token T-1: isolated qNaN (must not bleed into tokens 0..T-2).
+            h_x[static_cast<std::size_t>(T - 1) * K + 5] = 0x7FC0U;
+
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            Tensor t_x(d_x.span(), DType::BF16, {K, T});
+
+            for (const CandidateSpec spec : {
+                     CandidateSpec{.kind = CandidateKind::Top1, .k = 1},
+                     CandidateSpec{.kind = CandidateKind::TopK, .k = 16},
+                 }) {
+                const int eff_k          = (spec.kind == CandidateKind::TopK) ? spec.k : 1;
+                const std::size_t ws_b   = std::max<std::size_t>(
+                    256U, linear_candidates_workspace_capacity_bytes(
+                              QType::Q4_G64_FP16, wb.weight.layout, N, K, spec,
+                              ActivationPolicy::A16Only, 1, T, false));
+                CanaryDeviceBuffer d_ws(dev.device_id(), ws_b);
+                WorkspaceArena ws(d_ws.span());
+                poison_u8_ff(d_ws.span(), stream);
+                CanaryDeviceBuffer d_out(dev.device_id(),
+                                         static_cast<std::size_t>(eff_k) * T * sizeof(std::int64_t));
+                poison_u8_ff(d_out.span(), stream);
+                Tensor t_out(d_out.span(), DType::I64, {eff_k, T});
+
+                linear_candidates(t_x, wb.weight, t_out, spec, ActivationPolicy::A16Only, ws, exec);
+                dev.synchronize();
+                CHECK(d_ws.verify_guards());
+                CHECK(d_out.verify_guards());
+
+                std::vector<std::int64_t> h_got(static_cast<std::size_t>(eff_k) * T);
+                CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.span().data,
+                                      h_got.size() * sizeof(std::int64_t), cudaMemcpyDeviceToHost));
+                std::vector<std::int64_t> h_ref;
+                reference_linear_candidates_f64(wb.host_view, h_x.data(), T, nullptr, spec, nullptr,
+                                                h_ref);
+
+                // Tokens 0, 1, 2 (overflow, subnormal, all-zero tie) and 3..T-2 match reference;
+                // token T-1 (qNaN) returns 0 keys without bleeding into earlier tokens.
+                for (int r = 0; r < eff_k; ++r) {
+                    CHECK(h_got[static_cast<std::size_t>(2) * eff_k + r] ==
+                          h_ref[static_cast<std::size_t>(2) * eff_k + r]);
+                    CHECK(h_got[static_cast<std::size_t>(T - 1) * eff_k + r] == 0LL);
+                }
+                check_keys(h_got, h_ref, T, eff_k, false);
+            }
+        }
+    }
+
+    // 3. Exact tie-breaking across 128-row CTA boundaries and Stage-2 >32 groups (rows=4608 -> 36 groups).
+    for (const bool prepack : {true, false}) {
+        CAPTURE(prepack);
+        constexpr int N = 4608;
+        constexpr int K = 512;
+        auto wb         = make_test_weight(dev, QType::Q4_G64_FP16, N, K,
+                                           prepack ? 0xE501ULL : 0xE502ULL, 0.25F);
+        if (prepack) {
+            prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
+            dev.synchronize();
+            REQUIRE(wb.weight.prepared.storage_tag != 0U);
+        }
+
+        // Zero activations + quantized step bias produces exact ties across every 128-row CTA.
+        std::vector<std::uint16_t> h_bias(N);
+        for (int r = 0; r < N; ++r) {
+            const int bucket = r % 5;
+            const float bv   = (bucket == 0) ? 4.0F : ((bucket == 1) ? 2.0F : -1.0F);
+            h_bias[r]        = float_to_bf16_bits_rn(bv);
+        }
+        DeviceBuffer d_bias(dev.device_id(), h_bias.size() * 2U);
+        h2d_sync(d_bias.data(), h_bias.data(), d_bias.size());
+        Tensor t_bias(d_bias.span(), DType::BF16, {N});
+
+        std::vector<std::int32_t> h_map(N);
+        for (int r = 0; r < N; ++r) { h_map[r] = 100000 + (N - 1 - r); }
+        DeviceBuffer d_map(dev.device_id(), h_map.size() * sizeof(std::int32_t));
+        h2d_sync(d_map.data(), h_map.data(), d_map.size());
+        Tensor t_map(d_map.span(), DType::I32, {N});
+
+        for (const int T : {8, 17, 32}) {
+            CAPTURE(T);
+            std::vector<std::uint16_t> h_x(static_cast<std::size_t>(K) * T, 0U);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            Tensor t_x(d_x.span(), DType::BF16, {K, T});
+
+            for (const bool mapped : {false, true}) {
+                CandidateSpec spec{.kind = CandidateKind::TopK,
+                                   .k = 16,
+                                   .token_begin = mapped ? 0 : 100,
+                                   .token_domain = mapped ? 0 : (100 + N),
+                                   .row_to_global_ids = mapped ? &t_map : nullptr};
+                const std::size_t ws_b = std::max<std::size_t>(
+                    256U, linear_candidates_workspace_capacity_bytes(
+                              QType::Q4_G64_FP16, wb.weight.layout, N, K, spec,
+                              ActivationPolicy::A16Only, 1, T, true));
+                CanaryDeviceBuffer d_ws(dev.device_id(), ws_b);
+                WorkspaceArena ws(d_ws.span());
+                poison_u8_ff(d_ws.span(), stream);
+                CanaryDeviceBuffer d_out(dev.device_id(),
+                                         static_cast<std::size_t>(16) * T * sizeof(std::int64_t));
+                Tensor t_out(d_out.span(), DType::I64, {16, T});
+
+                linear_candidates(t_x, wb.weight, t_out, spec, ActivationPolicy::A16Only, ws, exec,
+                                  &t_bias);
+                dev.synchronize();
+                CHECK(d_ws.verify_guards());
+                CHECK(d_out.verify_guards());
+
+                std::vector<std::int64_t> h_got(static_cast<std::size_t>(16) * T);
+                CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.span().data,
+                                      h_got.size() * sizeof(std::int64_t), cudaMemcpyDeviceToHost));
+                std::vector<std::int64_t> h_ref;
+                reference_linear_candidates_f64(wb.host_view, h_x.data(), T, h_bias.data(), spec,
+                                                mapped ? h_map.data() : nullptr, h_ref);
+                check_keys(h_got, h_ref, T, 16, true);
+            }
+        }
+    }
+
+    // 4. CUDA graph capture and multi-input replay at T={8,16,24,32} (VoltaQpn + bias + Stage-2 >32 groups).
+    {
+        constexpr int N = 4608;
+        constexpr int K = 512;
+        auto wb         = make_test_weight(dev, QType::Q4_G64_FP16, N, K, 0xE601ULL, 0.22F);
+        prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
+        dev.synchronize();
+        REQUIRE(wb.weight.prepared.storage_tag != 0U);
+        auto h_bias = make_host_bf16(N, 0xE602ULL, 0.4F);
+        DeviceBuffer d_bias(dev.device_id(), h_bias.size() * 2U);
+        h2d_sync(d_bias.data(), h_bias.data(), d_bias.size());
+        Tensor t_bias(d_bias.span(), DType::BF16, {N});
+
+        for (const int T : {8, 16, 24, 32}) {
+            CAPTURE(T);
+            CandidateSpec spec{.kind = CandidateKind::TopK, .k = 16};
+            const std::size_t ws_b = std::max<std::size_t>(
+                256U, linear_candidates_workspace_capacity_bytes(
+                          QType::Q4_G64_FP16, wb.weight.layout, N, K, spec,
+                          ActivationPolicy::A16Only, 1, T, true));
+            CanaryDeviceBuffer d_ws(dev.device_id(), ws_b);
+            WorkspaceArena ws(d_ws.span());
+            CanaryDeviceBuffer d_out(dev.device_id(),
+                                     static_cast<std::size_t>(16) * T * sizeof(std::int64_t));
+            Tensor t_out(d_out.span(), DType::I64, {16, T});
+
+            auto h_x0 = make_host_bf16(static_cast<std::size_t>(K) * T, 0xE610ULL + T, 0.7F);
+            auto h_x1 = make_host_bf16(static_cast<std::size_t>(K) * T, 0xE620ULL + T, 0.7F);
+            // Force x_fb fallback on token 1 during the second replay of the exact same graph.
+            for (int c = 0; c < K; ++c) {
+                h_x1[static_cast<std::size_t>(1) * K + c] =
+                    float_to_bf16_bits_rn((c == 7) ? 65536.0F : 0.0F);
+            }
+
+            DeviceBuffer d_x(dev.device_id(), h_x0.size() * 2U);
+            Tensor t_x(d_x.span(), DType::BF16, {K, T});
+
+            cudaGraph_t graph     = nullptr;
+            cudaGraphExec_t gexec = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            linear_candidates(t_x, wb.weight, t_out, spec, ActivationPolicy::A16Only, ws, exec,
+                              &t_bias);
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+
+            for (int rep = 0; rep < 2; ++rep) {
+                const auto& hx = (rep == 0) ? h_x0 : h_x1;
+                h2d_sync(d_x.data(), hx.data(), d_x.size());
+                poison_u8_ff(d_ws.span(), stream);
+                poison_u8_ff(d_out.span(), stream);
+                CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+                dev.synchronize();
+                CHECK(d_ws.verify_guards());
+                CHECK(d_out.verify_guards());
+
+                std::vector<std::int64_t> h_got(static_cast<std::size_t>(16) * T);
+                CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.span().data,
+                                      h_got.size() * sizeof(std::int64_t), cudaMemcpyDeviceToHost));
+                std::vector<std::int64_t> h_ref;
+                reference_linear_candidates_f64(wb.host_view, hx.data(), T, h_bias.data(), spec,
+                                                nullptr, h_ref);
+                check_keys(h_got, h_ref, T, 16, false);
+            }
+
+            CUDA_CHECK(cudaGraphExecDestroy(gexec));
+            CUDA_CHECK(cudaGraphDestroy(graph));
         }
     }
 }
