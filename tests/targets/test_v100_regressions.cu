@@ -1344,8 +1344,8 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
     }
 }
 
-// Regression #9: Fused V100 HC combine_mix HMMA path extended to M = 17..32.
-TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMMA + fallbacks + exact workspace") {
+// Regression #9: Fused V100 HC combine_mix HMMA path across M = 3..32 (plus boundary M = 33).
+TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA + fallbacks + exact workspace") {
     auto& dev         = v100_dev();
     const auto exec   = dev.compute_view();
     const auto stream = cuda_stream_of(exec);
@@ -1381,13 +1381,13 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
 
     const HcMixOptions opts{ActivationPolicy::AllowA8, false};
 
-    // 1. Normal inputs at M = 17, 24, 32 (plus boundary M = 33): unit & weighted, in-place &
-    //    out-of-place, FP8 & BF16 inject & final (no inject), exact-capacity canary workspace,
-    //    and CUDA graph replay.
+    // 1. Normal inputs at M = 3, 4, 8, 12, 16, 17, 24, 32 (plus boundary M = 33): unit & weighted,
+    //    in-place & out-of-place, FP8 & BF16 inject & final (no inject), exact-capacity canary
+    //    workspace, and CUDA graph replay.
     for (const bool inj_fp8 : {true, false}) {
         const HcMixWeights w{wd.weight, wu.weight, inj_fp8 ? wi_fp8.weight : wi_bf16.weight};
         const HostWeightView& wi_host = inj_fp8 ? wi_fp8.host_view : wi_bf16.host_view;
-        for (const std::int32_t M : {17, 24, 32, 33}) {
+        for (const std::int32_t M : {3, 4, 8, 12, 16, 17, 24, 32, 33}) {
             CAPTURE(inj_fp8);
             CAPTURE(M);
             const auto hres = make_host_bf16(static_cast<std::size_t>(D) * M, 0x9B00ULL + M, 0.8F);
@@ -1436,7 +1436,9 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
 
                 Tensor& dst = in_place ? t_res : t_upd;
                 const Tensor& prev = unit ? empty_inj : t_inj;
-                const bool use_graph = (M == 17 || M == 24 || M == 32) && inj_fp8 && !unit;
+                const bool use_graph = (M == 3 || M == 4 || M == 8 || M == 12 || M == 16 ||
+                                        M == 17 || M == 24 || M == 32) &&
+                                       inj_fp8 && !unit;
                 if (use_graph) {
                     cudaGraph_t graph{};
                     cudaGraphExec_t gexec{};
@@ -1472,14 +1474,14 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
         }
     }
 
-    // 2. Final HC combine_mix (has_inject == false) + range workspace [1, 33] covering M = 17, 24, 32, 33.
+    // 2. Final HC combine_mix (has_inject == false) + range workspace [1, 33] covering M = 3..33.
     {
         const HcFinalMixWeights fw{wd.weight, wu.weight};
         const std::size_t range_cap =
             hc_combine_mix_workspace_capacity_bytes(fw, H, 1, 33, opts);
         CanaryDeviceBuffer scratch(dev.device_id(), range_cap);
         WorkspaceArena ws(scratch.span());
-        for (const std::int32_t M : {17, 24, 32, 33}) {
+        for (const std::int32_t M : {3, 4, 8, 12, 16, 17, 24, 32, 33}) {
             CAPTURE(M);
             const auto hres = make_host_bf16(static_cast<std::size_t>(D) * M, 0x9E00ULL + M, 0.8F);
             const auto hblk = make_host_bf16(static_cast<std::size_t>(H) * M, 0x9F00ULL + M, 0.5F);
@@ -1512,9 +1514,9 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
         }
     }
 
-    // 3. Exact lossless fallback paths at M = 17, 24, 32:
+    // 3. Exact lossless fallback paths at M = 3, 4, 8, 12, 16, 17, 24, 32:
     //    - Catastrophic cancellation (down_acc_may_corrupt_silu)
-    //    - BF16->FP16 conversion error (dn_err_bnd > 0)
+    //    - BF16->FP16 conversion error (dn_err_bnd > 0) and FP16 overflow (|z_norm| > 1020 -> exact_z)
     //    - Extreme u scale (u_fb = true -> u_bf_s fallback in up epilogue)
     //    - Subnormal u conversion loss (u_el1 > 0 -> u_bf_s fallback in up epilogue)
     //    - Isolated non-finite token without cross-token NaN bleed
@@ -1551,23 +1553,29 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
         const HcMixWeights w_el1{wd_el1.weight, wu.weight, wi_fp8.weight};
         const auto hnw_ext = [&] {
             auto v = make_host_bf16(D, 0xA105ULL, 0.25F);
-            // Force one gain element near 1e-18 (subnormal in FP16 after scale) and one large (2^20).
-            v[0] = float_to_bf16_bits_rn(0.0F);
+            v[0]   = float_to_bf16_bits_rn(0.0F);
             return v;
         }();
         DeviceBuffer d_nw_ext(dev.device_id(), static_cast<std::size_t>(D) * 2U);
         h2d_sync(d_nw_ext.data(), hnw_ext.data(), static_cast<std::size_t>(D) * 2U);
         Tensor t_nw_ext(d_nw_ext.span(), DType::BF16, {H, kHcStreams});
 
-        for (const std::int32_t M : {17, 24, 32}) {
+        auto hnw_ovf = hnw;
+        hnw_ovf[3]   = float_to_bf16_bits_rn(2048.0F);
+        DeviceBuffer d_nw_ovf(dev.device_id(), static_cast<std::size_t>(D) * 2U);
+        h2d_sync(d_nw_ovf.data(), hnw_ovf.data(), static_cast<std::size_t>(D) * 2U);
+        Tensor t_nw_ovf(d_nw_ovf.span(), DType::BF16, {H, kHcStreams});
+
+        for (const std::int32_t M : {3, 4, 8, 12, 16, 17, 24, 32}) {
             CAPTURE(M);
             auto hres = make_host_bf16(static_cast<std::size_t>(D) * M, 0xA200ULL + M, 0.8F);
             auto hblk = make_host_bf16(static_cast<std::size_t>(H) * M, 0xA300ULL + M, 0.1F);
             const auto hinj =
                 make_host_f32(static_cast<std::size_t>(kHcStreams) * M, 0xA400ULL + M, 1.0F);
 
-            // Token 0 & Token 16 (boundary of upper half-warp): uniform magnitude so rows 0..3 cancel catastrophically.
-            for (int tok : {0, 16, M - 1}) {
+            std::vector<int> cancel_toks{0, M - 1};
+            if (M > 16) { cancel_toks.push_back(16); }
+            for (int tok : cancel_toks) {
                 for (int k = 0; k < D; ++k) {
                     hres[static_cast<std::size_t>(tok) * D + k] = float_to_bf16_bits_rn(1.0F);
                 }
@@ -1599,6 +1607,8 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
             Tensor t_next(d_next.span(), DType::FP32, {kHcStreams, M});
 
             std::vector<std::uint16_t> got_x(static_cast<std::size_t>(H) * M);
+            std::vector<int> check_toks{0, 1, M - 1};
+            if (M > 16) { check_toks.push_back(16); }
             for (const bool use_el1 : {false, true}) {
                 CAPTURE(use_el1);
                 const HcMixWeights& w_cur      = use_el1 ? w_el1 : w_fb;
@@ -1628,8 +1638,7 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
                                       cudaMemcpyDeviceToHost));
                 CHECK(got_upd == ref_upd);
                 CHECK(rel_l2_f32_vs_f64(got_next, ref_next) < 8.0e-3);
-                // Spot-check every fallback token individually so normal tokens cannot mask errors.
-                for (int tok : {0, 1, 16, M - 1}) {
+                for (int tok : check_toks) {
                     CAPTURE(tok);
                     std::vector<std::uint16_t> tok_got(static_cast<std::size_t>(H));
                     std::vector<double> tok_ref(static_cast<std::size_t>(H));
@@ -1642,10 +1651,32 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
                 }
             }
 
-            // Isolated NaN on token 16 must not bleed into any other token.
+            // FP16 z_fp16 overflow (|z_norm| > 1020) forces exact_z reconstruction from residual/norm_weight/stream_inv.
+            {
+                const HcMixWeights w_norm{wd.weight, wu.weight, wi_fp8.weight};
+                std::vector<std::uint16_t> ref_upd;
+                std::vector<double> ref_x, ref_next;
+                reference_hc_combine_mix_f64(hres, hblk, hinj, hnw_ovf, kEps, wd.host_view,
+                                             wu.host_view, wi_fp8.host_view, H, M, ref_upd, ref_x,
+                                             ref_next);
+                h2d_sync(d_res.data(), hres.data(), hres.size() * 2U);
+                test_poison::poison_u8_ff(scratch.span(), stream);
+                test_poison::poison_bf16_qnan(d_x, stream);
+                test_poison::poison_f32_qnan(d_next, stream);
+                hc_combine_mix(t_res, t_blk, t_inj, t_nw_ovf, kEps, w_norm, ws, t_res, t_x, t_next,
+                               exec, opts);
+                dev.synchronize();
+                CHECK(scratch.verify_guards());
+                CUDA_CHECK(cudaMemcpy(got_x.data(), d_x.data(), got_x.size() * 2U,
+                                      cudaMemcpyDeviceToHost));
+                CHECK(compare_bf16_vs_f64(got_x, ref_x).rel_l2 < 8.0e-3);
+            }
+
+            // Isolated NaN on one token must not bleed into any other token.
+            const int nan_tok = (M > 16) ? 16 : (M - 1);
             auto hres_nan = make_host_bf16(static_cast<std::size_t>(D) * M, 0xA500ULL + M, 0.8F);
             auto hblk_nan = make_host_bf16(static_cast<std::size_t>(H) * M, 0xA600ULL + M, 0.5F);
-            hres_nan[static_cast<std::size_t>(16) * D + 7] = 0x7FC0U; // qNaN
+            hres_nan[static_cast<std::size_t>(nan_tok) * D + 7] = 0x7FC0U; // qNaN
             h2d_sync(d_res.data(), hres_nan.data(), hres_nan.size() * 2U);
             h2d_sync(d_blk.data(), hblk_nan.data(), hblk_nan.size() * 2U);
             test_poison::poison_u8_ff(scratch.span(), stream);
@@ -1657,19 +1688,19 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=17,24,32 fused HMM
             CHECK(scratch.verify_guards());
             CUDA_CHECK(cudaMemcpy(got_x.data(), d_x.data(), got_x.size() * 2U,
                                   cudaMemcpyDeviceToHost));
-            int nan_bleed = 0;
-            int tok16_nan = 0;
+            int nan_bleed   = 0;
+            int nan_tok_cnt = 0;
             for (int tok = 0; tok < M; ++tok) {
                 for (int h = 0; h < H; ++h) {
                     const float v = bf16_bits_to_float(got_x[static_cast<std::size_t>(tok) * H + h]);
-                    if (tok == 16) {
-                        if (std::isnan(v)) { ++tok16_nan; }
+                    if (tok == nan_tok) {
+                        if (std::isnan(v)) { ++nan_tok_cnt; }
                     } else if (!std::isfinite(v)) {
                         ++nan_bleed;
                     }
                 }
             }
-            CHECK(tok16_nan == H);
+            CHECK(nan_tok_cnt == H);
             CHECK(nan_bleed == 0);
         }
     }
