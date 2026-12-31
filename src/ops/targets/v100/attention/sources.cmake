@@ -1,0 +1,27 @@
+set(NINFER_V100_ATTENTION_NON_RDC_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/packed/tile_desc.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/packed/flash_hmma.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/packed/flash_general.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/context_swa/context_paged.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/context_swa/cyclic_swa.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/context_swa/context_reduce.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/causal/merge.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/causal/general_causal.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/causal/ragged_dispatch.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/causal/volta_grouped.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/causal/volta_prefill.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/indexer/indexer.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/qsa/prepare.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/qsa/tail_extract.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/qsa/sparse_gqa.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kpool_mla/prepare.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/kpool_mla/sparse.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/csa2/swa_prepare.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/csa2/swa_commit.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/csa2/compressor.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/csa2/cp_merge.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/csa2/indexer.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/csa2/attention.cu")
+
+set(NINFER_V100_ATTENTION_HOST_SOURCES
+  "${CMAKE_CURRENT_LIST_DIR}/entry.cpp")

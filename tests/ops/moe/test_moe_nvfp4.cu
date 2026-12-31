@@ -1289,15 +1289,17 @@ TEST_CASE(
         SharedExpertSpec shared{SharedExpertKind::Scaled,
                                 {H, Shared, mx, mx, scales, scales, activation, activation, act}};
         for (const auto& [tokens, policy, separate] :
-             {std::tuple{3, ActivationPolicy::A16Only, false},
-              {7, ActivationPolicy::A16Only, true},
-              {13, ActivationPolicy::A16Only, true},
-              {65, ActivationPolicy::AllowA4, false},
-              {257, ActivationPolicy::A16Only, false},
-              {385, ActivationPolicy::A16Only, true},
-              {512, ActivationPolicy::A16Only, false},
-              {514, ActivationPolicy::A16Only, true},
-              {1025, ActivationPolicy::A16Only, false}}) {
+             std::array<std::tuple<int, ActivationPolicy, bool>, 9>{{
+                 {3, ActivationPolicy::A16Only, false},
+                 {7, ActivationPolicy::A16Only, true},
+                 {13, ActivationPolicy::A16Only, true},
+                 {65, ActivationPolicy::AllowA4, false},
+                 {257, ActivationPolicy::A16Only, false},
+                 {385, ActivationPolicy::A16Only, true},
+                 {512, ActivationPolicy::A16Only, false},
+                 {514, ActivationPolicy::A16Only, true},
+                 {1025, ActivationPolicy::A16Only, false},
+             }}) {
             CAPTURE(tokens);
             CAPTURE(separate);
             const RoutedMoeSpec spec{{H, I, q, q, layout, layout, policy, policy, act}, E, K};

@@ -124,14 +124,15 @@ __device__ __forceinline__ void warp_dot_weight_mt(const WeightDevView& w, int r
             }
         }
     } else if constexpr (QT == QType::Q4_G64_FP16) {
-        const int pad_k  = w.padded_k > 0 ? w.padded_k : ((k + 63) & ~63);
-        const int groups = pad_k >> 6;
+        const int pad_k         = w.padded_k > 0 ? w.padded_k : ((k + 63) & ~63);
+        const int stride_groups = pad_k >> 6;
+        const int active_groups = k >> 6;
         const auto* c_row =
-            static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::int64_t>(row) * groups * 32;
+            static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::int64_t>(row) * stride_groups * 32;
         const auto* s_row =
-            static_cast<const __half*>(w.scales) + static_cast<std::int64_t>(row) * groups;
+            static_cast<const __half*>(w.scales) + static_cast<std::int64_t>(row) * stride_groups;
         if ((k & 63) == 0) {
-            for (int g = lane; g < groups; g += 32) {
+            for (int g = lane; g < active_groups; g += 32) {
                 const float sc  = __half2float(__ldg(&s_row[g]));
                 const auto* cp  = reinterpret_cast<const uint4*>(c_row + g * 32);
                 const uint4 c0  = common::streaming_load(cp);
@@ -217,14 +218,15 @@ __device__ __forceinline__ void warp_dot_weight_mt(const WeightDevView& w, int r
             }
         }
     } else if constexpr (QT == QType::Q8_G32_FP16) {
-        const int pad_k  = w.padded_k > 0 ? w.padded_k : ((k + 31) & ~31);
-        const int groups = pad_k >> 5;
+        const int pad_k         = w.padded_k > 0 ? w.padded_k : ((k + 31) & ~31);
+        const int stride_groups = pad_k >> 5;
+        const int active_groups = k >> 5;
         const auto* c_row =
             static_cast<const std::int8_t*>(w.qdata) + static_cast<std::int64_t>(row) * pad_k;
         const auto* s_row =
-            static_cast<const __half*>(w.scales) + static_cast<std::int64_t>(row) * groups;
+            static_cast<const __half*>(w.scales) + static_cast<std::int64_t>(row) * stride_groups;
         if ((k & 31) == 0) {
-            for (int g = lane; g < groups; g += 32) {
+            for (int g = lane; g < active_groups; g += 32) {
                 const float sc = __half2float(__ldg(&s_row[g]));
                 const auto* cp = reinterpret_cast<const uint4*>(c_row + g * 32);
                 const uint4 c0 = common::streaming_load(cp);

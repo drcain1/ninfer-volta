@@ -571,7 +571,8 @@ TEST_CASE("ple_gate_conv_add Cluster & Large-T/B fallback, ple_gate, ple_conv_ad
     };
 
     // Physical launch boundaries, nonuniform record starts and padded batch strides.
-    for (auto [t, padding] : {std::pair{1, 1}, {255, 3}, {256, 2}, {257, 5}, {512, 4}}) {
+    for (auto [t, padding] :
+         std::array<std::pair<int, int>, 5>{{{1, 1}, {255, 3}, {256, 2}, {257, 5}, {512, 4}}}) {
         run_gate_conv(2048, t, 2, true, false, false, false, true, false, {}, false, padding);
     }
 

@@ -206,7 +206,9 @@ void check_words(Buffer<W>& v) {
 // Signal before the stores so that a dependent consumer must wait for all
 // producer CTAs. The test target has no projection-library dependency.
 __global__ void publish_projection(const W* input, W* output) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     if (threadIdx.x == 0) cudaTriggerProgrammaticLaunchCompletion();
+#endif
     const auto i = blockIdx.x * blockDim.x + threadIdx.x;
     output[i]    = input[i];
 }

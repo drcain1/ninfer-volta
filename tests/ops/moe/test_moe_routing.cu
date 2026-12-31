@@ -204,7 +204,8 @@ TEST_CASE("GPU MoE route_tokens matches FP64 reference across policies, shapes, 
     sqrt_spec.renormalize = false;
     for (int T : {4, 517}) { check_routing_case(ctx, sqrt_spec, T, 4200 + T, false, true, true); }
     sqrt_spec.renormalize = true;
-    for (auto [E, K] : {std::pair{80, 1}, {127, 5}, {144, 6}, {528, 3}, {65, 33}}) {
+    for (auto [E, K] :
+         std::array<std::pair<int, int>, 5>{{{80, 1}, {127, 5}, {144, 6}, {528, 3}, {65, 33}}}) {
         sqrt_spec.experts = E;
         sqrt_spec.top_k = K;
         check_routing_case(ctx, sqrt_spec, 4, 4300 + E, false, true, true);

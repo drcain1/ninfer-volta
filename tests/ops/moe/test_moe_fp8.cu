@@ -296,9 +296,11 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
                  ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false, true, 104);
     // Paired and unpaired ranks, selected independently for each token.
     for (const auto& [experts, k, subset, dtype] :
-         {std::tuple{8, 8, ExpertSubsetKind::All, DType::BF16},
-          {19, 16, ExpertSubsetKind::ReplicaGated, DType::FP32},
-          {17, 5, ExpertSubsetKind::MaskZeros, DType::BF16}}) {
+         std::array<std::tuple<int, int, ExpertSubsetKind, DType>, 3>{{
+             {8, 8, ExpertSubsetKind::All, DType::BF16},
+             {19, 16, ExpertSubsetKind::ReplicaGated, DType::FP32},
+             {17, 5, ExpertSubsetKind::MaskZeros, DType::BF16},
+         }}) {
         CAPTURE(experts);
         CAPTURE(k);
         run_fp8_case(ctx, 256, 128, experts, k, 2, QType::FP8_E4M3FN_BLOCK128X128_BF16,
