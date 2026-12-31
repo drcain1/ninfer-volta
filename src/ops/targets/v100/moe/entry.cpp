@@ -209,6 +209,29 @@ SharedExpertSpec validate_routed_common(const Tensor* x_bf16, std::int32_t token
     const auto shared_spec = infer_shared_spec(shared, spec.ffn.hidden, spec.ffn.activation);
     common::validate_shared_expert_spec(shared_spec, spec.ffn.hidden);
     common::validate_shared_expert_term(shared, shared_spec, tokens, exec.device_id());
+    if (shared_spec.kind != SharedExpertKind::None) {
+        auto check_shared_qtype = [](QType qt, const char* role) {
+            switch (qt) {
+            case QType::BF16:
+            case QType::FP8_E4M3FN_ROW_BF16:
+            case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+            case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+            case QType::FP8_E4M3FN_BLOCK64X64_BF16:
+            case QType::MXFP8:
+            case QType::NVFP4:
+            case QType::NVFP4_MUL:
+            case QType::Q4_G64_FP16:
+            case QType::Q5_G64_FP16:
+            case QType::Q6_G64_FP16:
+            case QType::Q8_G32_FP16: return;
+            default:
+                throw std::invalid_argument(std::string("v100 shared expert: unsupported ") + role +
+                                            " weight qtype");
+            }
+        };
+        check_shared_qtype(shared_spec.ffn.gate_up_qtype, "gate_up");
+        check_shared_qtype(shared_spec.ffn.down_qtype, "down");
+    }
     return shared_spec;
 }
 

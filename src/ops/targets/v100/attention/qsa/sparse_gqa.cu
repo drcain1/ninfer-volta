@@ -209,7 +209,7 @@ template <common::KvCodecKind Codec>
 __device__ __forceinline__ void stage_qsa_k_row_hw16(
     const std::uint8_t* __restrict__ page_ptr, const PagedKvDeviceDesc& paged, int kv_head,
     std::uint32_t tip, int kr, int sub_lane, int full_lane, __half* __restrict__ dst_row,
-    float* __restrict__ dst_inv) {
+    float* __restrict__ dst_inv, float* __restrict__ dst_inv1 = nullptr) {
     constexpr int D = 256;
     const int sw    = (kr & 3) | ((kr >> 1) & 4);
     const int blk   = sub_lane >> 2;
@@ -219,7 +219,10 @@ __device__ __forceinline__ void stage_qsa_k_row_hw16(
     __half* dst_b   = dst_row + (blk << 6) + ((sub_b ^ sw) << 3);
 
     if (page_ptr == nullptr) {
-        if (sub_lane == 0) { *dst_inv = -1.0F; }
+        if (sub_lane == 0) {
+            *dst_inv = -1.0F;
+            if (dst_inv1 != nullptr) { *dst_inv1 = -1.0F; }
+        }
         common::store_vec(dst_a, make_uint4(0U, 0U, 0U, 0U));
         common::store_vec(dst_b, make_uint4(0U, 0U, 0U, 0U));
         return;
@@ -295,33 +298,18 @@ __device__ __forceinline__ void stage_qsa_k_row_hw16(
         }
     } else if constexpr (Codec == common::KvCodecKind::Fp8G128 ||
                          Codec == common::KvCodecKind::K8V4) {
-        const auto* codes      = data + srow * D;
-        const auto* gscs       = scs + srow * 2;
-        const std::uint8_t sc0 = gscs[0];
-        const std::uint8_t sc1 = gscs[1];
-        const std::uint8_t smx = sc0 > sc1 ? sc0 : sc1;
-        if (sub_lane == 0) { *dst_inv = common::ue8m0_to_float(smx); }
-        const std::uint8_t scg = (sub_lane >= 8) ? sc1 : sc0;
-        const int eff_delta    = static_cast<int>(scg) - static_cast<int>(smx) + 8;
-        const uint4 raw        = common::load_vec<uint4>(codes + sub_lane * 16);
+        const auto* codes = data + srow * D;
+        const auto* gscs  = scs + srow * 2;
+        if (sub_lane == 0) {
+            *dst_inv = common::ue8m0_to_float(gscs[0]);
+            if (dst_inv1 != nullptr) { *dst_inv1 = common::ue8m0_to_float(gscs[1]); }
+        }
+        const uint4 raw = common::load_vec<uint4>(codes + sub_lane * 16);
         unsigned h[8];
         fp8_u32_to_half2_u32(raw.x, h[0], h[1]);
         fp8_u32_to_half2_u32(raw.y, h[2], h[3]);
         fp8_u32_to_half2_u32(raw.z, h[4], h[5]);
         fp8_u32_to_half2_u32(raw.w, h[6], h[7]);
-        const __half f =
-            (eff_delta >= -14)
-                ? __ushort_as_half(static_cast<unsigned short>((eff_delta + 15) << 10))
-                : ((eff_delta >= -24)
-                       ? __float2half_rn(
-                             __uint_as_float(static_cast<unsigned>(eff_delta + 127) << 23))
-                       : __ushort_as_half(0));
-        const __half2 f2 = __halves2half2(f, f);
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const __half2 hv = __hmul2(*reinterpret_cast<const __half2*>(&h[j]), f2);
-            h[j]             = *reinterpret_cast<const unsigned*>(&hv);
-        }
         common::store_vec(dst_a, make_uint4(h[0], h[1], h[2], h[3]));
         common::store_vec(dst_b, make_uint4(h[4], h[5], h[6], h[7]));
     } else {
@@ -698,6 +686,7 @@ __launch_bounds__(128, 2) __global__
     } __shared__ s_buf;
     __shared__ float s_q_inv[Br];
     __shared__ float s_k_inv[KeySub];
+    __shared__ float s_k_inv1[KeySub];
     __shared__ const std::uint8_t* s_page[KeySub];
     __shared__ std::uint32_t s_tip[KeySub];
     __shared__ float s_v_amax[Warps];
@@ -822,7 +811,7 @@ __launch_bounds__(128, 2) __global__
 #pragma unroll
         for (int kr = hw_id; kr < KeySub; kr += Warps * 2) {
             stage_qsa_k_row_hw16<Codec>(s_page[kr], a.main_desc, kv_head, s_tip[kr], kr, sub_lane,
-                                        lane, s_buf.kv + kr * D, s_k_inv + kr);
+                                        lane, s_buf.kv + kr * D, s_k_inv + kr, s_k_inv1 + kr);
         }
         __syncthreads();
 
@@ -830,22 +819,61 @@ __launch_bounds__(128, 2) __global__
         float s[8]{};
         float k_inv_col[4]{};
         if (compute_warp) {
-#pragma unroll 4
-            for (int chunk = 0; chunk < 32; ++chunk) {
-                const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
-                const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
-                const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
-                const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
-                const uint4 q0            = lds128(qr0_base + q_off);
-                const uint4 k0v           = lds128(k0_base + k_off);
-                hmma_row_col(s, q0.x, q0.y, k0v.x, k0v.y);
-                hmma_row_col(s, q0.z, q0.w, k0v.z, k0v.w);
-            }
+            constexpr bool kTwoScaleK =
+                (Codec == common::KvCodecKind::Fp8G128 || Codec == common::KvCodecKind::K8V4);
             const int col0 = kh * 32 + qp * 8 + (lane & 2);
             k_inv_col[0]   = s_k_inv[col0];
             k_inv_col[1]   = s_k_inv[col0 + 1];
             k_inv_col[2]   = s_k_inv[col0 + 4];
             k_inv_col[3]   = s_k_inv[col0 + 5];
+            if constexpr (kTwoScaleK) {
+#pragma unroll 4
+                for (int chunk = 0; chunk < 16; ++chunk) {
+                    const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
+                    const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
+                    const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
+                    const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
+                    const uint4 q0            = lds128(qr0_base + q_off);
+                    const uint4 k0v           = lds128(k0_base + k_off);
+                    hmma_row_col(s, q0.x, q0.y, k0v.x, k0v.y);
+                    hmma_row_col(s, q0.z, q0.w, k0v.z, k0v.w);
+                }
+                float s1[8]{};
+#pragma unroll 4
+                for (int chunk = 16; chunk < 32; ++chunk) {
+                    const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
+                    const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
+                    const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
+                    const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
+                    const uint4 q0            = lds128(qr0_base + q_off);
+                    const uint4 k0v           = lds128(k0_base + k_off);
+                    hmma_row_col(s1, q0.x, q0.y, k0v.x, k0v.y);
+                    hmma_row_col(s1, q0.z, q0.w, k0v.z, k0v.w);
+                }
+                const float k_inv1_col[4]{
+                    s_k_inv1[col0],
+                    s_k_inv1[col0 + 1],
+                    s_k_inv1[col0 + 4],
+                    s_k_inv1[col0 + 5],
+                };
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int ci = ((i & 4) >> 1) | (i & 1);
+                    s[i]         = fmaf(s[i], k_inv_col[ci], s1[i] * k_inv1_col[ci]);
+                }
+            } else {
+#pragma unroll 4
+                for (int chunk = 0; chunk < 32; ++chunk) {
+                    const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
+                    const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
+                    const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
+                    const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
+                    const uint4 q0            = lds128(qr0_base + q_off);
+                    const uint4 k0v           = lds128(k0_base + k_off);
+                    hmma_row_col(s, q0.x, q0.y, k0v.x, k0v.y);
+                    hmma_row_col(s, q0.z, q0.w, k0v.z, k0v.w);
+                }
+            }
         }
         __syncthreads();
 
@@ -890,7 +918,10 @@ __launch_bounds__(128, 2) __global__
                 const bool upper = (i & 2) != 0;
                 const bool rlive = (upper ? rb : ra) < G;
                 const bool keep  = rlive && (kcol < vcnt) && (k_inv_col[ci] >= 0.0F);
-                const float sc   = (upper ? q_scale_b : q_scale_a) * k_inv_col[ci];
+                const float sc =
+                    (Codec == common::KvCodecKind::Fp8G128 || Codec == common::KvCodecKind::K8V4)
+                        ? ((upper ? q_scale_b : q_scale_a) * 256.0F)
+                        : ((upper ? q_scale_b : q_scale_a) * k_inv_col[ci]);
                 s[i]             = keep ? (s[i] * sc) : -CUDART_INF_F;
                 if (upper) { bm_b = fmaxf(bm_b, s[i]); }
                 else { bm_a = fmaxf(bm_a, s[i]); }
@@ -1342,7 +1373,8 @@ __launch_bounds__(128, 2) __global__
     __half* s_kv           = s_q + Br * D;
     float* s_q_inv         = reinterpret_cast<float*>(s_kv + KeySub * D);
     float* s_k_inv         = s_q_inv + Br;
-    float* s_v_amax        = s_k_inv + KeySub;
+    float* s_k_inv1        = s_k_inv + KeySub;
+    float* s_v_amax        = s_k_inv1 + KeySub;
     std::uint32_t* s_qmask = reinterpret_cast<std::uint32_t*>(s_v_amax + Warps);
     std::uint32_t* s_tip   = s_qmask + KeySub;
     const std::uintptr_t p_addr =
@@ -1587,32 +1619,22 @@ __launch_bounds__(128, 2) __global__
                 __half* dst_a   = s_kv + kr * D + (blk << 6) + ((sub_a ^ sw) << 3);
                 __half* dst_b   = s_kv + kr * D + (blk << 6) + (((sub_a + 1) ^ sw) << 3);
                 if (!k_ok[w]) {
-                    if (sub_lane == 0) { s_k_inv[kr] = -1.0F; }
+                    if (sub_lane == 0) {
+                        s_k_inv[kr]  = -1.0F;
+                        s_k_inv1[kr] = -1.0F;
+                    }
                     common::store_vec(dst_a, make_uint4(0U, 0U, 0U, 0U));
                     common::store_vec(dst_b, make_uint4(0U, 0U, 0U, 0U));
                 } else {
-                    const std::uint8_t smx = k_sc0[w] > k_sc1[w] ? k_sc0[w] : k_sc1[w];
-                    if (sub_lane == 0) { s_k_inv[kr] = common::ue8m0_to_float(smx); }
-                    const std::uint8_t scg = (sub_lane >= 8) ? k_sc1[w] : k_sc0[w];
-                    const int eff_delta    = static_cast<int>(scg) - static_cast<int>(smx) + 8;
+                    if (sub_lane == 0) {
+                        s_k_inv[kr]  = common::ue8m0_to_float(k_sc0[w]);
+                        s_k_inv1[kr] = common::ue8m0_to_float(k_sc1[w]);
+                    }
                     unsigned h[8];
                     fp8_u32_to_half2_u32(k_raw[w].x, h[0], h[1]);
                     fp8_u32_to_half2_u32(k_raw[w].y, h[2], h[3]);
                     fp8_u32_to_half2_u32(k_raw[w].z, h[4], h[5]);
                     fp8_u32_to_half2_u32(k_raw[w].w, h[6], h[7]);
-                    const __half f =
-                        (eff_delta >= -14)
-                            ? __ushort_as_half(static_cast<unsigned short>((eff_delta + 15) << 10))
-                            : ((eff_delta >= -24)
-                                   ? __float2half_rn(__uint_as_float(
-                                         static_cast<unsigned>(eff_delta + 127) << 23))
-                                   : __ushort_as_half(0));
-                    const __half2 f2 = __halves2half2(f, f);
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const __half2 hv = __hmul2(*reinterpret_cast<const __half2*>(&h[j]), f2);
-                        h[j]             = *reinterpret_cast<const unsigned*>(&hv);
-                    }
                     common::store_vec(dst_a, make_uint4(h[0], h[1], h[2], h[3]));
                     common::store_vec(dst_b, make_uint4(h[4], h[5], h[6], h[7]));
                 }
@@ -1621,7 +1643,8 @@ __launch_bounds__(128, 2) __global__
 #pragma unroll
             for (int kr = hw_id; kr < KeySub; kr += Warps * 2) {
                 stage_qsa_k_row_hw16<Codec>(s_page[kr], a.main_desc, kv_head, s_tip[kr], kr,
-                                            sub_lane, lane, s_kv + kr * D, s_k_inv + kr);
+                                            sub_lane, lane, s_kv + kr * D, s_k_inv + kr,
+                                            s_k_inv1 + kr);
             }
         }
         __syncthreads();
@@ -1630,17 +1653,8 @@ __launch_bounds__(128, 2) __global__
         float k_inv_col[4]{};
         std::uint32_t qm_col[4]{};
         if (warp_active) {
-#pragma unroll 4
-            for (int chunk = 0; chunk < 32; ++chunk) {
-                const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
-                const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
-                const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
-                const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
-                const uint4 q0            = lds128(qr0_base + q_off);
-                const uint4 k0v           = lds128(k0_base + k_off);
-                hmma_row_col(s, q0.x, q0.y, k0v.x, k0v.y);
-                hmma_row_col(s, q0.z, q0.w, k0v.z, k0v.w);
-            }
+            constexpr bool kTwoScaleK =
+                (Codec == common::KvCodecKind::Fp8G128 || Codec == common::KvCodecKind::K8V4);
             const int col0 = qp * 8 + (lane & 2);
             k_inv_col[0]   = s_k_inv[col0];
             k_inv_col[1]   = s_k_inv[col0 + 1];
@@ -1650,6 +1664,54 @@ __launch_bounds__(128, 2) __global__
             qm_col[1]      = s_qmask[col0 + 1];
             qm_col[2]      = s_qmask[col0 + 4];
             qm_col[3]      = s_qmask[col0 + 5];
+            if constexpr (kTwoScaleK) {
+#pragma unroll 4
+                for (int chunk = 0; chunk < 16; ++chunk) {
+                    const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
+                    const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
+                    const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
+                    const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
+                    const uint4 q0            = lds128(qr0_base + q_off);
+                    const uint4 k0v           = lds128(k0_base + k_off);
+                    hmma_row_col(s, q0.x, q0.y, k0v.x, k0v.y);
+                    hmma_row_col(s, q0.z, q0.w, k0v.z, k0v.w);
+                }
+                float s1[8]{};
+#pragma unroll 4
+                for (int chunk = 16; chunk < 32; ++chunk) {
+                    const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
+                    const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
+                    const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
+                    const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
+                    const uint4 q0            = lds128(qr0_base + q_off);
+                    const uint4 k0v           = lds128(k0_base + k_off);
+                    hmma_row_col(s1, q0.x, q0.y, k0v.x, k0v.y);
+                    hmma_row_col(s1, q0.z, q0.w, k0v.z, k0v.w);
+                }
+                const float k_inv1_col[4]{
+                    s_k_inv1[col0],
+                    s_k_inv1[col0 + 1],
+                    s_k_inv1[col0 + 4],
+                    s_k_inv1[col0 + 5],
+                };
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int ci = ((i & 4) >> 1) | (i & 1);
+                    s[i]         = fmaf(s[i], k_inv_col[ci], s1[i] * k_inv1_col[ci]);
+                }
+            } else {
+#pragma unroll 4
+                for (int chunk = 0; chunk < 32; ++chunk) {
+                    const std::uint32_t blk   = static_cast<std::uint32_t>(chunk >> 3) * 128U;
+                    const std::uint32_t sub   = static_cast<std::uint32_t>(chunk & 7) * 16U;
+                    const std::uint32_t q_off = blk + (sub ^ q_swiz_xor);
+                    const std::uint32_t k_off = blk + (sub ^ k_swiz_xor);
+                    const uint4 q0            = lds128(qr0_base + q_off);
+                    const uint4 k0v           = lds128(k0_base + k_off);
+                    hmma_row_col(s, q0.x, q0.y, k0v.x, k0v.y);
+                    hmma_row_col(s, q0.z, q0.w, k0v.z, k0v.w);
+                }
+            }
         }
         __syncthreads();
 
@@ -1766,7 +1828,10 @@ __launch_bounds__(128, 2) __global__
                 const bool qlive = upper ? live_b : live_a;
                 const bool match = (qm_col[ci] & (upper ? bit_b : bit_a)) != 0U;
                 const bool keep  = qlive && match && (kcol < vcnt) && (k_inv_col[ci] >= 0.0F);
-                const float sc   = (upper ? q_scale_b : q_scale_a) * k_inv_col[ci];
+                const float sc =
+                    (Codec == common::KvCodecKind::Fp8G128 || Codec == common::KvCodecKind::K8V4)
+                        ? ((upper ? q_scale_b : q_scale_a) * 256.0F)
+                        : ((upper ? q_scale_b : q_scale_a) * k_inv_col[ci]);
                 s[i]             = keep ? (s[i] * sc) : -CUDART_INF_F;
                 if (upper) { bm_b = fmaxf(bm_b, s[i]); }
                 else { bm_a = fmaxf(bm_a, s[i]); }

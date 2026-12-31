@@ -618,6 +618,134 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
     }
 }
 
+// Stage 2b: General GroupLimitedTopK warp kernel for num_groups > 32 using dynamic SMEM bitmask.
+template <int WarpsPerCta, bool Mixed>
+__global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_large_groups_kernel(
+    const float* __restrict__ scores, RoutingBias bias, std::int32_t* __restrict__ out_ids,
+    float* __restrict__ out_weights, float* __restrict__ out_shared_gate, std::int32_t experts,
+    std::int32_t padded_rows, std::int32_t top_k, std::int32_t tokens, bool has_shared_gate,
+    float scaling_factor, float eps, std::int32_t num_groups, std::int32_t top_k_groups,
+    std::int32_t mask_words, DeviceValidity validity) {
+    extern __shared__ std::uint32_t s_grp_masks[];
+    const int warp = (WarpsPerCta == 1) ? 0 : (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int t    = static_cast<int>(blockIdx.x) * WarpsPerCta + warp;
+    if (t >= tokens) { return; }
+
+    auto* dst_ids = out_ids + static_cast<std::int64_t>(t) * top_k;
+    auto* dst_wts = out_weights + static_cast<std::int64_t>(t) * top_k;
+
+    if (!validity.is_valid(t, tokens)) {
+        for (int k = lane; k < top_k; k += 32) {
+            dst_ids[k] = -1;
+            dst_wts[k] = 0.0F;
+        }
+        if (lane == 0 && has_shared_gate && out_shared_gate) { out_shared_gate[t] = 0.0F; }
+        return;
+    }
+
+    const float* correction_bias = Mixed ? bias(t) : bias.text;
+    const float* row             = scores + static_cast<std::int64_t>(t) * padded_rows;
+    std::uint32_t* my_mask       = s_grp_masks + warp * mask_words;
+    for (int w = lane; w < mask_words; w += 32) { my_mask[w] = 0U; }
+    __syncwarp();
+
+    const int gsize = experts / num_groups;
+    for (int kg = 0; kg < top_k_groups; ++kg) {
+        float bv = -CUDART_INF_F;
+        int bi   = INT_MAX;
+        for (int g = lane; g < num_groups; g += 32) {
+            if (my_mask[g >> 5] & (1U << (g & 31))) { continue; }
+            const int g0 = g * gsize;
+            float m1 = -CUDART_INF_F, m2 = -CUDART_INF_F;
+            bool gvalid = false;
+            for (int i = 0; i < gsize; ++i) {
+                const int e       = g0 + i;
+                const float logit = row[e];
+                const float score =
+                    safe_sigmoid(logit) + (correction_bias ? correction_bias[e] : 0.0F);
+                const float s = (isfinite(logit) && isfinite(score)) ? score : -CUDART_INF_F;
+                if (s > -CUDART_INF_F) {
+                    gvalid = true;
+                    m2     = fmaxf(m2, fminf(m1, s));
+                    m1     = fmaxf(m1, s);
+                }
+            }
+            if (gvalid) {
+                const float gs = m1 + (m2 > -CUDART_INF_F ? m2 : 0.0F);
+                if (gs > bv || (gs == bv && g < bi)) {
+                    bv = gs;
+                    bi = g;
+                }
+            }
+        }
+        warp_argmax_tiebreak(bv, bi);
+        if (lane == 0 && bi >= 0 && bi < num_groups) { my_mask[bi >> 5] |= (1U << (bi & 31)); }
+        __syncwarp();
+    }
+
+    for (int j = lane; j < top_k; j += 32) {
+        dst_ids[j] = -1;
+        dst_wts[j] = 0.0F;
+    }
+    __syncwarp();
+
+    int first_id = -1;
+    for (int k = 0; k < top_k; ++k) {
+        float best_v = -CUDART_INF_F;
+        int best_id  = INT_MAX;
+        for (int e = lane; e < experts; e += 32) {
+            const int g = e / gsize;
+            if (!(my_mask[g >> 5] & (1U << (g & 31)))) { continue; }
+            bool taken = false;
+            for (int p = 0; p < k; ++p) {
+                if (dst_ids[p] == e) {
+                    taken = true;
+                    break;
+                }
+            }
+            if (taken) { continue; }
+            const float l = row[e];
+            if (!isfinite(l)) { continue; }
+            const float raw = safe_sigmoid(l);
+            const float sc  = raw + (correction_bias ? correction_bias[e] : 0.0F);
+            if (isfinite(sc) && (sc > best_v || (sc == best_v && e < best_id))) {
+                best_v  = sc;
+                best_id = e;
+            }
+        }
+        float win_v = best_v;
+        int win_id  = best_id;
+        warp_argmax_tiebreak(win_v, win_id);
+        if (win_id == INT_MAX) { break; }
+        if (k == 0) { first_id = win_id; }
+        const float win_raw = safe_sigmoid(row[win_id]);
+        if (lane == 0) {
+            dst_ids[k] = win_id;
+            dst_wts[k] = win_raw;
+        }
+        __syncwarp();
+    }
+
+    if (lane == 0 && has_shared_gate && out_shared_gate) {
+        const float sl     = row[experts];
+        out_shared_gate[t] = (first_id >= 0 && isfinite(sl)) ? safe_sigmoid(sl) : 0.0F;
+    }
+
+    if (first_id < 0) { return; }
+    float sum = 0.0F;
+    for (int j = lane; j < top_k; j += 32) {
+        if (dst_ids[j] < 0) { break; }
+        sum += dst_wts[j];
+    }
+    sum            = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum(sum), 0);
+    const float wm = weight_multiplier(sum, scaling_factor, eps, true);
+    for (int j = lane; j < top_k; j += 32) {
+        if (dst_ids[j] < 0) { break; }
+        dst_wts[j] *= wm;
+    }
+}
+
 template <bool Mixed>
 void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRoutingSpec& spec,
                      const __nv_bfloat16* control, RoutingBias bias, std::int32_t* out_ids,
@@ -690,7 +818,29 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
         launch_topk.template operator()<MoeRoutingKind::TopKSigmoid>();
         break;
     case MoeRoutingKind::GroupLimitedTopK:
-        launch_topk.template operator()<MoeRoutingKind::GroupLimitedTopK>();
+        if (spec.num_groups > 32) {
+            const std::int32_t mask_words = (spec.num_groups + 31) / 32;
+            const std::size_t smem_1 =
+                static_cast<std::size_t>(mask_words) * sizeof(std::uint32_t);
+            if (tokens <= 16) {
+                topk_select_warp_large_groups_kernel<1, Mixed>
+                    <<<static_cast<unsigned>(tokens), 32, smem_1, stream>>>(
+                        scratch_scores, bias, out_ids, out_weights, out_shared_gate, spec.experts,
+                        padded_rows, spec.top_k, tokens, spec.has_shared_gate, spec.scaling_factor,
+                        spec.normalization_epsilon, spec.num_groups, spec.top_k_groups, mask_words,
+                        validity);
+            } else {
+                const unsigned blocks = static_cast<unsigned>((tokens + 3) / 4);
+                topk_select_warp_large_groups_kernel<4, Mixed>
+                    <<<blocks, 128, 4U * smem_1, stream>>>(
+                        scratch_scores, bias, out_ids, out_weights, out_shared_gate, spec.experts,
+                        padded_rows, spec.top_k, tokens, spec.has_shared_gate, spec.scaling_factor,
+                        spec.normalization_epsilon, spec.num_groups, spec.top_k_groups, mask_words,
+                        validity);
+            }
+        } else {
+            launch_topk.template operator()<MoeRoutingKind::GroupLimitedTopK>();
+        }
         break;
     case MoeRoutingKind::TopKSqrtSoftplus:
         launch_topk.template operator()<MoeRoutingKind::TopKSqrtSoftplus>();

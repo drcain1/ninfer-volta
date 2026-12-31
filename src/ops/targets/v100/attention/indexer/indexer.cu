@@ -33,7 +33,7 @@ __device__ __forceinline__ std::uint32_t float_to_ordered_u32(float x) {
 }
 
 __device__ __forceinline__ std::uint64_t pack_score_key(float score, std::uint32_t block_id) {
-    if (isnan(score)) { return 0ULL; }
+    if (isnan(score)) { return static_cast<std::uint64_t>(~block_id); }
     return (static_cast<std::uint64_t>(float_to_ordered_u32(score)) << 32) |
            static_cast<std::uint64_t>(~block_id);
 }

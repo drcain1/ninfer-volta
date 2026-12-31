@@ -268,6 +268,31 @@ __global__ __launch_bounds__(256, 4) void stage_fp8_row_volta_qpn_w_strip_kernel
     }
 }
 
+// Unscaled FP8 E4M3FN -> FP16 * 2^-8 stager for misaligned VoltaQpn strips.
+// Keeps scale_mode == 1 consistent so the epilogue multiplies by per-row BF16 scale exactly once.
+__global__ __launch_bounds__(128) void stage_fp8_row_volta_qpn_generic_w_strip_kernel(
+    const std::uint8_t* __restrict__ codes, int row0, int rows_in_strip, int m_pad, int k,
+    int k_pad, half* __restrict__ dst, std::int8_t* __restrict__ shift_out,
+    std::uint8_t* __restrict__ fb_out) {
+    const int lr  = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    auto* dst_row = dst + static_cast<std::int64_t>(lr) * k_pad;
+    if (tid == 0 && lr < m_pad) {
+        shift_out[lr] = -8;
+        fb_out[lr]    = 0u;
+    }
+    if (lr >= rows_in_strip) {
+        for (int i = tid; i < k_pad; i += 128) { dst_row[i] = __ushort_as_half(0); }
+        return;
+    }
+    const int row = row0 + lr;
+    for (int col = tid; col < k; col += 128) {
+        const std::uint8_t code = codes[volta_qpn_fp8_code_offset(row, col, k)];
+        dst_row[col]            = __float2half_rn(decode_e4m3_f32(code) * (1.0f / 256.0f));
+    }
+    for (int col = k + tid; col < k_pad; col += 128) { dst_row[col] = __ushort_as_half(0); }
+}
+
 // Fast specialized single-pass dequantizer for FP8_E4M3FN_ROW_BF16 codes -> 2^-8 scaled FP16.
 // Zero extra pass: raw E4M3 codes decode bit-exactly into FP16*2^-8; row_scale*256 is applied in epilogue!
 __global__ __launch_bounds__(128) void stage_fp8_row_w_strip_kernel(
@@ -852,8 +877,10 @@ void stage_weight_strip(const Weight& w, int row0, int rows_in_strip, int m_pad,
                 static_cast<const std::uint8_t*>(w.qdata), row0, rows_in_strip, w.k, k_pad, w_fp16,
                 w_shift, w_fb);
         } else if (is_volta_qpn_weight(w)) {
-            stage_quant_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
-                make_weight_dev_view(w), row0, rows_in_strip, m_pad, k_pad, w_fp16, w_shift, w_fb);
+            stage_fp8_row_volta_qpn_generic_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0,
+                                                             stream>>>(
+                static_cast<const std::uint8_t*>(w.qdata), row0, rows_in_strip, m_pad, w.k, k_pad,
+                w_fp16, w_shift, w_fb);
         } else {
             stage_fp8_row_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
                 static_cast<const std::uint8_t*>(w.qdata), row0, rows_in_strip, m_pad, w.k, k_pad,

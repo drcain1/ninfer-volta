@@ -1591,7 +1591,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 6 : 4) void context_kv_v100_hmma_
     __shared__ std::uint64_t s_rec[kMaxT];
     __shared__ unsigned s_xmax[kSplitK][kMaxT];
     __shared__ std::uint8_t s_xfb[kMaxT];
-    __shared__ std::uint8_t s_wfb[32];
+    __shared__ std::uint8_t s_wfb[kSplitK][32];
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int warp      = tid >> 5;
@@ -1619,7 +1619,10 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 6 : 4) void context_kv_v100_hmma_
         }
         s_xfb[tid] = 0u;
     }
-    if (tid < 32) { s_wfb[tid] = 0u; }
+    if (tid < 32) {
+#pragma unroll
+        for (int w = 0; w < kSplitK; ++w) { s_wfb[w][tid] = 0u; }
+    }
     __syncthreads();
 
     const int k8 = h_dim >> 3;
@@ -1821,7 +1824,7 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 6 : 4) void context_kv_v100_hmma_
         if ((wmax >= 0x4700u) || (wmax != 0u && wmax < 0x3d80u)) { row_fb_flag = 1u; }
     }
 
-    if (row_fb_flag != 0u && good_row) { s_wfb[col_local] = 1u; }
+    if (good_row) { s_wfb[warp][col_local] = (row_fb_flag != 0u) ? 1u : 0u; }
 
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile) {
@@ -1846,11 +1849,13 @@ __global__ __launch_bounds__(128, Tiles == 1 ? 6 : 4) void context_kv_v100_hmma_
         static_cast<std::size_t>(ly_idx) * static_cast<std::size_t>(total_tasks) *
         static_cast<std::size_t>(kv_rows);
 
+    const std::uint8_t wfb =
+        s_wfb[0][lane] | s_wfb[1][lane] | s_wfb[2][lane] | s_wfb[3][lane];
     for (int t = warp; t < live_toks; t += kSplitK) {
         const int tk = s_tok[t];
         if (tk < 0) { continue; }
         float val;
-        if (__builtin_expect((s_xfb[t] | s_wfb[lane]) != 0u, false)) {
+        if (__builtin_expect((s_xfb[t] | wfb) != 0u, false)) {
             val = kvmat_v100_exact_dot<QT>(ctx + static_cast<std::int64_t>(tk) * h_dim, w_qdata,
                                            w_scales, out_row, h_dim, w_ph, w_qpn);
         } else {

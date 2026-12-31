@@ -20,3 +20,23 @@ set_tests_properties(v100_spill_gate PROPERTIES
   TIMEOUT 120
   LABELS "v100;spill_gate"
 )
+
+if(TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe AND TARGET ninfer_ops_attention AND TARGET ninfer_ops_test_support)
+  add_executable(test_v100_regressions unit_cpu/main.cpp targets/test_v100_regressions.cu)
+  target_link_libraries(test_v100_regressions PRIVATE
+    ninfer_ops_linear
+    ninfer_ops_moe
+    ninfer_ops_attention
+    ninfer_ops_weight_preparer
+    ninfer_ops_test_support
+    ninfer_gpu_internal
+    ninfer::doctest
+  )
+  ninfer_gpu_library(test_v100_regressions)
+  ninfer_apply_warnings(test_v100_regressions)
+  add_test(NAME test_v100_regressions COMMAND test_v100_regressions)
+  set_tests_properties(test_v100_regressions PROPERTIES
+    TIMEOUT 180
+    LABELS "gpu;v100;ops"
+  )
+endif()

@@ -10,16 +10,25 @@ if(NOT BUILD_DIR)
   message(FATAL_ERROR "BUILD_DIR must be set")
 endif()
 
-file(GLOB_RECURSE v100_objects
+file(GLOB_RECURSE v100_ops_objects
   "${BUILD_DIR}/src/ops/targets/v100/*.cu.o"
-  "${BUILD_DIR}/src/comm/targets/v100/*.cu.o"
 )
+file(GLOB_RECURSE v100_comm_objects
+  "${BUILD_DIR}/src/comm/*.cu.o"
+)
+list(LENGTH v100_ops_objects num_ops_objects)
+list(LENGTH v100_comm_objects num_comm_objects)
+
+if(num_ops_objects EQUAL 0)
+  message(FATAL_ERROR "No V100 ops .cu.o objects found under ${BUILD_DIR}/src/ops/targets/v100")
+endif()
+if(num_comm_objects EQUAL 0)
+  message(FATAL_ERROR "No V100 comm .cu.o objects found under ${BUILD_DIR}/src/comm")
+endif()
+
+set(v100_objects ${v100_ops_objects} ${v100_comm_objects})
 list(SORT v100_objects)
 list(LENGTH v100_objects num_objects)
-
-if(num_objects EQUAL 0)
-  message(FATAL_ERROR "No V100 .cu.o objects found under ${BUILD_DIR}/src/{ops,comm}/targets/v100")
-endif()
 
 set(zero_stack_objects
   "moe/nvfp4/volta_w4a16.cu.o"

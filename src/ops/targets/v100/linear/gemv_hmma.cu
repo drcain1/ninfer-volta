@@ -1439,7 +1439,10 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_q8_hmma_kernel(
     constexpr bool kPaired = (Kind == OutKind::Swiglu);
     constexpr int kGroupK  = 32;
     union alignas(16) {
-        uint4 w_s[4][4][32]; // 8 KiB bank-conflict-free (4 groups x 4 u4 x 32 lanes)
+        struct {
+            uint4 w_s[4][4][32]; // 8 KiB bank-conflict-free (4 groups x 4 u4 x 32 lanes)
+            float w_sc[4][32];   // 512 B per-group FP32 scales (avoids FP16 scale*code overflow)
+        } q;
         float cs[4][8 * 32]; // 4 KiB SwiGLU pair staging
     } __shared__ smem;
     __shared__ std::uint8_t s_tok_fb[32];
@@ -1496,10 +1499,11 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_q8_hmma_kernel(
     std::uint16_t sc_b = 0u;
     if (warp < groups) { load_q8(warp, c0, c1, sc_b); }
 
+    const int base_l = lane & 0x0e;
     for (int kb = 0; kb < k_blocks; ++kb) {
         const int load_g = kb * 4 + warp;
         if (load_g < groups) {
-            const half2 sc2 = __half2half2(__ushort_as_half(sc_b));
+            smem.q.w_sc[warp][lane] = __half2float(__ushort_as_half(sc_b));
             const unsigned ws[8]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -1510,9 +1514,9 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_q8_hmma_kernel(
                 for (int j = 0; j < 4; ++j) {
                     const unsigned src  = (j < 2) ? w0 : w1;
                     const unsigned bits = __byte_perm(src, 0x64646464u, (j & 1) ? 0x4342u : 0x4140u);
-                    bv_h[j] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&bits), hbias), sc2);
+                    bv_h[j] = __hsub2(*reinterpret_cast<const half2*>(&bits), hbias);
                 }
-                smem.w_s[warp][u][lane] = *reinterpret_cast<const uint4*>(bv_h);
+                smem.q.w_s[warp][u][lane] = *reinterpret_cast<const uint4*>(bv_h);
             }
         }
         __syncthreads();
@@ -1524,9 +1528,10 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_q8_hmma_kernel(
         for (int g_idx = 0; g_idx < 4; ++g_idx) {
             const int g = kb * 4 + g_idx;
             if (g >= groups) { break; }
+            float gc[8]{};
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-                const uint4 bw   = smem.w_s[g_idx][u][lane];
+                const uint4 bw   = smem.q.w_s[g_idx][u][lane];
                 const auto* bv   = reinterpret_cast<const unsigned*>(&bw);
                 const int kbase  = g * kGroupK + u * 8;
                 uint4 a_u4{};
@@ -1542,9 +1547,21 @@ __global__ __launch_bounds__(128, 4) void volta_thin_qpn_q8_hmma_kernel(
                     }
                 }
                 const auto* av = reinterpret_cast<const unsigned*>(&a_u4);
-                volta_qpn_mma(acc, av[0], av[1], bv[0], bv[1]);
-                volta_qpn_mma(acc, av[2], av[3], bv[2], bv[3]);
+                volta_qpn_mma(gc, av[0], av[1], bv[0], bv[1]);
+                volta_qpn_mma(gc, av[2], av[3], bv[2], bv[3]);
             }
+            const float s0 = smem.q.w_sc[g_idx][base_l];
+            const float s1 = smem.q.w_sc[g_idx][base_l | 1];
+            const float s4 = smem.q.w_sc[g_idx][base_l | 16];
+            const float s5 = smem.q.w_sc[g_idx][base_l | 17];
+            acc[0] = fmaf(gc[0], s0, acc[0]);
+            acc[1] = fmaf(gc[1], s1, acc[1]);
+            acc[2] = fmaf(gc[2], s0, acc[2]);
+            acc[3] = fmaf(gc[3], s1, acc[3]);
+            acc[4] = fmaf(gc[4], s4, acc[4]);
+            acc[5] = fmaf(gc[5], s5, acc[5]);
+            acc[6] = fmaf(gc[6], s4, acc[6]);
+            acc[7] = fmaf(gc[7], s5, acc[7]);
         }
         if (kb + 1 < k_blocks) { __syncthreads(); }
     }
@@ -1749,6 +1766,7 @@ void volta_q8_hmma_kernel(const __nv_bfloat16* __restrict__ x_all,
     const half2 hbias = __half2half2(__ushort_as_half(0x6480)); // 1152.0f
 
     if (g0 < gend) {
+        const int base_l = lane & 0x0e;
         uint4 c0, c1;
         std::uint16_t sc_b;
         load_q8(g0, c0, c1, sc_b);
@@ -1757,7 +1775,7 @@ void volta_q8_hmma_kernel(const __nv_bfloat16* __restrict__ x_all,
             std::uint16_t nsc = 0u;
             if (g + 1 < gend) { load_q8(g + 1, nc0, nc1, nsc); }
 
-            const half2 sc2 = __half2half2(__ushort_as_half(sc_b));
+            float gc[Tiles][8]{};
             const unsigned ws[8]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -1768,7 +1786,7 @@ void volta_q8_hmma_kernel(const __nv_bfloat16* __restrict__ x_all,
                 for (int j = 0; j < 4; ++j) {
                     const unsigned src  = (j < 2) ? w0 : w1;
                     const unsigned bits = __byte_perm(src, 0x64646464u, (j & 1) ? 0x4342u : 0x4140u);
-                    bv_h[j] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&bits), hbias), sc2);
+                    bv_h[j] = __hsub2(*reinterpret_cast<const half2*>(&bits), hbias);
                 }
                 const auto* bv  = reinterpret_cast<const unsigned*>(bv_h);
                 const int kbase = g * kGroupK + u * 8;
@@ -1788,9 +1806,25 @@ void volta_q8_hmma_kernel(const __nv_bfloat16* __restrict__ x_all,
                         }
                     }
                     const auto* av = reinterpret_cast<const unsigned*>(&a_u4);
-                    volta_qpn_mma(c[tile], av[0], av[1], bv[0], bv[1]);
-                    volta_qpn_mma(c[tile], av[2], av[3], bv[2], bv[3]);
+                    volta_qpn_mma(gc[tile], av[0], av[1], bv[0], bv[1]);
+                    volta_qpn_mma(gc[tile], av[2], av[3], bv[2], bv[3]);
                 }
+            }
+            const float sc_f = __half2float(__ushort_as_half(sc_b));
+            const float s0   = __shfl_sync(0xffffffffu, sc_f, base_l);
+            const float s1   = __shfl_sync(0xffffffffu, sc_f, base_l | 1);
+            const float s4   = __shfl_sync(0xffffffffu, sc_f, base_l | 16);
+            const float s5   = __shfl_sync(0xffffffffu, sc_f, base_l | 17);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                c[tile][0] = fmaf(gc[tile][0], s0, c[tile][0]);
+                c[tile][1] = fmaf(gc[tile][1], s1, c[tile][1]);
+                c[tile][2] = fmaf(gc[tile][2], s0, c[tile][2]);
+                c[tile][3] = fmaf(gc[tile][3], s1, c[tile][3]);
+                c[tile][4] = fmaf(gc[tile][4], s4, c[tile][4]);
+                c[tile][5] = fmaf(gc[tile][5], s5, c[tile][5]);
+                c[tile][6] = fmaf(gc[tile][6], s4, c[tile][6]);
+                c[tile][7] = fmaf(gc[tile][7], s5, c[tile][7]);
             }
             c0   = nc0;
             c1   = nc1;
@@ -1923,18 +1957,12 @@ volta_q8_hmma_splitk_kernel(const half* __restrict__ x_fp16,
 
     float c[8]{};
     if (g0 < gend) {
-        uint4 c0          = __ldcs(c_pre + static_cast<std::int64_t>(g0) * 64);
-        uint4 c1          = __ldcs(c_pre + static_cast<std::int64_t>(g0) * 64 + 32);
-        std::uint16_t scb = __ldcs(s_pre + static_cast<std::int64_t>(g0) * 32);
+        const int base_l = lane & 0x0e;
         for (int g = g0; g < gend; ++g) {
-            uint4 nc0{}, nc1{};
-            std::uint16_t nsc = 0u;
-            if (g + 1 < gend) {
-                nc0 = __ldcs(c_pre + static_cast<std::int64_t>(g + 1) * 64);
-                nc1 = __ldcs(c_pre + static_cast<std::int64_t>(g + 1) * 64 + 32);
-                nsc = __ldcs(s_pre + static_cast<std::int64_t>(g + 1) * 32);
-            }
-            const half2 sc2 = __half2half2(__ushort_as_half(scb));
+            const uint4 c0          = __ldcs(c_pre + static_cast<std::int64_t>(g) * 64);
+            const uint4 c1          = __ldcs(c_pre + static_cast<std::int64_t>(g) * 64 + 32);
+            const std::uint16_t scb = __ldcs(s_pre + static_cast<std::int64_t>(g) * 32);
+            float gc[8]{};
             const unsigned ws[8]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -1945,7 +1973,7 @@ volta_q8_hmma_splitk_kernel(const half* __restrict__ x_fp16,
                 for (int j = 0; j < 4; ++j) {
                     const unsigned src  = (j < 2) ? w0 : w1;
                     const unsigned bits = __byte_perm(src, 0x64646464u, (j & 1) ? 0x4342u : 0x4140u);
-                    bv_h[j] = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&bits), hbias), sc2);
+                    bv_h[j] = __hsub2(*reinterpret_cast<const half2*>(&bits), hbias);
                 }
                 const auto* bv   = reinterpret_cast<const unsigned*>(bv_h);
                 const uint4 a_u4 = (r < tokens)
@@ -1954,12 +1982,22 @@ volta_q8_hmma_splitk_kernel(const half* __restrict__ x_fp16,
                                              u * 8))
                                        : make_uint4(0u, 0u, 0u, 0u);
                 const auto* av = reinterpret_cast<const unsigned*>(&a_u4);
-                volta_qpn_mma(c, av[0], av[1], bv[0], bv[1]);
-                volta_qpn_mma(c, av[2], av[3], bv[2], bv[3]);
+                volta_qpn_mma(gc, av[0], av[1], bv[0], bv[1]);
+                volta_qpn_mma(gc, av[2], av[3], bv[2], bv[3]);
             }
-            c0  = nc0;
-            c1  = nc1;
-            scb = nsc;
+            const float sc_f = __half2float(__ushort_as_half(scb));
+            const float s0   = __shfl_sync(0xffffffffu, sc_f, base_l);
+            const float s1   = __shfl_sync(0xffffffffu, sc_f, base_l | 1);
+            const float s4   = __shfl_sync(0xffffffffu, sc_f, base_l | 16);
+            const float s5   = __shfl_sync(0xffffffffu, sc_f, base_l | 17);
+            c[0] = fmaf(gc[0], s0, c[0]);
+            c[1] = fmaf(gc[1], s1, c[1]);
+            c[2] = fmaf(gc[2], s0, c[2]);
+            c[3] = fmaf(gc[3], s1, c[3]);
+            c[4] = fmaf(gc[4], s4, c[4]);
+            c[5] = fmaf(gc[5], s5, c[5]);
+            c[6] = fmaf(gc[6], s4, c[6]);
+            c[7] = fmaf(gc[7], s5, c[7]);
         }
     }
 
@@ -2200,9 +2238,11 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
                                 WorkspaceArena* ws, cudaStream_t stream) {
     if (w.qtype != QType::FP8_E4M3FN_ROW_BF16 || (w.k % 64) != 0) { return false; }
     constexpr bool kPaired = (Kind == OutKind::Swiglu);
-    const bool prepacked   = is_volta_qpn_weight(w) &&
-                             (!kPaired || ((w.n % 64) == 0)) && ((w.n % 32) == 0) &&
-                             ((w.k % 128) == 0);
+    const bool is_qpn      = is_volta_qpn_weight(w);
+    if (is_qpn && ((kPaired && ((w.n % 64) != 0)) || ((w.n % 32) != 0) || ((w.k % 128) != 0))) {
+        return false;
+    }
+    const bool prepacked = is_qpn;
     const auto* xp     = static_cast<const __nv_bfloat16*>(x.data);
     const auto* codes  = static_cast<const std::uint8_t*>(w.qdata);
     const auto* scales = static_cast<const __nv_bfloat16*>(w.scales);
@@ -2348,8 +2388,11 @@ bool try_launch_q8_hmma_common(const Tensor& x, const Weight& w, OutDev out, int
         return false;
     }
     constexpr bool kPaired = (Kind == OutKind::Swiglu);
-    const bool prepacked   = is_volta_qpn_weight(w) &&
-                             (!kPaired || ((w.n % 64) == 0)) && ((w.n % 32) == 0);
+    const bool is_qpn      = is_volta_qpn_weight(w);
+    if (is_qpn && ((kPaired && ((w.n % 64) != 0)) || ((w.n % 32) != 0))) {
+        return false;
+    }
+    const bool prepacked = is_qpn;
     const auto* xp     = static_cast<const __nv_bfloat16*>(x.data);
     const auto* codes  = static_cast<const std::uint8_t*>(w.qdata);
     const auto* scales = static_cast<const std::uint16_t*>(w.scales);
@@ -2497,9 +2540,11 @@ bool try_launch_v100_decode_linear(const Tensor& x, const Weight& w, Tensor& out
         return true;
     }
     if (w.qtype == QType::Q4_G64_FP16 && tokens >= 2 && tokens <= 16 && (w.k % 64) == 0) {
+        const bool is_qpn = is_volta_qpn_weight(w);
+        if (!is_qpn || ((w.n % 32) == 0)) {
         const auto* xp  = static_cast<const __nv_bfloat16*>(x.data);
         const int pad_k = w.padded_shape[1] > 0 ? w.padded_shape[1] : common::round_up(w.k, 64);
-        const bool pre  = is_volta_qpn_weight(w) && ((w.n % 32) == 0);
+        const bool pre  = is_qpn;
         const unsigned gx = static_cast<unsigned>(common::div_up(w.n, 32));
         auto launch_q4 = [&]<bool Pre>() {
             if (tokens <= 8) {
@@ -2518,6 +2563,7 @@ bool try_launch_v100_decode_linear(const Tensor& x, const Weight& w, Tensor& out
         else { launch_q4.template operator()<false>(); }
         CUDA_CHECK(cudaGetLastError());
         return true;
+        }
     }
 
     if (tokens > 16) { return false; }

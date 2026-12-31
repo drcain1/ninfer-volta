@@ -77,6 +77,8 @@ ARG NINFER_TARGET
 ARG NINFER_VERSION
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
+    && NCCL_DEV_PKG="" \
+    && (dpkg -s libnccl-dev >/dev/null 2>&1 || NCCL_DEV_PKG="libnccl-dev") \
     && apt-get install --yes --no-install-recommends \
         cmake \
         libavcodec-dev \
@@ -86,7 +88,7 @@ RUN apt-get update \
         libhwloc-dev \
         libibverbs-dev \
         libjpeg-dev \
-        libnccl-dev \
+        ${NCCL_DEV_PKG} \
         libpng-dev \
         libswscale-dev \
         liburing-dev \
@@ -116,6 +118,8 @@ FROM ${CUDA_RUNTIME_IMAGE} AS runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
+    && NCCL_RT_PKG="" \
+    && (dpkg -s libnccl2 >/dev/null 2>&1 || NCCL_RT_PKG="libnccl2") \
     && apt-get install --yes --no-install-recommends \
         ca-certificates \
         ibverbs-providers \
@@ -126,7 +130,7 @@ RUN apt-get update \
         libhwloc15 \
         libibverbs1 \
         libjpeg-turbo8 \
-        libnccl2 \
+        ${NCCL_RT_PKG} \
         libpng16-16t64 \
         libswscale7 \
         liburing2 \

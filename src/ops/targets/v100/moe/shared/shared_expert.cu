@@ -46,7 +46,7 @@ SharedWeightView make_shared_weight_view(const Weight& w) noexcept {
     v.n            = w.n;
     v.k            = w.k;
     v.storage_tag  = w.prepared.storage_tag;
-    const int padk = (w.k + 127) & ~127;
+    const int padk = (w.padded_shape[1] > 0) ? w.padded_shape[1] : ((w.k + 127) & ~127);
     if (w.qtype == QType::Q8_G32_FP16) {
         v.stride_g = padk >> 5;
     } else if (w.qtype == QType::Q4_G64_FP16 || w.qtype == QType::Q5_G64_FP16 ||
@@ -193,12 +193,21 @@ __device__ __forceinline__ void decode_shared_w8_f32(const SharedWeightView& w, 
         return;
     }
     case QType::Q4_G64_FP16: {
-        const int g           = k0 >> 6;
-        const int lane_in_g   = (k0 & 63) >> 3;
-        const std::int64_t gi = static_cast<std::int64_t>(row) * w.stride_g + g;
-        const std::uint32_t packed =
-            *reinterpret_cast<const std::uint32_t*>(w.codes + gi * 32 + lane_in_g * 4);
-        const std::uint16_t sb = *reinterpret_cast<const std::uint16_t*>(w.scales + gi * 2);
+        const int g         = k0 >> 6;
+        const int lane_in_g = (k0 & 63) >> 3;
+        std::uint32_t packed;
+        std::uint16_t sb;
+        if (w.storage_tag == kV100VoltaQpnTag) {
+            const std::int64_t boff = volta_qpn_q4_code_byte_offset(row, k0, w.stride_g);
+            packed                  = *reinterpret_cast<const std::uint32_t*>(w.codes + boff);
+            sb                      = *reinterpret_cast<const std::uint16_t*>(
+                w.scales + volta_qpn_q4_scale_index(row, g, w.stride_g) * 2);
+        } else {
+            const std::int64_t gi = static_cast<std::int64_t>(row) * w.stride_g + g;
+            packed                = *reinterpret_cast<const std::uint32_t*>(w.codes + gi * 32 +
+                                                                            lane_in_g * 4);
+            sb                    = *reinterpret_cast<const std::uint16_t*>(w.scales + gi * 2);
+        }
         common::Q4SimtDecodeAtom::decode_eight(packed, sb, out);
         return;
     }
@@ -1605,10 +1614,32 @@ __global__ __launch_bounds__(256, 3) void shared_down_fp8_prefill_hmma_kernel(
 
 } // namespace
 
+void validate_shared_qtype(QType qt, const char* role) {
+    switch (qt) {
+    case QType::BF16:
+    case QType::FP8_E4M3FN_ROW_BF16:
+    case QType::FP8_E4M3FN_BLOCK128X128_BF16:
+    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+    case QType::FP8_E4M3FN_BLOCK64X64_BF16:
+    case QType::MXFP8:
+    case QType::NVFP4:
+    case QType::NVFP4_MUL:
+    case QType::Q4_G64_FP16:
+    case QType::Q5_G64_FP16:
+    case QType::Q6_G64_FP16:
+    case QType::Q8_G32_FP16: return;
+    default:
+        throw std::invalid_argument(std::string("v100 shared expert: unsupported ") + role +
+                                    " weight qtype");
+    }
+}
+
 void launch_v100_shared_expert(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                                const MoeFfnSpec& ffn, const SharedExpertWeights& weights,
                                DeviceValidity validity, float* mid_fp32,
                                __nv_bfloat16* shared_out, cudaStream_t stream) {
+    validate_shared_qtype(weights.gate_up.qtype, "gate_up");
+    validate_shared_qtype(weights.down.qtype, "down");
     const auto gu_w = make_shared_weight_view(weights.gate_up);
     const auto dn_w = make_shared_weight_view(weights.down);
     const std::int32_t H = ffn.hidden;
