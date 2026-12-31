@@ -3383,3 +3383,195 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
         }
     }
 }
+
+TEST_CASE("v100 regression: qsa_prepare handles non-8-byte-aligned before tail offsets") {
+    auto& dev               = v100_dev();
+    const auto exec         = dev.compute_view();
+    const auto stream       = cuda_stream_of(exec);
+    constexpr int B         = 4;
+    constexpr int T         = 1;
+    constexpr int Hq        = 4;
+    constexpr int Hkv       = 1;
+    constexpr int kMaxPages = 2;
+
+    AttentionKvFormat fmt{};
+    fmt.k_quant             = context::KvQuantFormat::Fp8Group128Ue8m0;
+    fmt.v_quant             = context::KvQuantFormat::Fp8Group128Ue8m0;
+    fmt.v_unquantized_dtype = DType::FP16;
+    fmt.block_tokens        = 64;
+    const std::size_t k_b  = align256(static_cast<std::size_t>(Hkv) * 64U * 256U);
+    const std::size_t v_b  = k_b;
+    const std::size_t ks_b = align256(static_cast<std::size_t>(Hkv) * 64U * 2U);
+    const std::size_t vs_b = ks_b;
+    const std::size_t main_pb  = k_b + v_b + ks_b + vs_b;
+    const std::size_t index_pb = align256(16U * 128U * 2U);
+    const int total_pages      = B * kMaxPages;
+
+    DeviceBuffer main_arena(dev.device_id(), static_cast<std::size_t>(total_pages) * main_pb);
+    DeviceBuffer main_pt(dev.device_id(), static_cast<std::size_t>(total_pages) * 4U);
+    DeviceBuffer index_arena(dev.device_id(), static_cast<std::size_t>(total_pages) * index_pb);
+    DeviceBuffer index_pt(dev.device_id(), static_cast<std::size_t>(total_pages) * 4U);
+
+    std::vector<std::int32_t> h_main_pt(total_pages);
+    std::vector<std::int32_t> h_index_pt(total_pages);
+    for (int i = 0; i < total_pages; ++i) {
+        h_main_pt[i]  = static_cast<std::int32_t>((static_cast<std::size_t>(i) * main_pb) >> 8);
+        h_index_pt[i] = static_cast<std::int32_t>((static_cast<std::size_t>(i) * index_pb) >> 8);
+    }
+    h2d_sync(main_pt.data(), h_main_pt.data(), main_pt.size());
+    h2d_sync(index_pt.data(), h_index_pt.data(), index_pt.size());
+
+    PagedKvTrackView main_track{};
+    main_track.arena_base        = main_arena.span();
+    main_track.page_table        = Tensor(main_pt.span(), DType::I32, {kMaxPages, B});
+    main_track.block_tokens      = 64;
+    main_track.max_pages_per_seq = kMaxPages;
+    main_track.residency         = context::TrackResidency::DeviceResident;
+    main_track.num_planes        = 4;
+    main_track.planes[0] = PagedPlaneView{0, 0, DType::FP8_E4M3FN, fmt.k_quant, 256, Hkv, 1, 1};
+    main_track.planes[1] = PagedPlaneView{k_b, 0, DType::FP8_E4M3FN, fmt.v_quant, 256, Hkv, 1, 1};
+    main_track.planes[2] = PagedPlaneView{k_b + v_b, 0, DType::U8, fmt.k_quant, 2, Hkv, 1, 1};
+    main_track.planes[3] =
+        PagedPlaneView{k_b + v_b + ks_b, 0, DType::U8, fmt.v_quant, 2, Hkv, 1, 1};
+
+    PagedKvTrackView index_track{};
+    index_track.arena_base        = index_arena.span();
+    index_track.page_table        = Tensor(index_pt.span(), DType::I32, {kMaxPages, B});
+    index_track.block_tokens      = 64;
+    index_track.max_pages_per_seq = kMaxPages;
+    index_track.residency         = context::TrackResidency::DeviceResident;
+    index_track.num_planes        = 1;
+    index_track.planes[0] =
+        PagedPlaneView{0, 0, DType::BF16, context::KvQuantFormat::None, 128, 1, 1, 1};
+
+    const auto h_pq  = make_host_bf16(static_cast<std::size_t>(B) * T * Hq * 256U, 0x9101ULL);
+    const auto h_pk  = make_host_bf16(static_cast<std::size_t>(B) * T * Hkv * 256U, 0x9102ULL);
+    const auto h_pv  = make_host_bf16(static_cast<std::size_t>(B) * T * Hkv * 256U, 0x9103ULL);
+    const auto h_piq = make_host_bf16(static_cast<std::size_t>(B) * T * 4U * 128U, 0x9104ULL);
+    const auto h_pik = make_host_bf16(static_cast<std::size_t>(B) * T * 128U, 0x9105ULL);
+    const auto h_qn  = make_host_bf16(256U, 0x9106ULL);
+    const auto h_kn  = make_host_bf16(256U, 0x9107ULL);
+    const auto h_iqn = make_host_bf16(128U, 0x9108ULL);
+    const auto h_ikn = make_host_bf16(128U, 0x9109ULL);
+    const auto h_before_raw = make_host_bf16(static_cast<std::size_t>(B) * 3U * 128U, 0x910AULL);
+
+    std::vector<std::array<std::int32_t, 3>> h_before_rope(B);
+    std::vector<std::int32_t> h_pos(B * T, 67);
+    std::vector<std::int32_t> h_valid(B, 1);
+    std::vector<std::int32_t> h_trow{0, 1, 2, 3};
+    std::vector<std::int32_t> h_rope(B * 3 * T);
+    for (int b = 0; b < B; ++b) {
+        h_before_rope[b] = {64 + b, 164 + b, 264 + b};
+        for (int ax = 0; ax < 3; ++ax) { h_rope[(b * 3 + ax) * T] = 67 + b + ax * 100; }
+    }
+
+    DeviceBuffer d_pq(dev.device_id(), h_pq.size() * 2U);
+    DeviceBuffer d_pk(dev.device_id(), h_pk.size() * 2U);
+    DeviceBuffer d_pv(dev.device_id(), h_pv.size() * 2U);
+    DeviceBuffer d_piq(dev.device_id(), h_piq.size() * 2U);
+    DeviceBuffer d_pik(dev.device_id(), h_pik.size() * 2U);
+    DeviceBuffer d_oq(dev.device_id(), h_pq.size() * 2U);
+    DeviceBuffer d_oiq(dev.device_id(), h_piq.size() * 2U);
+    DeviceBuffer d_qn(dev.device_id(), 512U);
+    DeviceBuffer d_kn(dev.device_id(), 512U);
+    DeviceBuffer d_iqn(dev.device_id(), 256U);
+    DeviceBuffer d_ikn(dev.device_id(), 256U);
+    DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+    DeviceBuffer d_val(dev.device_id(), h_valid.size() * 4U);
+    DeviceBuffer d_trow(dev.device_id(), h_trow.size() * 4U);
+    DeviceBuffer d_rope(dev.device_id(), h_rope.size() * 4U);
+    DeviceBuffer d_rec_k(dev.device_id(), static_cast<std::size_t>(B) * T * 128U * 2U);
+    DeviceBuffer d_rec_r(dev.device_id(), static_cast<std::size_t>(B) * T * 3U * 4U);
+    DeviceBuffer d_rec_o(dev.device_id(), static_cast<std::size_t>(B) * 4U);
+    const std::vector<std::int32_t> h_rec_o(B, 0);
+
+    h2d_sync(d_pq.data(), h_pq.data(), d_pq.size());
+    h2d_sync(d_pk.data(), h_pk.data(), d_pk.size());
+    h2d_sync(d_pv.data(), h_pv.data(), d_pv.size());
+    h2d_sync(d_piq.data(), h_piq.data(), d_piq.size());
+    h2d_sync(d_pik.data(), h_pik.data(), d_pik.size());
+    h2d_sync(d_qn.data(), h_qn.data(), d_qn.size());
+    h2d_sync(d_kn.data(), h_kn.data(), d_kn.size());
+    h2d_sync(d_iqn.data(), h_iqn.data(), d_iqn.size());
+    h2d_sync(d_ikn.data(), h_ikn.data(), d_ikn.size());
+    h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+    h2d_sync(d_val.data(), h_valid.data(), d_val.size());
+    h2d_sync(d_trow.data(), h_trow.data(), d_trow.size());
+    h2d_sync(d_rope.data(), h_rope.data(), d_rope.size());
+    h2d_sync(d_rec_o.data(), h_rec_o.data(), d_rec_o.size());
+
+    QsaProjectionView proj{Tensor(d_pq.span(), DType::BF16, {256, Hq, T, B}),
+                           Tensor(d_pk.span(), DType::BF16, {256, Hkv, T, B}),
+                           Tensor(d_pv.span(), DType::BF16, {256, Hkv, T, B}),
+                           Tensor(d_piq.span(), DType::BF16, {128, 4, T, B}),
+                           Tensor(d_pik.span(), DType::BF16, {128, T, B})};
+    QsaPrepareParameters params{};
+    params.kv.key_norm       = Tensor(d_kn.span(), DType::BF16, {256});
+    params.kv.index_key_norm = Tensor(d_ikn.span(), DType::BF16, {128});
+    params.query_norm        = Tensor(d_qn.span(), DType::BF16, {256});
+    params.index_query_norm  = Tensor(d_iqn.span(), DType::BF16, {128});
+    QsaRawRecordWriteView rec{Tensor(d_rec_k.span(), DType::BF16, {128, T, B}),
+                              Tensor(d_rec_r.span(), DType::I32, {3, T, B}),
+                              Tensor(d_rec_o.span(), DType::I32, {B})};
+    Tensor t_oq(d_oq.span(), DType::BF16, {256, Hq, T, B});
+    Tensor t_oiq(d_oiq.span(), DType::BF16, {128, 4, T, B});
+
+    auto run_tail_layout = [&](std::size_t stride, std::size_t raw_off,
+                               std::size_t rope_off) -> std::vector<std::uint16_t> {
+        std::vector<std::uint8_t> h_tail(static_cast<std::size_t>(B) * stride, 0U);
+        std::vector<std::int64_t> h_offs(B);
+        for (int b = 0; b < B; ++b) {
+            const std::size_t base = static_cast<std::size_t>(b) * stride;
+            h_offs[b]              = static_cast<std::int64_t>(base);
+            std::memcpy(h_tail.data() + base + raw_off,
+                        h_before_raw.data() + static_cast<std::size_t>(b) * 3U * 128U, 768U);
+            std::memcpy(h_tail.data() + base + rope_off, h_before_rope[b].data(), 12U);
+        }
+        DeviceBuffer d_tail(dev.device_id(), h_tail.size());
+        DeviceBuffer d_offs(dev.device_id(), static_cast<std::size_t>(B) * 8U);
+        h2d_sync(d_tail.data(), h_tail.data(), d_tail.size());
+        h2d_sync(d_offs.data(), h_offs.data(), d_offs.size());
+
+        QsaTailStateView before{};
+        before.state.arena_base  = d_tail.span();
+        before.state.src_offsets = Tensor(d_offs.span(), DType::I64, {B});
+        before.state.dst_offsets = Tensor(d_offs.span(), DType::I64, {B});
+        before.state.image_bytes = stride;
+        before.state.num_seqs    = B;
+        before.raw_keys_field    = StateFieldSlice{raw_off, 768U, 768U, DType::BF16, 1U};
+        before.first_rope_field  = StateFieldSlice{rope_off, 12U, 12U, DType::I32, 1U};
+        before.layer_idx         = 0U;
+
+        test_poison::poison_bf16_qnan(index_arena, stream);
+        qsa_prepare(proj, params, Tensor(d_pos.span(), DType::I32, {T, B}),
+                    Tensor(d_val.span(), DType::I32, {B}), Tensor(d_trow.span(), DType::I32, {B}),
+                    Tensor(d_rope.span(), DType::I32, {T, 3, B}), before, main_track, index_track,
+                    0U, rec, t_oq, t_oiq, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<std::uint8_t> h_idx(index_arena.size());
+        CUDA_CHECK(cudaMemcpy(h_idx.data(), index_arena.data(), h_idx.size(),
+                              cudaMemcpyDeviceToHost));
+        std::vector<std::uint16_t> out(static_cast<std::size_t>(B) * 128U);
+        for (int b = 0; b < B; ++b) {
+            const std::size_t page_off = static_cast<std::size_t>(b * kMaxPages + 1) * index_pb;
+            std::memcpy(out.data() + static_cast<std::size_t>(b) * 128U,
+                        h_idx.data() + page_off, 128U * 2U);
+        }
+        return out;
+    };
+
+    const auto ref_aligned   = run_tail_layout(1024U, 0U, 768U);
+    const auto got_stride780 = run_tail_layout(780U, 0U, 768U);
+    const auto got_off2      = run_tail_layout(784U, 2U, 772U);
+
+    REQUIRE(got_stride780 == ref_aligned);
+    REQUIRE(got_off2 == ref_aligned);
+    bool any_nonzero = false;
+    for (const std::uint16_t bits : ref_aligned) {
+        const float v = bf16_bits_to_float(bits);
+        REQUIRE(std::isfinite(v));
+        if (v != 0.0F) { any_nonzero = true; }
+    }
+    REQUIRE(any_nonzero);
+}

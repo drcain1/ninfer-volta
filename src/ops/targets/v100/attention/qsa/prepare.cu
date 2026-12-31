@@ -231,6 +231,7 @@ prepare_pool_warp(const QsaPrepareLaunchArgs& a, const QsaPrepareInvFreq& freq_t
                   : load_rope_coord(a, seg, p0 - F0, seq_start + (p0 - F0), ax);
     const float2 my_sc = mrope_sincos_from_freq<BoundedPhase>(freq_tbl.inv[lane], rho_ax);
 
+    const bool before_aligned8 = (reinterpret_cast<std::uintptr_t>(before_raw) & 7U) == 0U;
     float acc[4]{0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -243,13 +244,20 @@ prepare_pool_warp(const QsaPrepareLaunchArgs& a, const QsaPrepareInvFreq& freq_t
         }
         if (src != nullptr) {
             if constexpr (Vec16) {
-                const uint2 v   = __ldg(reinterpret_cast<const uint2*>(src) + lane);
-                const float2 f0 = common::bf16x2_bits_to_float2(v.x);
-                const float2 f1 = common::bf16x2_bits_to_float2(v.y);
-                acc[0] += f0.x;
-                acc[1] += f0.y;
-                acc[2] += f1.x;
-                acc[3] += f1.y;
+                if (p >= F0 || before_aligned8) {
+                    const uint2 v   = __ldg(reinterpret_cast<const uint2*>(src) + lane);
+                    const float2 f0 = common::bf16x2_bits_to_float2(v.x);
+                    const float2 f1 = common::bf16x2_bits_to_float2(v.y);
+                    acc[0] += f0.x;
+                    acc[1] += f0.y;
+                    acc[2] += f1.x;
+                    acc[3] += f1.y;
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        acc[j] += __bfloat162float(__ldg(src + lane * 4 + j));
+                    }
+                }
             } else {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) { acc[j] += __bfloat162float(__ldg(src + lane * 4 + j)); }
@@ -423,7 +431,12 @@ __global__ __launch_bounds__(Warps * 32) void qsa_prepare_role_kernel(
             const auto* ik_src = static_cast<const __nv_bfloat16*>(a.proj_index_key) +
                                  static_cast<std::int64_t>(q) * 128;
             auto* rec_k = static_cast<__nv_bfloat16*>(a.rec_raw_keys) + dst_col * 128;
-            common::store_vec(rec_k + lane * 4, common::load_vec<uint2>(ik_src + lane * 4));
+            if constexpr (Vec16) {
+                common::store_vec(rec_k + lane * 4, common::load_vec<uint2>(ik_src + lane * 4));
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { rec_k[lane * 4 + j] = ik_src[lane * 4 + j]; }
+            }
             if (lane < 3) {
                 a.rec_rope_positions[dst_col * 3 + lane] = load_rope_coord(a, seg, t, q, lane);
             }
@@ -459,6 +472,7 @@ void launch_qsa_prepare(const QsaPrepareLaunchArgs& args, cudaStream_t stream) {
     const bool vec16 =
         ptr_aligned16(args.proj_key) && ptr_aligned16(args.key_norm) &&
         ptr_aligned16(args.proj_index_key) && ptr_aligned16(args.index_key_norm) &&
+        (!args.has_records || ptr_aligned16(args.rec_raw_keys)) &&
         (!args.has_queries || (ptr_aligned16(args.proj_query) && ptr_aligned16(args.out_query) &&
                                ptr_aligned16(args.query_norm) &&
                                ptr_aligned16(args.proj_index_query) &&

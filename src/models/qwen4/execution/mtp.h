@@ -19,7 +19,9 @@ inline constexpr std::int64_t mtp_history_frontier(std::int64_t frontier) noexce
 inline constexpr std::size_t mtp_tail_key_bytes =
     ops::kQsaIndexHeadDim * ops::kQsaTailTokens * sizeof(std::uint16_t);
 inline constexpr std::size_t mtp_tail_rope_bytes = 3 * sizeof(std::int32_t);
-inline constexpr std::size_t mtp_tail_stride     = mtp_tail_key_bytes + mtp_tail_rope_bytes;
+inline constexpr std::size_t mtp_tail_stride =
+    ((mtp_tail_key_bytes + mtp_tail_rope_bytes + 15U) / 16U) * 16U;
+static_assert(mtp_tail_stride % 16U == 0U);
 
 struct MtpCommBindings {
     comm::CollectiveGroup* tp            = nullptr;
