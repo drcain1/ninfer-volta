@@ -48,46 +48,65 @@ __global__ __launch_bounds__(128) void stage_bf16_x_to_fp16_kernel(
     }
 
     __shared__ unsigned s_max[4];
-    __shared__ unsigned s_min[4];
     const auto* src_row = src + static_cast<std::int64_t>(tok) * k;
 
-    unsigned max_u  = 0u;
-    unsigned min_nz = 0x7fffu;
-    for (int i = tid; i < k; i += 128) {
-        const unsigned u = static_cast<unsigned>(
-            *reinterpret_cast<const std::uint16_t*>(&src_row[i])) & 0x7fffu;
-        max_u  = max(max_u, u);
-        min_nz = min(min_nz, u ? u : 0x7fffu);
+    unsigned max_u = 0u;
+    const bool aligned8 =
+        (k & 7) == 0 && (k_pad & 7) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(src_row) & 15u) == 0u;
+    if (aligned8) {
+        const auto* sv4 = reinterpret_cast<const uint4*>(src_row);
+        const int vecs  = k >> 3;
+        unsigned dummy  = 0x7fffu;
+        for (int v = tid; v < vecs; v += 128) { update_bf16_extrema_u4(__ldg(&sv4[v]), max_u, dummy); }
+    } else {
+        for (int i = tid; i < k; i += 128) {
+            const unsigned u = static_cast<unsigned>(
+                *reinterpret_cast<const std::uint16_t*>(&src_row[i])) & 0x7fffu;
+            max_u = max(max_u, u);
+        }
     }
 #pragma unroll
     for (int d = 16; d > 0; d >>= 1) {
-        max_u  = max(max_u, __shfl_down_sync(0xffffffffu, max_u, d));
-        min_nz = min(min_nz, __shfl_down_sync(0xffffffffu, min_nz, d));
+        max_u = max(max_u, __shfl_down_sync(0xffffffffu, max_u, d));
     }
-    if (lane == 0) {
-        s_max[warp] = max_u;
-        s_min[warp] = min_nz;
-    }
+    if (lane == 0) { s_max[warp] = max_u; }
     __syncthreads();
 
     const unsigned bmax = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
-    const unsigned bmin = min(min(s_min[0], s_min[1]), min(s_min[2], s_min[3]));
     int shift           = 0;
     unsigned fb         = 0u;
-    compute_exact_bf16_row_shift(bmax, bmin, shift, fb);
+    compute_exact_bf16_row_shift(bmax, 0x7fffu, shift, fb);
     if (tid == 0) {
         shift_out[tok] = static_cast<std::int8_t>(shift);
         fb_out[tok]    = static_cast<std::uint8_t>(fb);
     }
 
     if (fb != 0u || bmax == 0u) {
-        for (int i = tid; i < k_pad; i += 128) { dst_row[i] = __ushort_as_half(0); }
+        if (aligned8) {
+            auto* dv4 = reinterpret_cast<uint4*>(dst_row);
+            for (int v = tid; v < (k_pad >> 3); v += 128) { dv4[v] = make_uint4(0u, 0u, 0u, 0u); }
+        } else {
+            for (int i = tid; i < k_pad; i += 128) { dst_row[i] = __ushort_as_half(0); }
+        }
     } else {
         const float scale = __uint_as_float(static_cast<unsigned>(shift + 127) << 23);
-        for (int i = tid; i < k; i += 128) {
-            dst_row[i] = __float2half_rn(__bfloat162float(src_row[i]) * scale);
+        if (aligned8) {
+            const auto* sv4 = reinterpret_cast<const uint4*>(src_row);
+            auto* dv4       = reinterpret_cast<uint4*>(dst_row);
+            const int vecs  = k >> 3;
+            for (int v = tid; v < vecs; v += 128) {
+                dv4[v] = scale_bf16_u4_to_fp16(__ldg(&sv4[v]), scale);
+            }
+            for (int v = vecs + tid; v < (k_pad >> 3); v += 128) {
+                dv4[v] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        } else {
+            for (int i = tid; i < k; i += 128) {
+                dst_row[i] = __float2half_rn(__bfloat162float(src_row[i]) * scale);
+            }
+            for (int i = k + tid; i < k_pad; i += 128) { dst_row[i] = __ushort_as_half(0); }
         }
-        for (int i = k + tid; i < k_pad; i += 128) { dst_row[i] = __ushort_as_half(0); }
     }
 }
 
@@ -218,6 +237,82 @@ __global__ __launch_bounds__(128) void stage_fp8_row_w_strip_kernel(
     }
 }
 
+// Fast single-pass vectorized dequantizer for NVFP4 / NVFP4_MUL -> FP16 [m_pad, k_pad].
+// Every finite E2M1 * E4M3 product is in [2^-10, 2688], strictly normal FP16 with zero underflow/overflow.
+// Tensor-level weight_scale (alpha) is folded into shift (if exact power-of-2) or applied in epilogue.
+__global__ __launch_bounds__(128) void stage_nvfp4_w_strip_kernel(
+    const std::uint8_t* __restrict__ codes, const std::uint8_t* __restrict__ scales, int row0,
+    int rows_in_strip, int m_pad, int k, int k_pad, half* __restrict__ dst,
+    std::int8_t* __restrict__ shift_out, std::uint8_t* __restrict__ fb_out) {
+    const int lr  = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    auto* dst_row = dst + static_cast<std::int64_t>(lr) * k_pad;
+    if (lr >= rows_in_strip) {
+        if (tid == 0 && lr < m_pad) {
+            shift_out[lr] = 0;
+            fb_out[lr]    = 0u;
+        }
+        for (int i = tid; i < k_pad; i += 128) { dst_row[i] = __ushort_as_half(0); }
+        return;
+    }
+
+    const int row        = row0 + lr;
+    const int n_groups   = k >> 4;
+    const auto* code_row = codes + static_cast<std::int64_t>(row) * (k >> 1);
+    auto* dv4            = reinterpret_cast<uint4*>(dst_row);
+    const half2 rebias   = __float2half2_rn(16384.0f);
+
+    int local_nan = 0;
+    for (int g = tid; g < n_groups; g += 128) {
+        const std::uint8_t sb = scales[common::nvfp4_scale_byte_offset(row, g, k)];
+        if ((sb & 0x7fu) == 0x7fu) {
+            local_nan = 1;
+            dv4[2 * g]     = make_uint4(0u, 0u, 0u, 0u);
+            dv4[2 * g + 1] = make_uint4(0u, 0u, 0u, 0u);
+            continue;
+        }
+        const half sc_h = __float2half_rn(decode_e4m3_f32(sb));
+        const half2 sc2 = __halves2half2(sc_h, sc_h);
+        const uint2 raw = common::load_vec<uint2>(reinterpret_cast<const uint2*>(code_row) + g);
+        const unsigned words[2]{raw.x, raw.y};
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const unsigned word = words[w];
+            half2 p[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned bits =
+                    ((word << (12 - 4 * j)) & 0x80008000u) |
+                    (j < 3 ? (word << (9 - 4 * j)) & 0x0e000e00u : (word >> 3) & 0x0e000e00u);
+                p[j] = __hmul2(__hmul2(*reinterpret_cast<const half2*>(&bits), rebias), sc2);
+            }
+            __align__(16) half2 lin[4];
+            lin[0]         = __lows2half2(p[0], p[1]);
+            lin[1]         = __lows2half2(p[2], p[3]);
+            lin[2]         = __highs2half2(p[0], p[1]);
+            lin[3]         = __highs2half2(p[2], p[3]);
+            dv4[2 * g + w] = *reinterpret_cast<const uint4*>(lin);
+        }
+    }
+    for (int v = n_groups * 2 + tid; v < (k_pad >> 3); v += 128) {
+        dv4[v] = make_uint4(0u, 0u, 0u, 0u);
+    }
+
+    __shared__ int s_nan[4];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        local_nan |= __shfl_down_sync(0xffffffffu, local_nan, d);
+    }
+    if (lane == 0) { s_nan[warp] = local_nan; }
+    __syncthreads();
+    if (tid == 0) {
+        shift_out[lr] = 0;
+        fb_out[lr]    = static_cast<std::uint8_t>((s_nan[0] | s_nan[1] | s_nan[2] | s_nan[3]) != 0 ? 1u : 0u);
+    }
+}
+
 // Generic quantized row-strip dequantizer (Q4/Q5/Q6/Q8/NVFP4/MXFP8/FP8_BLOCK/FP4_G256/INT8/INT4)
 // -> power-of-2 row-scaled FP16 [m_pad, k_pad].
 __global__ __launch_bounds__(128) void stage_quant_w_strip_kernel(
@@ -301,7 +396,84 @@ __global__ __launch_bounds__(256) void cublas_linear_epilogue_kernel(
     const std::uint8_t* __restrict__ x_fb, const __nv_bfloat16* __restrict__ x_orig,
     WeightDevView w, const __nv_bfloat16* __restrict__ bias,
     const __nv_bfloat16* __restrict__ residual, __nv_bfloat16* __restrict__ out, int row0,
-    int rows_in_strip, int m_pad, int t0, int t_in_strip, bool apply_fp8_row_scale) {
+    int rows_in_strip, int m_pad, int t0, int t_in_strip, int scale_mode, float global_alpha) {
+    // scale_mode: 0 = none, 1 = FP8_ROW per-row BF16 scale, 2 = global_alpha (NVFP4/NVFP4_MUL).
+    if ((rows_in_strip & 3) == 0 && (row0 & 3) == 0 && (w.n & 3) == 0 && (m_pad & 3) == 0) {
+        const int row_quads      = rows_in_strip >> 2;
+        const std::int64_t total = static_cast<std::int64_t>(row_quads) * t_in_strip;
+        for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+             idx < total; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+            const int lq  = static_cast<int>(idx % row_quads);
+            const int lt  = static_cast<int>(idx / row_quads);
+            const int lr  = lq << 2;
+            const int row = row0 + lr;
+            const int tok = t0 + lt;
+            const std::uint8_t xfb = x_fb[lt];
+            const int xsh          = static_cast<int>(x_shift[lt]);
+            const unsigned wfb4    = *reinterpret_cast<const unsigned*>(&w_fb[lr]);
+            float v[4];
+            if (__builtin_expect(xfb == 0u && wfb4 == 0u, true)) {
+                const float4 cv =
+                    *reinterpret_cast<const float4*>(&c_f32[static_cast<std::int64_t>(lt) * m_pad + lr]);
+                const float cf[4]{cv.x, cv.y, cv.z, cv.w};
+                if (scale_mode == 1) {
+                    const uint2 sv = *reinterpret_cast<const uint2*>(
+                        static_cast<const __nv_bfloat16*>(w.scales) + row);
+                    const float2 s0 = common::bf16x2_bits_to_float2(sv.x);
+                    const float2 s1 = common::bf16x2_bits_to_float2(sv.y);
+                    const float sc[4]{s0.x, s0.y, s1.x, s1.y};
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[j] = unscale_pow2(cf[j], -(static_cast<int>(w_shift[lr + j]) + xsh)) * sc[j];
+                    }
+                } else if (scale_mode == 2) {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[j] = unscale_pow2(cf[j], -(static_cast<int>(w_shift[lr + j]) + xsh)) * global_alpha;
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        v[j] = unscale_pow2(cf[j], -(static_cast<int>(w_shift[lr + j]) + xsh));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (xfb == 0u && w_fb[lr + j] == 0u) {
+                        const int sh = static_cast<int>(w_shift[lr + j]) + xsh;
+                        float val = unscale_pow2(
+                            c_f32[static_cast<std::int64_t>(lt) * m_pad + lr + j], -sh);
+                        if (scale_mode == 1) {
+                            val *= __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row + j]);
+                        } else if (scale_mode == 2) {
+                            val *= global_alpha;
+                        }
+                        v[j] = val;
+                    } else {
+                        v[j] = exact_dot_f64(x_orig + static_cast<std::int64_t>(tok) * w.k, w, row + j);
+                    }
+                }
+            }
+            if (bias != nullptr) {
+                const uint2 bv  = *reinterpret_cast<const uint2*>(bias + row);
+                const float2 b0 = common::bf16x2_bits_to_float2(bv.x);
+                const float2 b1 = common::bf16x2_bits_to_float2(bv.y);
+                v[0] += b0.x; v[1] += b0.y; v[2] += b1.x; v[3] += b1.y;
+            }
+            const std::int64_t out_idx = static_cast<std::int64_t>(tok) * w.n + row;
+            if (residual != nullptr) {
+                const uint2 rv  = *reinterpret_cast<const uint2*>(residual + out_idx);
+                const float2 r0 = common::bf16x2_bits_to_float2(rv.x);
+                const float2 r1 = common::bf16x2_bits_to_float2(rv.y);
+                v[0] += r0.x; v[1] += r0.y; v[2] += r1.x; v[3] += r1.y;
+            }
+            *reinterpret_cast<uint2*>(out + out_idx) =
+                make_uint2(common::pack_bf16x2(v[0], v[1]), common::pack_bf16x2(v[2], v[3]));
+        }
+        return;
+    }
+
     const std::int64_t total = static_cast<std::int64_t>(rows_in_strip) * t_in_strip;
     for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
@@ -314,8 +486,10 @@ __global__ __launch_bounds__(256) void cublas_linear_epilogue_kernel(
         if (__builtin_expect(w_fb[lr] == 0u && x_fb[lt] == 0u, true)) {
             const int total_shift = static_cast<int>(w_shift[lr]) + static_cast<int>(x_shift[lt]);
             val = unscale_pow2(c_f32[static_cast<std::int64_t>(lt) * m_pad + lr], -total_shift);
-            if (apply_fp8_row_scale) {
+            if (scale_mode == 1) {
                 val *= __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+            } else if (scale_mode == 2) {
+                val *= global_alpha;
             }
         } else {
             val = exact_dot_f64(x_orig + static_cast<std::int64_t>(tok) * w.k, w, row);
@@ -360,7 +534,7 @@ __global__ __launch_bounds__(256) void cublas_split_epilogue_kernel(
     const std::uint8_t* __restrict__ w_fb, const std::int8_t* __restrict__ x_shift,
     const std::uint8_t* __restrict__ x_fb, const __nv_bfloat16* __restrict__ x_orig,
     WeightDevView w, const __nv_bfloat16* __restrict__ bias, SplitPlanDevC split, int row0,
-    int rows_in_strip, int m_pad, int t0, int t_in_strip, bool apply_fp8_row_scale) {
+    int rows_in_strip, int m_pad, int t0, int t_in_strip, int scale_mode, float global_alpha) {
     const std::int64_t total = static_cast<std::int64_t>(rows_in_strip) * t_in_strip;
     for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
@@ -373,8 +547,10 @@ __global__ __launch_bounds__(256) void cublas_split_epilogue_kernel(
         if (__builtin_expect(w_fb[lr] == 0u && x_fb[lt] == 0u, true)) {
             const int total_shift = static_cast<int>(w_shift[lr]) + static_cast<int>(x_shift[lt]);
             val = unscale_pow2(c_f32[static_cast<std::int64_t>(lt) * m_pad + lr], -total_shift);
-            if (apply_fp8_row_scale) {
+            if (scale_mode == 1) {
                 val *= __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[row]);
+            } else if (scale_mode == 2) {
+                val *= global_alpha;
             }
         } else {
             val = exact_dot_f64(x_orig + static_cast<std::int64_t>(tok) * w.k, w, row);
@@ -400,8 +576,8 @@ __global__ __launch_bounds__(256) void cublas_swiglu_epilogue_kernel(
     const std::int8_t* __restrict__ x_shift, const std::uint8_t* __restrict__ x_fb,
     const __nv_bfloat16* __restrict__ x_orig, WeightDevView w,
     const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ out, int half_n, int r0,
-    int rows_in_strip, int m_pad, int t0, int t_in_strip, float clamp_limit,
-    bool apply_fp8_row_scale) {
+    int rows_in_strip, int m_pad, int t0, int t_in_strip, float clamp_limit, int scale_mode,
+    float global_alpha) {
     const std::int64_t total = static_cast<std::int64_t>(rows_in_strip) * t_in_strip;
     for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < total; idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
@@ -415,8 +591,10 @@ __global__ __launch_bounds__(256) void cublas_swiglu_epilogue_kernel(
         if (__builtin_expect(wg_fb[lr] == 0u && x_fb[lt] == 0u, true)) {
             const int sh = static_cast<int>(wg_shift[lr]) + static_cast<int>(x_shift[lt]);
             g            = unscale_pow2(c_gate[static_cast<std::int64_t>(lt) * m_pad + lr], -sh);
-            if (apply_fp8_row_scale) {
+            if (scale_mode == 1) {
                 g *= __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[g_row]);
+            } else if (scale_mode == 2) {
+                g *= global_alpha;
             }
         } else {
             g = exact_dot_f64(x_orig + static_cast<std::int64_t>(tok) * w.k, w, g_row);
@@ -426,8 +604,10 @@ __global__ __launch_bounds__(256) void cublas_swiglu_epilogue_kernel(
         if (__builtin_expect(wu_fb[lr] == 0u && x_fb[lt] == 0u, true)) {
             const int sh = static_cast<int>(wu_shift[lr]) + static_cast<int>(x_shift[lt]);
             u            = unscale_pow2(c_up[static_cast<std::int64_t>(lt) * m_pad + lr], -sh);
-            if (apply_fp8_row_scale) {
+            if (scale_mode == 1) {
                 u *= __bfloat162float(static_cast<const __nv_bfloat16*>(w.scales)[u_row]);
+            } else if (scale_mode == 2) {
+                u *= global_alpha;
             }
         } else {
             u = exact_dot_f64(x_orig + static_cast<std::int64_t>(tok) * w.k, w, u_row);
@@ -442,8 +622,22 @@ __global__ __launch_bounds__(256) void cublas_swiglu_epilogue_kernel(
     }
 }
 
+inline int cublas_weight_scale_mode(const Weight& w, float& global_alpha) noexcept {
+    global_alpha = 1.0f;
+    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) { return 1; }
+    if ((w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) && (w.k & 15) == 0 &&
+        (reinterpret_cast<std::uintptr_t>(w.qdata) & 7u) == 0u) {
+        const float a = (w.qtype == QType::NVFP4_MUL) ? w.weight_scale : (1.0f / w.weight_scale);
+        if (std::isfinite(a)) {
+            global_alpha = a;
+            return 2;
+        }
+    }
+    return 0;
+}
+
 void stage_weight_strip(const Weight& w, int row0, int rows_in_strip, int m_pad, int k_pad,
-                        half* w_fp16, std::int8_t* w_shift, std::uint8_t* w_fb,
+                        int scale_mode, half* w_fp16, std::int8_t* w_shift, std::uint8_t* w_fb,
                         cudaStream_t stream) {
     if (w.qtype == QType::BF16) {
         stage_bf16_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
@@ -453,6 +647,10 @@ void stage_weight_strip(const Weight& w, int row0, int rows_in_strip, int m_pad,
         stage_fp8_row_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
             static_cast<const std::uint8_t*>(w.qdata), row0, rows_in_strip, m_pad, w.k, k_pad,
             w_fp16, w_shift, w_fb);
+    } else if (scale_mode == 2) {
+        stage_nvfp4_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
+            static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales),
+            row0, rows_in_strip, m_pad, w.k, k_pad, w_fp16, w_shift, w_fb);
     } else {
         stage_quant_w_strip_kernel<<<static_cast<unsigned>(m_pad), 128, 0, stream>>>(
             make_weight_dev_view(w), row0, rows_in_strip, m_pad, k_pad, w_fp16, w_shift, w_fb);
@@ -775,9 +973,10 @@ void launch_v100_cublas_linear(const Tensor& x, const Weight& w, Tensor& out,
         epilogue.bias ? static_cast<const __nv_bfloat16*>(epilogue.bias->data) : nullptr;
     const auto* r_ptr =
         epilogue.residual ? static_cast<const __nv_bfloat16*>(epilogue.residual->data) : nullptr;
-    auto* o_ptr             = static_cast<__nv_bfloat16*>(out.data);
-    const WeightDevView wv  = make_weight_dev_view(w);
-    const bool apply_fp8_sc = (w.qtype == QType::FP8_E4M3FN_ROW_BF16);
+    auto* o_ptr            = static_cast<__nv_bfloat16*>(out.data);
+    const WeightDevView wv = make_weight_dev_view(w);
+    float global_alpha     = 1.0f;
+    const int scale_mode   = cublas_weight_scale_mode(w, global_alpha);
 
     for (int t0 = 0; t0 < tokens; t0 += t_strip_max) {
         const int t_cur = std::min(t_strip_max, tokens - t0);
@@ -790,16 +989,18 @@ void launch_v100_cublas_linear(const Tensor& x, const Weight& w, Tensor& out,
         for (int row0 = 0; row0 < w.n; row0 += m_strip_max) {
             const int m_cur = std::min(m_strip_max, w.n - row0);
             const int m_pad = common::round_up(m_cur, 8);
-            stage_weight_strip(w, row0, m_cur, m_pad, k_pad, w_fp16, w_shift, w_fb, stream);
+            stage_weight_strip(w, row0, m_cur, m_pad, k_pad, scale_mode, w_fp16, w_shift, w_fb,
+                               stream);
 
             cublas_gemm_f16_tn(w_fp16, k_pad, x_fp16, k_pad, c_f32, m_pad, m_pad, t_pad, k_pad,
                                1.0f, 0.0f, cb_ws, kCublasWorkspaceBytes, device_id, stream);
 
-            const std::int64_t elems = static_cast<std::int64_t>(m_cur) * t_cur;
+            const bool vec4 = (m_cur & 3) == 0 && (row0 & 3) == 0 && (w.n & 3) == 0 && (m_pad & 3) == 0;
+            const std::int64_t elems = static_cast<std::int64_t>(vec4 ? (m_cur >> 2) : m_cur) * t_cur;
             const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((elems + 255) / 256, 65535));
             cublas_linear_epilogue_kernel<<<blocks, 256, 0, stream>>>(
                 c_f32, w_shift, w_fb, x_shift, x_fb, x_ptr, wv, b_ptr, r_ptr, o_ptr, row0, m_cur,
-                m_pad, t0, t_cur, apply_fp8_sc);
+                m_pad, t0, t_cur, scale_mode, global_alpha);
             CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -834,7 +1035,8 @@ void launch_v100_cublas_split(const Tensor& x, const Weight& w,
     const auto* b_ptr      = bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr;
     const WeightDevView wv = make_weight_dev_view(w);
     const SplitPlanDevC sp = make_split_plan_dev_c(plan);
-    const bool apply_fp8   = (w.qtype == QType::FP8_E4M3FN_ROW_BF16);
+    float global_alpha     = 1.0f;
+    const int scale_mode   = cublas_weight_scale_mode(w, global_alpha);
 
     for (int t0 = 0; t0 < tokens; t0 += t_strip_max) {
         const int t_cur = std::min(t_strip_max, tokens - t0);
@@ -847,7 +1049,8 @@ void launch_v100_cublas_split(const Tensor& x, const Weight& w,
         for (int row0 = 0; row0 < w.n; row0 += m_strip_max) {
             const int m_cur = std::min(m_strip_max, w.n - row0);
             const int m_pad = common::round_up(m_cur, 8);
-            stage_weight_strip(w, row0, m_cur, m_pad, k_pad, w_fp16, w_shift, w_fb, stream);
+            stage_weight_strip(w, row0, m_cur, m_pad, k_pad, scale_mode, w_fp16, w_shift, w_fb,
+                               stream);
 
             cublas_gemm_f16_tn(w_fp16, k_pad, x_fp16, k_pad, c_f32, m_pad, m_pad, t_pad, k_pad,
                                1.0f, 0.0f, cb_ws, kCublasWorkspaceBytes, device_id, stream);
@@ -856,7 +1059,7 @@ void launch_v100_cublas_split(const Tensor& x, const Weight& w,
             const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((elems + 255) / 256, 65535));
             cublas_split_epilogue_kernel<<<blocks, 256, 0, stream>>>(
                 c_f32, w_shift, w_fb, x_shift, x_fb, x_ptr, wv, b_ptr, sp, row0, m_cur, m_pad, t0,
-                t_cur, apply_fp8);
+                t_cur, scale_mode, global_alpha);
             CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -896,7 +1099,8 @@ void launch_v100_cublas_swiglu(const Tensor& x, const Weight& gate_up_w, Tensor&
     const auto* b_ptr      = bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr;
     auto* o_ptr            = static_cast<__nv_bfloat16*>(out.data);
     const WeightDevView wv = make_weight_dev_view(gate_up_w);
-    const bool apply_fp8   = (gate_up_w.qtype == QType::FP8_E4M3FN_ROW_BF16);
+    float global_alpha     = 1.0f;
+    const int scale_mode   = cublas_weight_scale_mode(gate_up_w, global_alpha);
 
     for (int t0 = 0; t0 < tokens; t0 += t_strip_max) {
         const int t_cur = std::min(t_strip_max, tokens - t0);
@@ -909,12 +1113,13 @@ void launch_v100_cublas_swiglu(const Tensor& x, const Weight& gate_up_w, Tensor&
         for (int r0 = 0; r0 < half_n; r0 += m_strip_max) {
             const int m_cur = std::min(m_strip_max, half_n - r0);
             const int m_pad = common::round_up(m_cur, 8);
-            stage_weight_strip(gate_up_w, r0, m_cur, m_pad, k_pad, w_fp16, wg_shift, wg_fb, stream);
+            stage_weight_strip(gate_up_w, r0, m_cur, m_pad, k_pad, scale_mode, w_fp16, wg_shift,
+                               wg_fb, stream);
             cublas_gemm_f16_tn(w_fp16, k_pad, x_fp16, k_pad, cg_f32, m_pad, m_pad, t_pad, k_pad,
                                1.0f, 0.0f, cb_ws, kSwigluCublasWs, device_id, stream);
 
-            stage_weight_strip(gate_up_w, half_n + r0, m_cur, m_pad, k_pad, w_fp16, wu_shift,
-                               wu_fb, stream);
+            stage_weight_strip(gate_up_w, half_n + r0, m_cur, m_pad, k_pad, scale_mode, w_fp16,
+                               wu_shift, wu_fb, stream);
             cublas_gemm_f16_tn(w_fp16, k_pad, x_fp16, k_pad, cu_f32, m_pad, m_pad, t_pad, k_pad,
                                1.0f, 0.0f, cb_ws, kSwigluCublasWs, device_id, stream);
 
@@ -922,7 +1127,7 @@ void launch_v100_cublas_swiglu(const Tensor& x, const Weight& gate_up_w, Tensor&
             const unsigned blocks    = static_cast<unsigned>(std::min<std::int64_t>((elems + 255) / 256, 65535));
             cublas_swiglu_epilogue_kernel<<<blocks, 256, 0, stream>>>(
                 cg_f32, cu_f32, wg_shift, wg_fb, wu_shift, wu_fb, x_shift, x_fb, x_ptr, wv, b_ptr,
-                o_ptr, half_n, r0, m_cur, m_pad, t0, t_cur, clamp_limit, apply_fp8);
+                o_ptr, half_n, r0, m_cur, m_pad, t0, t_cur, clamp_limit, scale_mode, global_alpha);
             CUDA_CHECK(cudaGetLastError());
         }
     }

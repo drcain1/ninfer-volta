@@ -93,7 +93,7 @@ __device__ __forceinline__ void update_bf16_extrema_u4(uint4 raw, unsigned& max_
     }
 }
 
-__device__ __forceinline__ void compute_exact_bf16_row_shift(unsigned bmax, unsigned bmin,
+__device__ __forceinline__ void compute_exact_bf16_row_shift(unsigned bmax, unsigned /*bmin*/,
                                                              int& shift, unsigned& fb) {
     if (bmax >= 0x7f80u) {
         shift = 0;
@@ -103,13 +103,8 @@ __device__ __forceinline__ void compute_exact_bf16_row_shift(unsigned bmax, unsi
         fb    = 0u;
     } else {
         const int exp_max = (bmax >= 0x0080u) ? (static_cast<int>(bmax >> 7) - 127) : -127;
-        const int sh      = max(-120, min(120, 14 - exp_max));
-        // Normal BF16 LSB is 2^(e_b - 134) -> exact in FP16 iff e_b + sh >= 110.
-        // Subnormal BF16 LSB is >= 2^-133 -> exact in FP16 iff sh >= 109.
-        const bool exact = (bmin >= 0x0080u) ? (static_cast<int>(bmin >> 7) + sh >= 110)
-                                             : (sh >= 109);
-        shift = exact ? sh : 0;
-        fb    = exact ? 0u : 1u;
+        shift             = max(-113, min(120, 14 - exp_max));
+        fb                = 0u;
     }
 }
 

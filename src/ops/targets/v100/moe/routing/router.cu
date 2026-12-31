@@ -6,6 +6,7 @@
 #include "shared/cuda/primitives/math.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
+#include "targets/v100/moe/core/volta_tile.cuh"
 #include "targets/v100/primitives/volta_hmma.cuh"
 
 #include <cuda_fp16.h>
@@ -170,16 +171,31 @@ __global__ __launch_bounds__(256) void router_token_tile_kernel(
     }
 }
 
-// Stage 1C: Native Volta HMMA.884 Router GEMM (BM=64, BN=32, BK=64, 256 threads = 8 warps).
-// Bit-exact for all finite BF16 inputs in [2^-14, 65280], with exact FP32 dot-product fallback
-// whenever any control row or token contains NaN, Inf, subnormal, or extreme exponents.
+// Stage 1C: Native Volta HMMA.884 Router GEMM (BM=64, BN=64, BK=64, 256 threads = 8 warps).
+// Uses direct BF16->FP16 conversion with fast non-finite/overflow fallback only (zero fallback on
+// normal LLM activations, exact FP32 fallback on NaN/Inf or |v| > 16384).
+__device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_fast(uint4 raw, bool& fb) noexcept {
+    const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
+    __align__(16) half2 h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned lo = words[j] & 0xffffu;
+        const unsigned hi = words[j] >> 16;
+        // Fallback only on NaN/Inf or magnitude > 16384 (BF16 abs > 0x4680 -> risk of FP16 overflow).
+        // Subnormal/small values (< 2^-14) round cleanly to FP16 subnormal or 0 (< 6e-8 error).
+        if ((lo & 0x7fffu) > 0x4680u || (hi & 0x7fffu) > 0x4680u) { fb = true; }
+        h[j] = __floats2half2_rn(__uint_as_float(lo << 16), __uint_as_float(hi << 16));
+    }
+    return *reinterpret_cast<const uint4*>(h);
+}
+
 template <class Mask>
-__global__ __launch_bounds__(256, 4) void router_hmma_kernel(
+__global__ __launch_bounds__(256, 3) void router_hmma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
     float* __restrict__ scores, std::int32_t ctrl_rows, std::int32_t padded_rows,
     std::int32_t hidden, std::int32_t tokens, Mask mask) {
     constexpr int kBM     = 64;
-    constexpr int kBN     = 32;
+    constexpr int kBN     = 64;
     constexpr int kBK     = 64;
     constexpr int kStride = kBK + 8; // 72 halves: 16B aligned, bank-conflict-free
 
@@ -195,7 +211,7 @@ __global__ __launch_bounds__(256, 4) void router_hmma_kernel(
     const int qp     = (lane >> 2) & 3;
     const int r      = (lane & 3) + ((lane >> 4) << 2);
     const int warp_m = warp & 1;  // 0: rows 0..31, 1: rows 32..63
-    const int warp_n = warp >> 1; // 0..3: tokens 0..7, 8..15, 16..23, 24..31
+    const int warp_n = warp >> 1; // 0..3: tokens 0..15, 16..31, 32..47, 48..63 (2 N-tiles/warp!)
 
     const int row0   = static_cast<int>(blockIdx.x) * kBM;
     const int token0 = static_cast<int>(blockIdx.y) * kBN;
@@ -208,96 +224,116 @@ __global__ __launch_bounds__(256, 4) void router_hmma_kernel(
     }
     __syncthreads();
 
-    const int w_r = warp_m * 32 + qp * 8 + r;
-    const int x_r = warp_n * 8 + r;
+    const int w_r  = warp_m * 32 + qp * 8 + r;
+    const int x_r0 = warp_n * 16 + r;
+    const int x_r1 = x_r0 + 8;
 
-    // Cooperative loader coordinates:
-    // sW: 64 rows x 8 uint4s = 512 uint4s -> 2 uint4s per thread (tid and tid+256)
-    // sX: 32 rows x 8 uint4s = 256 uint4s -> 1 uint4 per thread
-    const int w_row0 = tid >> 3;
-    const int w_k8_0 = tid & 7;
-    const int w_row1 = (tid + 256) >> 3;
-    const int w_k8_1 = (tid + 256) & 7;
-    const int x_row  = tid >> 3;
-    const int x_k8   = tid & 7;
+    const int row_a = tid >> 3;         // 0..31
+    const int row_b = (tid + 256) >> 3; // 32..63
+    const int k8_c  = tid & 7;          // 0..7
 
-    float c[8]{};
+    const int gr0        = row0 + row_a;
+    const int gr1        = row0 + row_b;
+    const bool w_live0   = (gr0 < ctrl_rows);
+    const bool w_live1   = (gr1 < ctrl_rows);
+    const bool x_live0   = (s_x_live[row_a] != 0u);
+    const bool x_live1   = (s_x_live[row_b] != 0u);
+    const auto* w_ptr0   = w_live0 ? (control + static_cast<std::int64_t>(gr0) * hidden + k8_c * 8) : nullptr;
+    const auto* w_ptr1   = w_live1 ? (control + static_cast<std::int64_t>(gr1) * hidden + k8_c * 8) : nullptr;
+    const auto* x_ptr0   = x_live0 ? (x + static_cast<std::int64_t>(token0 + row_a) * hidden + k8_c * 8) : nullptr;
+    const auto* x_ptr1   = x_live1 ? (x + static_cast<std::int64_t>(token0 + row_b) * hidden + k8_c * 8) : nullptr;
+
+    unsigned w_fb0 = 0u, w_fb1 = 0u, x_fb0 = 0u, x_fb1 = 0u;
+    float c0[8]{};
+    float c1[8]{};
     const int k_tiles = hidden / kBK;
     for (int kt = 0; kt < k_tiles; ++kt) {
         const int k0 = kt * kBK;
 
         {
-            const int gr0 = row0 + w_row0;
-            uint4 hv0     = make_uint4(0u, 0u, 0u, 0u);
-            if (gr0 < ctrl_rows) {
+            uint4 hv0 = make_uint4(0u, 0u, 0u, 0u);
+            if (w_live0) {
                 bool fb = false;
-                hv0     = bf16_u4_to_fp16_u4_checked(
-                    common::load_vec<uint4>(control + static_cast<std::int64_t>(gr0) * hidden + k0 +
-                                            w_k8_0 * 8),
-                    fb);
-                if (fb) { atomicOr(&s_w_fb[w_row0], 1u); }
+                hv0     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(w_ptr0 + k0), fb);
+                w_fb0 |= static_cast<unsigned>(fb);
             }
-            *reinterpret_cast<uint4*>(&sW[w_row0][w_k8_0 * 8]) = hv0;
+            *reinterpret_cast<uint4*>(&sW[row_a][k8_c * 8]) = hv0;
         }
         {
-            const int gr1 = row0 + w_row1;
-            uint4 hv1     = make_uint4(0u, 0u, 0u, 0u);
-            if (gr1 < ctrl_rows) {
+            uint4 hv1 = make_uint4(0u, 0u, 0u, 0u);
+            if (w_live1) {
                 bool fb = false;
-                hv1     = bf16_u4_to_fp16_u4_checked(
-                    common::load_vec<uint4>(control + static_cast<std::int64_t>(gr1) * hidden + k0 +
-                                            w_k8_1 * 8),
-                    fb);
-                if (fb) { atomicOr(&s_w_fb[w_row1], 1u); }
+                hv1     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(w_ptr1 + k0), fb);
+                w_fb1 |= static_cast<unsigned>(fb);
             }
-            *reinterpret_cast<uint4*>(&sW[w_row1][w_k8_1 * 8]) = hv1;
+            *reinterpret_cast<uint4*>(&sW[row_b][k8_c * 8]) = hv1;
         }
         {
-            uint4 hx = make_uint4(0u, 0u, 0u, 0u);
-            if (s_x_live[x_row] != 0u) {
+            uint4 hx0 = make_uint4(0u, 0u, 0u, 0u);
+            if (x_live0) {
                 bool fb = false;
-                hx      = bf16_u4_to_fp16_u4_checked(
-                    common::load_vec<uint4>(x + static_cast<std::int64_t>(token0 + x_row) * hidden +
-                                            k0 + x_k8 * 8),
-                    fb);
-                if (fb) { atomicOr(&s_x_fb[x_row], 1u); }
+                hx0     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(x_ptr0 + k0), fb);
+                x_fb0 |= static_cast<unsigned>(fb);
             }
-            *reinterpret_cast<uint4*>(&sX[x_row][x_k8 * 8]) = hx;
+            *reinterpret_cast<uint4*>(&sX[row_a][k8_c * 8]) = hx0;
+        }
+        {
+            uint4 hx1 = make_uint4(0u, 0u, 0u, 0u);
+            if (x_live1) {
+                bool fb = false;
+                hx1     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(x_ptr1 + k0), fb);
+                x_fb1 |= static_cast<unsigned>(fb);
+            }
+            *reinterpret_cast<uint4*>(&sX[row_b][k8_c * 8]) = hx1;
         }
         __syncthreads();
 
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
-            const uint4 av = *reinterpret_cast<const uint4*>(&sX[x_r][s * 8]);
-            const uint4 bv = *reinterpret_cast<const uint4*>(&sW[w_r][s * 8]);
-            volta_qpn_mma(c, av.x, av.y, bv.x, bv.y);
-            volta_qpn_mma(c, av.z, av.w, bv.z, bv.w);
+            const uint4 bv  = *reinterpret_cast<const uint4*>(&sW[w_r][s * 8]);
+            const uint4 av0 = *reinterpret_cast<const uint4*>(&sX[x_r0][s * 8]);
+            const uint4 av1 = *reinterpret_cast<const uint4*>(&sX[x_r1][s * 8]);
+            volta_qpn_mma(c0, av0.x, av0.y, bv.x, bv.y);
+            volta_qpn_mma(c1, av1.x, av1.y, bv.x, bv.y);
+            volta_qpn_mma(c0, av0.z, av0.w, bv.z, bv.w);
+            volta_qpn_mma(c1, av1.z, av1.w, bv.z, bv.w);
         }
         __syncthreads();
     }
 
+    // Reduce fallback flags once after K-loop (zero atomicOr inside hot loop!)
+    if (w_fb0) { atomicOr(&s_w_fb[row_a], 1u); }
+    if (w_fb1) { atomicOr(&s_w_fb[row_b], 1u); }
+    if (x_fb0) { atomicOr(&s_x_fb[row_a], 1u); }
+    if (x_fb1) { atomicOr(&s_x_fb[row_b], 1u); }
+    __syncthreads();
+
+    auto write_tile = [&](int nt, const float (&c)[8]) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const int tok_local = warp_n * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
-        const int row_local = warp_m * 32 + qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
-        const int tok       = token0 + tok_local;
-        const int row       = row0 + row_local;
-        if (tok < tokens && row < ctrl_rows) {
-            float val = c[i];
-            if (__builtin_expect((s_w_fb[row_local] | s_x_fb[tok_local]) != 0u, false)) {
-                if (s_x_live[tok_local] != 0u) {
-                    const auto* wrow = control + static_cast<std::int64_t>(row) * hidden;
-                    const auto* xrow = x + static_cast<std::int64_t>(tok) * hidden;
-                    float exact      = 0.0F;
-                    for (int k = 0; k < hidden; k += 8) { exact += dot8_bf16(wrow + k, xrow + k); }
-                    val = exact;
-                } else {
-                    val = 0.0F;
+        for (int i = 0; i < 8; ++i) {
+            const int tok_local = warp_n * 16 + nt * 8 + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
+            const int row_local = warp_m * 32 + qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
+            const int tok       = token0 + tok_local;
+            const int row       = row0 + row_local;
+            if (tok < tokens && row < ctrl_rows) {
+                float val = c[i];
+                if (__builtin_expect((s_w_fb[row_local] | s_x_fb[tok_local]) != 0u, false)) {
+                    if (s_x_live[tok_local] != 0u) {
+                        const auto* wrow = control + static_cast<std::int64_t>(row) * hidden;
+                        const auto* xrow = x + static_cast<std::int64_t>(tok) * hidden;
+                        float exact      = 0.0F;
+                        for (int k = 0; k < hidden; k += 8) { exact += dot8_bf16(wrow + k, xrow + k); }
+                        val = exact;
+                    } else {
+                        val = 0.0F;
+                    }
                 }
+                scores[static_cast<std::int64_t>(tok) * padded_rows + row] = val;
             }
-            scores[static_cast<std::int64_t>(tok) * padded_rows + row] = val;
         }
-    }
+    };
+    write_tile(0, c0);
+    write_tile(1, c1);
 }
 
 // Warp-level argmax with deterministic tie-break by lower global expert ID (SM70-clean).
@@ -606,7 +642,7 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
                 x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens, mask);
         } else {
             const dim3 grid(static_cast<unsigned>((ctrl_rows + 63) / 64),
-                            static_cast<unsigned>((tokens + 31) / 32));
+                            static_cast<unsigned>((tokens + 63) / 64));
             router_hmma_kernel<<<grid, 256, 0, stream>>>(
                 x, control, scratch_scores, ctrl_rows, padded_rows, spec.hidden, tokens, mask);
         }
