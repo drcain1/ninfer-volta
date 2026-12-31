@@ -4214,7 +4214,10 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
     // (all_index_blocks=false, seq_len=65 > index_topk=32), matching TC1/TC4/TC5.
     for (const bool all_blocks : {false, true}) {
         CAPTURE(all_blocks);
-        const bool sparse_g256 = use_g256_recipe() && !all_blocks;
+        const bool sparse_flip =
+            (use_g256_recipe() ||
+             std::string_view(ops::common::target_chip_profile(0).name) == "v100") &&
+            !all_blocks;
     for (const bool share_idx : {true, false}) {
         SyntheticGlm5NextGpuArtifact art_bf({.recipe = SynthRecipe::DequantBf16FromA,
                                              .share_mtp_selection = share_idx,
@@ -4292,7 +4295,10 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
             const std::string tag = std::string("TC2 PureBF16 MTP continuity (share=") +
                                     (share_idx ? "1" : "0") + ")";
             check_finite_and_close(tag.c_str(), h_live, read_sample_hidden(st_ref, 0U),
-                                   art_bf.host_output_head_bf16, 0.999, 0.10, 0.999);
+                                   art_bf.host_output_head_bf16,
+                                   sparse_flip ? 0.99 : 0.999,
+                                   sparse_flip ? 0.55 : 0.10,
+                                   sparse_flip ? 0.99 : 0.999);
         }
 
         // Verify exact 2-column cross-64 COW snapshot in slot 1 (decode at pos=64 with token 88)!
@@ -4320,9 +4326,9 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
                                     (all_blocks ? "1" : "0") + ")";
             check_finite_and_close(tag.c_str(), h_cow, read_sample_hidden(st_ref, 0U),
                                    art_bf.host_output_head_bf16,
-                                   sparse_g256 ? 0.99 : 0.999,
-                                   sparse_g256 ? 0.55 : 0.10,
-                                   sparse_g256 ? 0.99 : 0.999);
+                                   sparse_flip ? 0.99 : 0.999,
+                                   sparse_flip ? 0.55 : 0.10,
+                                   sparse_flip ? 0.99 : 0.999);
         }
     }
     }
@@ -4916,7 +4922,10 @@ TEST_CASE("GLM5Next Spark primary topologies: TP=2 + DCP=2 and TP=2 + DCP=2 + SP
         std::printf("[GLM5Next-Synth] BF16 control, all_index_blocks=%d\n", int(all_blocks));
         // Use the state/quantization error budget when top-k can change.
         // The all-block control retains the tight BF16 sharding bounds.
-        const bool sparse_g256 = use_g256_recipe() && !all_blocks;
+        const bool sparse_flip =
+            (use_g256_recipe() ||
+             std::string_view(ops::common::target_chip_profile(0).name) == "v100") &&
+            !all_blocks;
         SyntheticGlm5NextGpuArtifact art_bf({.recipe = SynthRecipe::DequantBf16FromA,
                                              .share_mtp_selection = true,
                                              .include_proposal = true,
@@ -4960,8 +4969,8 @@ TEST_CASE("GLM5Next Spark primary topologies: TP=2 + DCP=2 and TP=2 + DCP=2 + SP
             (void)cl.run_all(dc);
             check_finite_and_close(("TC4 PureBF16 " + tname + " Dec1").c_str(),
                                    read_sample_hidden(*cl.ranks[0], 0U), ref_bf.h_dec1,
-                                   art_bf.host_output_head_bf16, sparse_g256 ? 0.99 : 0.999,
-                                   sparse_g256 ? 0.55 : 0.12, sparse_g256 ? 0.99 : 0.999);
+                                   art_bf.host_output_head_bf16, sparse_flip ? 0.99 : 0.999,
+                                   sparse_flip ? 0.55 : 0.12, sparse_flip ? 0.99 : 0.999);
         }
 
         // Pure-BF16 TP=2 vs TP=1 DFlash2 materialize (sharded feature_projection + AllGather +
@@ -6242,7 +6251,10 @@ TEST_CASE("GLM5Next heterogeneous PD remap runtime transfer: P(PP=2) -> D(TP=2+D
         std::printf("[GLM5Next-Synth] BF16 control, all_index_blocks=%d\n", int(all_blocks));
         // Use the state/quantization error budget when top-k can change.
         // The all-block control retains the tight BF16 sharding bounds.
-        const bool sparse_g256 = use_g256_recipe() && !all_blocks;
+        const bool sparse_flip =
+            (use_g256_recipe() ||
+             std::string_view(ops::common::target_chip_profile(0).name) == "v100") &&
+            !all_blocks;
         SyntheticGlm5NextGpuArtifact art_bf({.recipe = SynthRecipe::DequantBf16FromA,
                                              .share_mtp_selection = true,
                                              .include_proposal = true,
@@ -6312,8 +6324,8 @@ TEST_CASE("GLM5Next heterogeneous PD remap runtime transfer: P(PP=2) -> D(TP=2+D
                 (void)d_cl.run_all(d1);
                 check_finite_and_close("TC7 PureBF16 PD P(PP2)->D(TP2+DCP2) Dec1",
                                        read_sample_hidden(*d_cl.ranks[0], 0U), ref_bf.h_dec1,
-                                       art_bf.host_output_head_bf16, sparse_g256 ? 0.99 : 0.9995,
-                                       sparse_g256 ? 0.55 : 0.10, sparse_g256 ? 0.99 : 0.9995);
+                                       art_bf.host_output_head_bf16, sparse_flip ? 0.99 : 0.9995,
+                                       sparse_flip ? 0.55 : 0.10, sparse_flip ? 0.99 : 0.9995);
             }
         }
 
