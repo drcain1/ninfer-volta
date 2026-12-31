@@ -58,6 +58,28 @@ __device__ __forceinline__ std::int64_t volta_qpn_q4_scale_index(int row, int g,
     return (static_cast<std::int64_t>(tile) * padded_groups + g) * 32 + lane;
 }
 
+// Physical offsets of Q8_G32_FP16 code byte and scale index for (row, col) in VoltaQpn layout.
+// Codes: [N/32][padded_groups][2 uint4 slices][lane 0..31][16 bytes].
+// Scales: [N/32][padded_groups][lane 0..31] uint16_t.
+__device__ __forceinline__ std::int64_t volta_qpn_q8_code_byte_offset(int row, int col,
+                                                                      int padded_groups) noexcept {
+    const int tile  = row >> 5;
+    const int lane  = volta_qpn_lane_from_row(row);
+    const int g     = col >> 5;
+    const int b_in  = col & 31;
+    const int slice = b_in >> 4;
+    const int off16 = b_in & 15;
+    return (((static_cast<std::int64_t>(tile) * padded_groups + g) * 2 + slice) * 32 + lane) * 16 +
+           off16;
+}
+
+__device__ __forceinline__ std::int64_t volta_qpn_q8_scale_index(int row, int g,
+                                                                 int padded_groups) noexcept {
+    const int tile = row >> 5;
+    const int lane = volta_qpn_lane_from_row(row);
+    return (static_cast<std::int64_t>(tile) * padded_groups + g) * 32 + lane;
+}
+
 #endif // defined(__CUDACC__)
 
 } // namespace ninfer::ops::v100

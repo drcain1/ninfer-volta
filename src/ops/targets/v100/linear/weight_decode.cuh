@@ -56,6 +56,13 @@ __device__ __forceinline__ float decode_weight_elem_f32(const WeightDevView& w, 
         const int pad_k  = w.padded_k > 0 ? w.padded_k : ((k + 31) & ~31);
         const int groups = pad_k >> 5;
         const int g      = col >> 5;
+        if (w.storage_tag == kV100VoltaQpnTag) {
+            const float sc = __half2float(
+                static_cast<const __half*>(w.scales)[volta_qpn_q8_scale_index(row, g, groups)]);
+            const auto q = static_cast<const std::int8_t*>(
+                w.qdata)[volta_qpn_q8_code_byte_offset(row, col, groups)];
+            return static_cast<float>(q) * sc;
+        }
         const std::int64_t gi = static_cast<std::int64_t>(row) * groups + g;
         const float sc = __half2float(static_cast<const __half*>(w.scales)[gi]);
         const auto q   = static_cast<const std::int8_t*>(w.qdata)[gi * 32 + (col & 31)];

@@ -95,6 +95,24 @@ bool eligible_q4_volta_qpn(const artifact::WeightPrepRequest& req) noexcept {
            g.scale_offset >= g.code_bytes && g.scale_offset + g.scale_bytes <= g.bytes;
 }
 
+bool eligible_q8_volta_qpn(const artifact::WeightPrepRequest& req) noexcept {
+    const auto& g = req.geometry;
+    if (req.usage != WeightUsage::LinearMatrix || g.shape.size() != 2U) { return false; }
+    if (g.format != QType::Q8_G32_FP16 || g.layout != QuantLayout::RowSplit) { return false; }
+    if (req.row_slice_alignment != 0U && (req.row_slice_alignment % 32U) != 0U) { return false; }
+    const std::uint64_t n     = g.shape[0];
+    const std::uint64_t k     = g.shape[1];
+    const std::uint64_t pad_k = g.padded_columns ? g.padded_columns : k;
+    if (n < 2048U || k < 2048U || (n % 32U) != 0U || (k % 64U) != 0U || (pad_k % 64U) != 0U) {
+        return false;
+    }
+    const std::uint64_t pg             = pad_k / 32U;
+    const std::uint64_t expected_code  = n * pg * 32U;
+    const std::uint64_t expected_scale = n * pg * 2U;
+    return g.code_bytes == expected_code && g.scale_bytes == expected_scale &&
+           g.scale_offset >= g.code_bytes && g.scale_offset + g.scale_bytes <= g.bytes;
+}
+
 struct V100WeightPreparer final : artifact::WeightStoragePreparer {
     artifact::WeightPrepPlan plan_device_weight(
         const artifact::WeightPrepRequest& req) const override {
@@ -127,11 +145,11 @@ struct V100WeightPreparer final : artifact::WeightStoragePreparer {
             return {g.bytes, g.alignment, scratch_b, meta};
         }
 
-        if (eligible_q4_volta_qpn(req)) {
+        if (eligible_q4_volta_qpn(req) || eligible_q8_volta_qpn(req)) {
             const std::uint64_t n           = g.shape[0];
             const std::uint64_t k           = g.shape[1];
             const std::uint64_t pad_k       = g.padded_columns ? g.padded_columns : k;
-            const std::uint64_t pg          = pad_k / 64U;
+            const std::uint64_t pg          = (g.format == QType::Q8_G32_FP16) ? (pad_k / 32U) : (pad_k / 64U);
             const std::uint64_t block_code  = 32U * pg * 32U;
             const std::uint64_t block_scale = 32U * pg * 2U;
             const std::uint64_t tiles       = n / 32U;
@@ -197,11 +215,11 @@ struct V100WeightPreparer final : artifact::WeightStoragePreparer {
             return;
         }
 
-        if (g.format == QType::Q4_G64_FP16) {
+        if (g.format == QType::Q4_G64_FP16 || g.format == QType::Q8_G32_FP16) {
             const std::uint64_t n           = g.shape[0];
             const std::uint64_t k           = g.shape[1];
             const std::uint64_t pad_k       = g.padded_columns ? g.padded_columns : k;
-            const std::uint64_t pg          = pad_k / 64U;
+            const std::uint64_t pg          = (g.format == QType::Q8_G32_FP16) ? (pad_k / 32U) : (pad_k / 64U);
             const std::uint64_t block_code  = 32U * pg * 32U;
             const std::uint64_t block_scale = 32U * pg * 2U;
             const std::uint64_t tiles       = n / 32U;

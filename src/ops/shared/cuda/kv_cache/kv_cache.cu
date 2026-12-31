@@ -522,6 +522,46 @@ __device__ __forceinline__ float dot_weight_row(const __nv_bfloat16* __restrict_
             }
         }
     } else if constexpr (QT == QType::Q8_G32_FP16) {
+#if defined(NINFER_TARGET_V100)
+        if (padded_h < 0) {
+            const int pg     = (-padded_h) >> 5;
+            const int tile   = row >> 5;
+            const int r32    = row & 31;
+            const int qlane  = ((r32 >> 3) << 2) | (r32 & 3) | ((r32 & 4) << 2);
+            const auto* c_t  = reinterpret_cast<const uint4*>(qdata) +
+                               static_cast<std::int64_t>(tile) * pg * 64 + qlane;
+            const auto* s_t  = static_cast<const __half*>(scales) +
+                               static_cast<std::int64_t>(tile) * pg * 32 + qlane;
+            const int groups = h >> 5;
+            for (int g = lane; g < groups; g += 32) {
+                const float sc = __half2float(s_t[static_cast<std::int64_t>(g) * 32]);
+                const uint4 c0 = c_t[static_cast<std::int64_t>(g) * 64];
+                const uint4 c1 = c_t[static_cast<std::int64_t>(g) * 64 + 32];
+                const unsigned ws[8]{c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w};
+                const auto* xp = reinterpret_cast<const uint4*>(x_col + g * 32);
+                float g_acc    = 0.0F;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 xv = xp[j];
+                    const unsigned w0 = ws[2 * j], w1 = ws[2 * j + 1];
+                    const float2 f0 = common::bf16x2_bits_to_float2(xv.x);
+                    const float2 f1 = common::bf16x2_bits_to_float2(xv.y);
+                    const float2 f2 = common::bf16x2_bits_to_float2(xv.z);
+                    const float2 f3 = common::bf16x2_bits_to_float2(xv.w);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>(w0 & 0xFFU)), f0.x, g_acc);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>((w0 >> 8) & 0xFFU)), f0.y, g_acc);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>((w0 >> 16) & 0xFFU)), f1.x, g_acc);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>((w0 >> 24) & 0xFFU)), f1.y, g_acc);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>(w1 & 0xFFU)), f2.x, g_acc);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>((w1 >> 8) & 0xFFU)), f2.y, g_acc);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>((w1 >> 16) & 0xFFU)), f3.x, g_acc);
+                    g_acc = fmaf(static_cast<float>(static_cast<std::int8_t>((w1 >> 24) & 0xFFU)), f3.y, g_acc);
+                }
+                acc = fmaf(g_acc, sc, acc);
+            }
+            return common::warp_reduce_sum(acc);
+        }
+#endif
         const auto* q_row = static_cast<const std::int8_t*>(qdata) + static_cast<std::int64_t>(row) * padded_h;
         const auto* s_row = static_cast<const __half*>(scales) + static_cast<std::int64_t>(row) * (padded_h >> 5);
         if ((h & 7) == 0 && (padded_h & 7) == 0) {
@@ -1705,12 +1745,8 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
     const std::size_t one_layer_k_bytes = common::align_up<256>(static_cast<std::size_t>(total_tasks) * static_cast<std::size_t>(kv_rows) * sizeof(float));
     const std::size_t avail_ws = workspace.remaining_bytes();
     const bool fast_geom_ok =
-#if defined(NINFER_TARGET_V100)
-        (total_tasks <= 4 && (spec.hidden_size & 15) == 0) &&
-#else
         ((total_tasks <= 4 && (spec.hidden_size & 15) == 0) ||
          (total_tasks > 4 && (spec.hidden_size & 63) == 0)) &&
-#endif
         (spec.head_dim <= 256) && (avail_ws >= one_layer_k_bytes);
 
     std::size_t idx = 0;
@@ -1724,8 +1760,10 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                                                                 : spec.hidden_size;
         const bool ly0_qpn =
 #if defined(NINFER_TARGET_V100)
-            (ly0.key_weight.prepared.storage_tag != 0U ||
-             ly0.value_weight.prepared.storage_tag != 0U);
+            ((ly0.key_weight.prepared.storage_tag != 0U &&
+              (qt != QType::Q8_G32_FP16 || ly0.key_weight.prepared.storage_tag != 0x56313030U)) ||
+             (ly0.value_weight.prepared.storage_tag != 0U &&
+              (qt != QType::Q8_G32_FP16 || ly0.value_weight.prepared.storage_tag != 0x56313030U)));
 #else
             false;
 #endif
@@ -1746,10 +1784,20 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                 const int wv_ph = ly.value_weight.padded_shape[1] > 0
                                       ? ly.value_weight.padded_shape[1]
                                       : spec.hidden_size;
+                const bool bad_tag =
+#if defined(NINFER_TARGET_V100)
+                    ((ly.key_weight.prepared.storage_tag != 0U &&
+                      (qt != QType::Q8_G32_FP16 ||
+                       ly.key_weight.prepared.storage_tag != 0x56313030U)) ||
+                     (ly.value_weight.prepared.storage_tag != 0U &&
+                      (qt != QType::Q8_G32_FP16 ||
+                       ly.value_weight.prepared.storage_tag != 0x56313030U)));
+#else
+                    (ly.key_weight.prepared.storage_tag != 0U ||
+                     ly.value_weight.prepared.storage_tag != 0U);
+#endif
                 if (ly.key_weight.qtype != qt ||
-                    (ly.key_norm_weight.dtype == DType::FP32) != fp32_nw ||
-                    ly.key_weight.prepared.storage_tag != 0U ||
-                    ly.value_weight.prepared.storage_tag != 0U ||
+                    (ly.key_norm_weight.dtype == DType::FP32) != fp32_nw || bad_tag ||
                     (wk_ph & 15) != 0 || (wv_ph & 15) != 0) {
                     break;
                 }
@@ -1769,6 +1817,8 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                                           ly.v_field.layer_stride_bytes;
                 dst.wk_ph           = wk_ph;
                 dst.wv_ph           = wv_ph;
+                dst.wk_qpn          = (ly.key_weight.prepared.storage_tag == 0x56313030U) ? 1u : 0u;
+                dst.wv_qpn          = (ly.value_weight.prepared.storage_tag == 0x56313030U) ? 1u : 0u;
                 dst.capacity        = ly.capacity;
                 dst.padded_capacity = ly.padded_capacity;
                 ++idx;
@@ -1810,21 +1860,18 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
 
         // Zero-workspace or odd-geometry fallback: existing self-contained SMEM kernels.
         const auto& ly          = layers[idx++];
+        const int raw_wk_ph =
+            ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1] : spec.hidden_size;
+        const int raw_wv_ph =
+            ly.value_weight.padded_shape[1] > 0 ? ly.value_weight.padded_shape[1] : spec.hidden_size;
         const int wk_ph =
 #if defined(NINFER_TARGET_V100)
-            (ly.key_weight.prepared.storage_tag == 0x56313030U)
-                ? -1
-                : (ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1]
-                                                     : spec.hidden_size);
+            (ly.key_weight.prepared.storage_tag == 0x56313030U) ? -raw_wk_ph : raw_wk_ph;
         const int wv_ph =
-            (ly.value_weight.prepared.storage_tag == 0x56313030U)
-                ? -1
-                : (ly.value_weight.padded_shape[1] > 0 ? ly.value_weight.padded_shape[1]
-                                                       : spec.hidden_size);
+            (ly.value_weight.prepared.storage_tag == 0x56313030U) ? -raw_wv_ph : raw_wv_ph;
 #else
-            ly.key_weight.padded_shape[1] > 0 ? ly.key_weight.padded_shape[1] : spec.hidden_size;
-        const int wv_ph =
-            ly.value_weight.padded_shape[1] > 0 ? ly.value_weight.padded_shape[1] : spec.hidden_size;
+            raw_wk_ph;
+        const int wv_ph = raw_wv_ph;
 #endif
         const std::size_t k_off = ly.k_field.offset_bytes +
                                   static_cast<std::size_t>(ly.layer_idx) *

@@ -121,12 +121,12 @@ __global__ __launch_bounds__(256) void router_token_tile_kernel(
     if (row >= ctrl_rows || t_cnt <= 0) { return; }
 
     const __nv_bfloat16* wrow = control + static_cast<std::int64_t>(row) * hidden;
-    bool live[MaxT];
+    unsigned live_mask        = 0U;
     float acc[MaxT];
 #pragma unroll
     for (int t = 0; t < MaxT; ++t) {
-        live[t] = (t < t_cnt) && mask.is_valid(t0 + t, tokens);
-        acc[t]  = 0.0F;
+        if (t < t_cnt && mask.is_valid(t0 + t, tokens)) { live_mask |= (1U << t); }
+        acc[t] = 0.0F;
     }
 
     for (int k = static_cast<int>(threadIdx.x) * 8; k < hidden; k += 256 * 8) {
@@ -137,7 +137,7 @@ __global__ __launch_bounds__(256) void router_token_tile_kernel(
         const float2 w3 = common::bf16x2_bits_to_float2(wv.w);
 #pragma unroll
         for (int t = 0; t < MaxT; ++t) {
-            if (live[t]) {
+            if (live_mask & (1U << t)) {
                 const uint4 xv = common::load_vec<uint4>(
                     x + static_cast<std::int64_t>(t0 + t) * hidden + k);
                 const float2 x0 = common::bf16x2_bits_to_float2(xv.x);

@@ -40,6 +40,8 @@ struct KvMatLayerDev {
     std::size_t v_off;
     int wk_ph;
     int wv_ph;
+    std::uint8_t wk_qpn;
+    std::uint8_t wv_qpn;
     std::uint32_t capacity;
     std::uint32_t padded_capacity;
 };
@@ -320,16 +322,39 @@ __launch_bounds__(128) __global__ void context_kv_gemv_kernel(
 #pragma unroll
             for (int t = 0; t < MT; ++t) { acc[t] *= rsc; }
         } else if constexpr (QT == QType::Q8_G32_FP16) {
+            const int pg     = w_ph >> 5;
+            const int vecs16 = h_dim >> 4;
+            const int stride = 32 * kWarpsPerRow;
+#if defined(NINFER_TARGET_V100)
+            const bool is_qpn = (is_v ? ly.wv_qpn : ly.wk_qpn) != 0u;
+            const int r32     = row & 31;
+            const int qlane   = ((r32 >> 3) << 2) | (r32 & 3) | ((r32 & 4) << 2);
+            const auto* qpn_c =
+                reinterpret_cast<const uint4*>(w_qdata) +
+                static_cast<std::int64_t>(row >> 5) * pg * 64 + qlane;
+            const auto* qpn_s =
+                static_cast<const __half*>(w_scales) +
+                static_cast<std::int64_t>(row >> 5) * pg * 32 + qlane;
+#endif
             const auto* w_row =
                 reinterpret_cast<const uint4*>(static_cast<const std::int8_t*>(w_qdata) +
                                                static_cast<std::int64_t>(row) * w_ph);
             const auto* s_row =
-                static_cast<const __half*>(w_scales) + static_cast<std::int64_t>(row) * (w_ph >> 5);
-            const int vecs16 = h_dim >> 4;
-            const int stride = 32 * kWarpsPerRow;
+                static_cast<const __half*>(w_scales) + static_cast<std::int64_t>(row) * pg;
             for (int v = k_split * 32 + lane; v < vecs16; v += stride) {
-                const uint4 wv     = common::streaming_load(&w_row[v]);
-                const float sc     = __half2float(common::load_ldg<__half>(&s_row[v >> 1]));
+                const int g = v >> 1;
+#if defined(NINFER_TARGET_V100)
+                const uint4 wv =
+                    is_qpn ? common::streaming_load(qpn_c + static_cast<std::int64_t>(g) * 64 +
+                                                    (v & 1) * 32)
+                           : common::streaming_load(&w_row[v]);
+                const float sc =
+                    is_qpn ? __half2float(common::load_ldg<__half>(qpn_s + static_cast<std::int64_t>(g) * 32))
+                           : __half2float(common::load_ldg<__half>(&s_row[g]));
+#else
+                const uint4 wv = common::streaming_load(&w_row[v]);
+                const float sc = __half2float(common::load_ldg<__half>(&s_row[g]));
+#endif
                 const unsigned* wb = reinterpret_cast<const unsigned*>(&wv);
                 float qf[16];
 #pragma unroll
@@ -1478,6 +1503,372 @@ __launch_bounds__(256) __global__ void context_kv_post_kernel(
     }
 }
 
+#if defined(NINFER_TARGET_V100)
+__device__ __forceinline__ void kvmat_v100_mma(float (&c)[8], unsigned a0, unsigned a1,
+                                               unsigned b0, unsigned b1) noexcept {
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]),
+                   "+f"(c[4]), "+f"(c[5]), "+f"(c[6]), "+f"(c[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+__device__ __forceinline__ void kvmat_v100_fp8_quad_scaled(unsigned word, half2& lo,
+                                                           half2& hi) noexcept {
+    const unsigned p0 = __byte_perm(word, word, 0x0110);
+    const unsigned p1 = __byte_perm(word, word, 0x2332);
+    const unsigned v0 = ((p0 << 8) & 0x80008000u) | ((p0 << 7) & 0x3f803f80u);
+    const unsigned v1 = ((p1 << 8) & 0x80008000u) | ((p1 << 7) & 0x3f803f80u);
+    lo                = *reinterpret_cast<const half2*>(&v0);
+    hi                = *reinterpret_cast<const half2*>(&v1);
+}
+
+template <QType QT>
+__device__ __forceinline__ float kvmat_v100_exact_dot(const __nv_bfloat16* x_col,
+                                                      const void* w_qdata, const void* w_scales,
+                                                      int row, int h_dim, int w_ph,
+                                                      bool w_qpn) noexcept {
+    float acc = 0.0F;
+    if constexpr (QT == QType::BF16) {
+        const auto* wr =
+            static_cast<const __nv_bfloat16*>(w_qdata) + static_cast<std::int64_t>(row) * h_dim;
+        for (int k = 0; k < h_dim; ++k) {
+            acc = fmaf(__bfloat162float(wr[k]), __bfloat162float(x_col[k]), acc);
+        }
+    } else if constexpr (QT == QType::Q8_G32_FP16) {
+        const int sg = w_ph >> 5;
+        if (w_qpn) {
+            const int tile  = row >> 5;
+            const int r32   = row & 31;
+            const int qlane = ((r32 >> 3) << 2) | (r32 & 3) | ((r32 & 4) << 2);
+            const auto* cr  = static_cast<const std::int8_t*>(w_qdata);
+            const auto* sr  = static_cast<const __half*>(w_scales);
+            for (int k = 0; k < h_dim; ++k) {
+                const int g     = k >> 5;
+                const int bi    = k & 31;
+                const std::int64_t coff =
+                    (((static_cast<std::int64_t>(tile) * sg + g) * 2 + (bi >> 4)) * 32 + qlane) *
+                        16 +
+                    (bi & 15);
+                const std::int64_t soff = (static_cast<std::int64_t>(tile) * sg + g) * 32 + qlane;
+                acc = fmaf(static_cast<float>(cr[coff]) * __half2float(sr[soff]),
+                           __bfloat162float(x_col[k]), acc);
+            }
+        } else {
+            const auto* cr = static_cast<const std::int8_t*>(w_qdata) + static_cast<std::int64_t>(row) * w_ph;
+            const auto* sr = static_cast<const __half*>(w_scales) + static_cast<std::int64_t>(row) * sg;
+            for (int k = 0; k < h_dim; ++k) {
+                acc = fmaf(static_cast<float>(cr[k]) * __half2float(sr[k >> 5]),
+                           __bfloat162float(x_col[k]), acc);
+            }
+        }
+    } else {
+        const auto* cr =
+            static_cast<const std::uint8_t*>(w_qdata) + static_cast<std::int64_t>(row) * h_dim;
+        const float sc = __bfloat162float(static_cast<const __nv_bfloat16*>(w_scales)[row]);
+        for (int k = 0; k < h_dim; ++k) {
+            acc = fmaf(common::decode_e4m3(cr[k]), __bfloat162float(x_col[k]), acc);
+        }
+        acc *= sc;
+    }
+    return acc;
+}
+
+// Batched multi-layer Volta HMMA.884 context KV projection (T >= 5, (h_dim & 63) == 0).
+// Grid: (div_up(kv_rows, 32), div_up(total_tasks, Tiles*8), 2 * num_layers), Block: 128.
+template <QType QT, int Tiles>
+__global__ __launch_bounds__(128, Tiles == 1 ? 6 : 4) void context_kv_v100_hmma_kernel(
+    const __nv_bfloat16* __restrict__ ctx, const std::int32_t* __restrict__ positions,
+    const std::int32_t* __restrict__ cu_seqlens, const std::int32_t* __restrict__ counts,
+    KvMatBatchDev batch, float* __restrict__ scratch, int num_seqs, int width, int max_count,
+    int total_tasks, bool is_ragged, int h_dim, int head_dim, int kv_rows, bool store_v_as_f16) {
+    constexpr int kSplitK = 4;
+    constexpr int kMaxT   = Tiles * 8;
+
+    __shared__ float cs[kSplitK][kMaxT][33];
+    __shared__ int s_tok[kMaxT];
+    __shared__ int s_pos[kMaxT];
+    __shared__ std::uint64_t s_rec[kMaxT];
+    __shared__ unsigned s_xmax[kSplitK][kMaxT];
+    __shared__ std::uint8_t s_xfb[kMaxT];
+    __shared__ std::uint8_t s_wfb[32];
+
+    const int tid       = static_cast<int>(threadIdx.x);
+    const int warp      = tid >> 5;
+    const int lane      = tid & 31;
+    const int qp        = (lane >> 2) & 3;
+    const int r         = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int job       = static_cast<int>(blockIdx.z);
+    const int ly_idx    = job >> 1;
+    const bool is_v     = (job & 1) != 0;
+    const auto ly       = batch.layers[ly_idx];
+    const int row_begin = static_cast<int>(blockIdx.x) * 32;
+    const int tok_begin = static_cast<int>(blockIdx.y) * kMaxT;
+    const int live_toks = min(kMaxT, total_tasks - tok_begin);
+    if (row_begin >= kv_rows || live_toks <= 0) { return; }
+
+    if (tid < kMaxT) {
+        if (tid < live_toks) {
+            kvmat_resolve_task(tok_begin + tid, total_tasks, num_seqs, width, max_count, is_ragged,
+                               positions, cu_seqlens, counts, ly.dst_offs, s_tok[tid], s_pos[tid],
+                               s_rec[tid]);
+        } else {
+            s_tok[tid] = -1;
+            s_pos[tid] = -1;
+            s_rec[tid] = context::kInvalidByteOffset;
+        }
+        s_xfb[tid] = 0u;
+    }
+    if (tid < 32) { s_wfb[tid] = 0u; }
+    __syncthreads();
+
+    const int k8 = h_dim >> 3;
+    for (int t = 0; t < live_toks; ++t) {
+        unsigned mx  = 0u;
+        const int tk = s_tok[t];
+        if (tk >= 0) {
+            const auto* xt_u4 =
+                reinterpret_cast<const uint4*>(ctx + static_cast<std::int64_t>(tk) * h_dim);
+            for (int idx = tid; idx < k8; idx += 128) {
+                const uint4 raw = __ldg(xt_u4 + idx);
+                const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    mx = max(mx, max(ws[j] & 0x7fffu, (ws[j] >> 16) & 0x7fffu));
+                }
+            }
+        }
+#pragma unroll
+        for (int d = 16; d > 0; d >>= 1) { mx = max(mx, __shfl_down_sync(0xffffffffu, mx, d)); }
+        if (lane == 0) { s_xmax[warp][t] = mx; }
+    }
+    __syncthreads();
+    if (tid < live_toks) {
+        const unsigned mx = max(max(s_xmax[0][tid], s_xmax[1][tid]),
+                                max(s_xmax[2][tid], s_xmax[3][tid]));
+        s_xfb[tid] = ((mx >= 0x4700u) || (mx != 0u && mx < 0x3d80u)) ? 1u : 0u;
+    }
+    __syncthreads();
+
+    const void* w_qdata  = is_v ? ly.wv_qdata : ly.wk_qdata;
+    const void* w_scales = is_v ? ly.wv_scales : ly.wk_scales;
+    const int w_ph       = is_v ? ly.wv_ph : ly.wk_ph;
+    const bool w_qpn     = (is_v ? ly.wv_qpn : ly.wk_qpn) != 0u;
+    const int col_local  = qp * 8 + r;
+    const int col        = row_begin + col_local;
+    const bool good_row  = (col < kv_rows);
+
+    float c[Tiles][8]{};
+    unsigned row_fb_flag = 0u;
+
+    auto load_x_u4 = [&](int tok_idx, int k_off) -> uint4 {
+        if (tok_idx < 0) { return make_uint4(0u, 0u, 0u, 0u); }
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
+            ctx + static_cast<std::int64_t>(tok_idx) * h_dim + k_off));
+        const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
+        __align__(16) half2 h[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 fv = common::bf16x2_bits_to_float2(ws[j]);
+            h[j]            = __floats2half2_rn(fv.x, fv.y);
+        }
+        return *reinterpret_cast<const uint4*>(h);
+    };
+
+    if constexpr (QT == QType::Q8_G32_FP16) {
+        const int stride_g = w_ph >> 5;
+        const int k_groups = h_dim >> 5;
+        const int base_g   = k_groups >> 2;
+        const int rem_g    = k_groups & 3;
+        const int g0       = warp * base_g + (warp < rem_g ? warp : rem_g);
+        const int gend     = g0 + base_g + (warp < rem_g ? 1 : 0);
+        const half2 hbias  = __half2half2(__ushort_as_half(0x6480)); // 1152.0f
+        const int base_l   = lane & 0x0e;
+        const auto* c_row =
+            static_cast<const std::uint8_t*>(w_qdata) + static_cast<std::int64_t>(good_row ? col : 0) * w_ph;
+        const auto* s_row =
+            static_cast<const std::uint16_t*>(w_scales) +
+            static_cast<std::int64_t>(good_row ? col : 0) * stride_g;
+        const auto* c_pre = reinterpret_cast<const uint4*>(w_qdata) +
+                            static_cast<std::int64_t>(blockIdx.x) * stride_g * 64 + lane;
+        const auto* s_pre = static_cast<const std::uint16_t*>(w_scales) +
+                            static_cast<std::int64_t>(blockIdx.x) * stride_g * 32 + lane;
+
+        for (int g = g0; g < gend; ++g) {
+            uint4 cw0{}, cw1{};
+            std::uint16_t sc0 = 0u;
+            if (good_row) {
+                if (w_qpn) {
+                    cw0 = __ldcs(c_pre + static_cast<std::int64_t>(g) * 64);
+                    cw1 = __ldcs(c_pre + static_cast<std::int64_t>(g) * 64 + 32);
+                    sc0 = __ldcs(s_pre + static_cast<std::int64_t>(g) * 32);
+                } else {
+                    const auto* cp_g = reinterpret_cast<const uint4*>(c_row + g * 32);
+                    cw0              = __ldcs(cp_g);
+                    cw1              = __ldcs(cp_g + 1);
+                    sc0              = __ldg(&s_row[g]);
+                }
+            }
+            float gc[Tiles][8]{};
+            const unsigned words[8]{cw0.x, cw0.y, cw0.z, cw0.w, cw1.x, cw1.y, cw1.z, cw1.w};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const unsigned w0 = words[2 * u] ^ 0x80808080u;
+                const unsigned w1 = words[2 * u + 1] ^ 0x80808080u;
+                half2 bh[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned src  = (j < 2) ? w0 : w1;
+                    const int shift     = (j & 1) * 16;
+                    const unsigned bits = (((src >> shift) & 0xffu) |
+                                           (((src >> shift) & 0xff00u) << 8)) |
+                                          0x64006400u;
+                    bh[j] = __hsub2(*reinterpret_cast<const half2*>(&bits), hbias);
+                }
+                const auto* bv  = reinterpret_cast<const unsigned*>(bh);
+                const int kbase = g * 32 + u * 8;
+#pragma unroll
+                for (int tile = 0; tile < Tiles; ++tile) {
+                    const uint4 a_u4 = load_x_u4(s_tok[tile * 8 + r], kbase);
+                    const auto* av   = reinterpret_cast<const unsigned*>(&a_u4);
+                    kvmat_v100_mma(gc[tile], av[0], av[1], bv[0], bv[1]);
+                    kvmat_v100_mma(gc[tile], av[2], av[3], bv[2], bv[3]);
+                }
+            }
+            const float sc_f = __half2float(__ushort_as_half(sc0));
+            const float s0   = __shfl_sync(0xffffffffu, sc_f, base_l);
+            const float s1   = __shfl_sync(0xffffffffu, sc_f, base_l | 1);
+            const float s4   = __shfl_sync(0xffffffffu, sc_f, base_l | 16);
+            const float s5   = __shfl_sync(0xffffffffu, sc_f, base_l | 17);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                c[tile][0] = fmaf(gc[tile][0], s0, c[tile][0]);
+                c[tile][1] = fmaf(gc[tile][1], s1, c[tile][1]);
+                c[tile][2] = fmaf(gc[tile][2], s0, c[tile][2]);
+                c[tile][3] = fmaf(gc[tile][3], s1, c[tile][3]);
+                c[tile][4] = fmaf(gc[tile][4], s4, c[tile][4]);
+                c[tile][5] = fmaf(gc[tile][5], s5, c[tile][5]);
+                c[tile][6] = fmaf(gc[tile][6], s4, c[tile][6]);
+                c[tile][7] = fmaf(gc[tile][7], s5, c[tile][7]);
+            }
+        }
+    } else if constexpr (QT == QType::FP8_E4M3FN_ROW_BF16) {
+        const int groups = h_dim >> 4;
+        const int base_g = groups >> 2;
+        const int rem_g  = groups & 3;
+        const int g0     = warp * base_g + (warp < rem_g ? warp : rem_g);
+        const int gend   = g0 + base_g + (warp < rem_g ? 1 : 0);
+        const auto* c_row =
+            reinterpret_cast<const uint4*>(static_cast<const std::uint8_t*>(w_qdata) +
+                                           static_cast<std::int64_t>(good_row ? col : 0) * h_dim);
+        for (int g = g0; g < gend; ++g) {
+            const uint4 cw = good_row ? __ldcs(c_row + g) : make_uint4(0u, 0u, 0u, 0u);
+            half2 b[8];
+            kvmat_v100_fp8_quad_scaled(cw.x, b[0], b[1]);
+            kvmat_v100_fp8_quad_scaled(cw.y, b[2], b[3]);
+            kvmat_v100_fp8_quad_scaled(cw.z, b[4], b[5]);
+            kvmat_v100_fp8_quad_scaled(cw.w, b[6], b[7]);
+            row_fb_flag |= (((cw.x & 0x7f7f7f7fu) + 0x01010101u) |
+                            ((cw.y & 0x7f7f7f7fu) + 0x01010101u) |
+                            ((cw.z & 0x7f7f7f7fu) + 0x01010101u) |
+                            ((cw.w & 0x7f7f7f7fu) + 0x01010101u)) &
+                           0x80808080u;
+            const auto* bv = reinterpret_cast<const unsigned*>(b);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                const int tk   = s_tok[tile * 8 + r];
+                const uint4 a0 = load_x_u4(tk, g * 16);
+                const uint4 a1 = load_x_u4(tk, g * 16 + 8);
+                kvmat_v100_mma(c[tile], a0.x, a0.y, bv[0], bv[1]);
+                kvmat_v100_mma(c[tile], a0.z, a0.w, bv[2], bv[3]);
+                kvmat_v100_mma(c[tile], a1.x, a1.y, bv[4], bv[5]);
+                kvmat_v100_mma(c[tile], a1.z, a1.w, bv[6], bv[7]);
+            }
+        }
+    } else {
+        const int groups = h_dim >> 3;
+        const int base_g = groups >> 2;
+        const int rem_g  = groups & 3;
+        const int g0     = warp * base_g + (warp < rem_g ? warp : rem_g);
+        const int gend   = g0 + base_g + (warp < rem_g ? 1 : 0);
+        const auto* w_row =
+            reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(w_qdata) +
+                                           static_cast<std::int64_t>(good_row ? col : 0) * h_dim);
+        unsigned wmax = 0u;
+        for (int g = g0; g < gend; ++g) {
+            uint4 bw{};
+            if (good_row) {
+                const uint4 raw = __ldcs(w_row + g);
+                const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
+                __align__(16) half2 h[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    wmax            = max(wmax, max(ws[j] & 0x7fffu, (ws[j] >> 16) & 0x7fffu));
+                    const float2 fv = common::bf16x2_bits_to_float2(ws[j]);
+                    h[j]            = __floats2half2_rn(fv.x, fv.y);
+                }
+                bw = *reinterpret_cast<const uint4*>(h);
+            }
+            const auto* bv = reinterpret_cast<const unsigned*>(&bw);
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile) {
+                const uint4 a_u4 = load_x_u4(s_tok[tile * 8 + r], g * 8);
+                const auto* av   = reinterpret_cast<const unsigned*>(&a_u4);
+                kvmat_v100_mma(c[tile], av[0], av[1], bv[0], bv[1]);
+                kvmat_v100_mma(c[tile], av[2], av[3], bv[2], bv[3]);
+            }
+        }
+        if ((wmax >= 0x4700u) || (wmax != 0u && wmax < 0x3d80u)) { row_fb_flag = 1u; }
+    }
+
+    if (row_fb_flag != 0u && good_row) { s_wfb[col_local] = 1u; }
+
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int tok = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+            const int cl  = (i & 1) | (lane & 2) | ((i >> 2) << 2);
+            cs[warp][tile * 8 + tok][qp * 8 + cl] = c[tile][i];
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) { ninfer::pdl::trigger_dependents(); }
+
+    const int out_row = row_begin + lane;
+    if (out_row >= kv_rows) { return; }
+    const float fp8_sc =
+        (QT == QType::FP8_E4M3FN_ROW_BF16)
+            ? (__bfloat162float(static_cast<const __nv_bfloat16*>(w_scales)[out_row]) * 256.0F)
+            : 1.0F;
+    const std::size_t scratch_layer_base =
+        static_cast<std::size_t>(ly_idx) * static_cast<std::size_t>(total_tasks) *
+        static_cast<std::size_t>(kv_rows);
+
+    for (int t = warp; t < live_toks; t += kSplitK) {
+        const int tk = s_tok[t];
+        if (tk < 0) { continue; }
+        float val;
+        if (__builtin_expect((s_xfb[t] | s_wfb[lane]) != 0u, false)) {
+            val = kvmat_v100_exact_dot<QT>(ctx + static_cast<std::int64_t>(tk) * h_dim, w_qdata,
+                                           w_scales, out_row, h_dim, w_ph, w_qpn);
+        } else {
+            val = (cs[0][t][lane] + cs[1][t][lane] + cs[2][t][lane] + cs[3][t][lane]) * fp8_sc;
+        }
+        if (is_v) {
+            const int head = out_row / head_dim;
+            kvmat_store_v_scalar(ly, s_rec[t], s_pos[t], head, out_row - head * head_dim, head_dim,
+                                 store_v_as_f16, val);
+        } else {
+            scratch[scratch_layer_base +
+                    static_cast<std::size_t>(tok_begin + t) * static_cast<std::size_t>(kv_rows) +
+                    static_cast<std::size_t>(out_row)] = val;
+        }
+    }
+}
+#endif // defined(NINFER_TARGET_V100)
+
 // ============================================================================
 // Physics-driven multi-layer fast launcher
 // ============================================================================
@@ -1549,7 +1940,24 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
     (void)scratch_bytes;
     (void)contiguous;
     (void)dev;
-    throw std::logic_error("context_kv_materialize: launch_fast_batch called with T > 4 on V100");
+    (void)sm_count;
+    (void)total_rows;
+    const unsigned gx = static_cast<unsigned>(common::div_up(kv_rows, 32));
+    if (total_tasks <= 8) {
+        const dim3 g(gx, 1u, static_cast<unsigned>(2 * num_layers));
+        context_kv_v100_hmma_kernel<QT, 1><<<g, 128, 0, stream>>>(
+            ctx_ptr, positions_ptr, cu_seqlens_ptr, counts_ptr, batch, scratch, num_seqs, width,
+            max_count, total_tasks, is_ragged, h_dim, head_dim, kv_rows, store_v_as_f16);
+    } else {
+        const dim3 g(gx, static_cast<unsigned>(common::div_up(total_tasks, 16)),
+                     static_cast<unsigned>(2 * num_layers));
+        context_kv_v100_hmma_kernel<QT, 2><<<g, 128, 0, stream>>>(
+            ctx_ptr, positions_ptr, cu_seqlens_ptr, counts_ptr, batch, scratch, num_seqs, width,
+            max_count, total_tasks, is_ragged, h_dim, head_dim, kv_rows, store_v_as_f16);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    launch_post(1);
+    return;
 #else
     const bool short_panels =
         sm_count <= 64 && total_tasks <= 128 && (h_dim & 255) == 0 && kv_rows >= 256;

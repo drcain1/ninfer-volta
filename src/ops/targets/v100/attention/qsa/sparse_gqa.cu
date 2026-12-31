@@ -1046,121 +1046,102 @@ __launch_bounds__(128, 2) __global__
     }
 }
 
-// Merge kernel for QSA Decode Split-K AND zeroing inert/empty queries!
-__launch_bounds__(256) __global__
+// Merge kernel for QSA Decode Split-K AND zeroing inert/empty queries (1 warp per (q, q_head)).
+__launch_bounds__(32) __global__
     void qsa_decode_merge_kernel(const __grid_constant__ QsaSparseGqaLaunchArgs a, int Q) {
     const int q       = static_cast<int>(blockIdx.x);
+    const int qh      = static_cast<int>(blockIdx.y);
     const int q_heads = a.geom.query_heads;
-    const int tid     = static_cast<int>(threadIdx.x);
-    const int warp    = tid >> 5;
-    const int lane    = tid & 31;
-    if (q >= Q) { return; }
+    const int lane    = static_cast<int>(threadIdx.x);
+    if (q >= Q || qh >= q_heads) { return; }
 
-    __shared__ int s_info[2]; // {num_splits, partial_base}
+    int num_splits   = 0;
+    int partial_base = 0;
     if (Q == 1) {
-        if (tid == 0) {
+        if (lane == 0) {
             const int wb = qsa_query_work_blocks(a, 0);
-            if (wb <= 0) {
-                s_info[0] = 0;
-                s_info[1] = 0;
-            } else {
-                s_info[0] = qsa_q1_num_splits(wb, a.pool_splits);
-                s_info[1] = 0;
-            }
+            num_splits   = (wb <= 0) ? 0 : qsa_q1_num_splits(wb, a.pool_splits);
         }
+        num_splits = __shfl_sync(0xffffffffU, num_splits, 0);
     } else if (Q <= common::kQsaWarpPoolLimit) {
-        if (warp == 0) {
-            const auto cfg  = qsa_v100_pool_cfg(a.pool_splits);
-            const auto pool = compute_warp_split_pool(cfg, Q, [&](int qi) {
-                return qsa_query_work_blocks(a, qi);
-            });
-            const auto r = pool.row(q);
-            if (lane == 0) {
-                s_info[0] = r.count;
-                s_info[1] = r.offset;
-            }
-        }
+        const auto cfg  = qsa_v100_pool_cfg(a.pool_splits);
+        const auto pool = compute_warp_split_pool(cfg, Q, [&](int qi) {
+            return qsa_query_work_blocks(a, qi);
+        });
+        const auto r = pool.row(q);
+        num_splits   = r.count;
+        partial_base = r.offset;
     } else {
-        if (tid == 0) {
+        if (lane == 0) {
             const auto r = a.rows[q];
-            s_info[0]    = r.count;
-            s_info[1]    = r.offset;
+            num_splits   = r.count;
+            partial_base = r.offset;
         }
+        num_splits   = __shfl_sync(0xffffffffU, num_splits, 0);
+        partial_base = __shfl_sync(0xffffffffU, partial_base, 0);
     }
-    __syncthreads();
-    const int num_splits   = s_info[0];
-    const int partial_base = s_info[1];
 
     if (num_splits == 0) {
-        // Inert or empty domain: write exact BF16 0 across all q_heads!
-        for (int qh = warp; qh < q_heads; qh += 8) {
-            const std::int64_t roff = static_cast<std::int64_t>(q) * q_heads + qh;
-            common::store_vec(static_cast<__nv_bfloat16*>(a.out) + roff * 256 + lane * 8,
-                              make_uint4(0U, 0U, 0U, 0U));
-        }
+        const std::int64_t roff = static_cast<std::int64_t>(q) * q_heads + qh;
+        common::store_vec(static_cast<__nv_bfloat16*>(a.out) + roff * 256 + lane * 8,
+                          make_uint4(0U, 0U, 0U, 0U));
         return;
     }
     if (num_splits <= 1) { return; }
 
     ninfer::pdl::wait_for_dependencies();
 
-    for (int qh = warp; qh < q_heads; qh += 8) {
-        float ms = -CUDART_INF_F;
-        float ls = 0.0F;
-        if (lane < num_splits) {
-            const std::int64_t prow =
-                static_cast<std::int64_t>(partial_base + lane) * q_heads + qh;
-            ms = a.ws_ml[prow * 2];
-            ls = a.ws_ml[prow * 2 + 1];
-        }
-        const float mg = common::warp_max<32>(ms);
-        const float w  = (lane < num_splits && ls > 0.0F && isfinite(ms))
-                             ? common::exp2_approx(ms - mg)
-                             : 0.0F;
-        const float lg    = common::warp_sum<32>(ls * w);
-        const float inv_l = lg > 0.0F ? __frcp_rn(lg) : 0.0F;
-
-        float vals[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
-        for (int s = 0; s < num_splits; ++s) {
-            const float ws = __shfl_sync(0xffffffffU, w, s);
-            if (ws != 0.0F) {
-                const std::int64_t prow =
-                    static_cast<std::int64_t>(partial_base + s) * q_heads + qh;
-                const float* sp = a.ws_acc + prow * 256 + lane * 8;
-                const float4 lo = common::load_vec<float4>(sp);
-                const float4 hi = common::load_vec<float4>(sp + 4);
-                vals[0]         = __fmaf_rn(lo.x, ws, vals[0]);
-                vals[1]         = __fmaf_rn(lo.y, ws, vals[1]);
-                vals[2]         = __fmaf_rn(lo.z, ws, vals[2]);
-                vals[3]         = __fmaf_rn(lo.w, ws, vals[3]);
-                vals[4]         = __fmaf_rn(hi.x, ws, vals[4]);
-                vals[5]         = __fmaf_rn(hi.y, ws, vals[5]);
-                vals[6]         = __fmaf_rn(hi.z, ws, vals[6]);
-                vals[7]         = __fmaf_rn(hi.w, ws, vals[7]);
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < 8; ++i) { vals[i] *= inv_l; }
-        if (a.hadamard_v) { hadamard_d256_warp_contiguous(vals, lane); }
-
-        const std::int64_t roff = static_cast<std::int64_t>(q) * q_heads + qh;
-        const auto* gptr =
-            static_cast<const __nv_bfloat16*>(a.output_gate) + roff * 256 + lane * 8;
-        const uint4 graw = common::load_vec<uint4>(gptr);
-        const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
-        const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
-        const float2 g2  = common::bf16x2_bits_to_float2(graw.z);
-        const float2 g3  = common::bf16x2_bits_to_float2(graw.w);
-        vals[0] *= common::sigmoid(g0.x); vals[1] *= common::sigmoid(g0.y);
-        vals[2] *= common::sigmoid(g1.x); vals[3] *= common::sigmoid(g1.y);
-        vals[4] *= common::sigmoid(g2.x); vals[5] *= common::sigmoid(g2.y);
-        vals[6] *= common::sigmoid(g3.x); vals[7] *= common::sigmoid(g3.y);
-        common::store_vec(static_cast<__nv_bfloat16*>(a.out) + roff * 256 + lane * 8,
-                          make_uint4(common::pack_bf16x2(vals[0], vals[1]),
-                                     common::pack_bf16x2(vals[2], vals[3]),
-                                     common::pack_bf16x2(vals[4], vals[5]),
-                                     common::pack_bf16x2(vals[6], vals[7])));
+    float ms = -CUDART_INF_F;
+    float ls = 0.0F;
+    if (lane < num_splits) {
+        const std::int64_t prow = static_cast<std::int64_t>(partial_base + lane) * q_heads + qh;
+        ms                      = a.ws_ml[prow * 2];
+        ls                      = a.ws_ml[prow * 2 + 1];
     }
+    const float mg = common::warp_max<32>(ms);
+    const float w =
+        (lane < num_splits && ls > 0.0F && isfinite(ms)) ? common::exp2_approx(ms - mg) : 0.0F;
+    const float lg    = common::warp_sum<32>(ls * w);
+    const float inv_l = lg > 0.0F ? __frcp_rn(lg) : 0.0F;
+
+    float vals[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+    for (int s = 0; s < num_splits; ++s) {
+        const float ws = __shfl_sync(0xffffffffU, w, s);
+        if (ws != 0.0F) {
+            const std::int64_t prow = static_cast<std::int64_t>(partial_base + s) * q_heads + qh;
+            const float* sp         = a.ws_acc + prow * 256 + lane * 8;
+            const float4 lo         = common::load_vec<float4>(sp);
+            const float4 hi         = common::load_vec<float4>(sp + 4);
+            vals[0]                 = __fmaf_rn(lo.x, ws, vals[0]);
+            vals[1]                 = __fmaf_rn(lo.y, ws, vals[1]);
+            vals[2]                 = __fmaf_rn(lo.z, ws, vals[2]);
+            vals[3]                 = __fmaf_rn(lo.w, ws, vals[3]);
+            vals[4]                 = __fmaf_rn(hi.x, ws, vals[4]);
+            vals[5]                 = __fmaf_rn(hi.y, ws, vals[5]);
+            vals[6]                 = __fmaf_rn(hi.z, ws, vals[6]);
+            vals[7]                 = __fmaf_rn(hi.w, ws, vals[7]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) { vals[i] *= inv_l; }
+    if (a.hadamard_v) { hadamard_d256_warp_contiguous(vals, lane); }
+
+    const std::int64_t roff = static_cast<std::int64_t>(q) * q_heads + qh;
+    const auto* gptr = static_cast<const __nv_bfloat16*>(a.output_gate) + roff * 256 + lane * 8;
+    const uint4 graw = common::load_vec<uint4>(gptr);
+    const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
+    const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
+    const float2 g2  = common::bf16x2_bits_to_float2(graw.z);
+    const float2 g3  = common::bf16x2_bits_to_float2(graw.w);
+    vals[0] *= common::sigmoid(g0.x); vals[1] *= common::sigmoid(g0.y);
+    vals[2] *= common::sigmoid(g1.x); vals[3] *= common::sigmoid(g1.y);
+    vals[4] *= common::sigmoid(g2.x); vals[5] *= common::sigmoid(g2.y);
+    vals[6] *= common::sigmoid(g3.x); vals[7] *= common::sigmoid(g3.y);
+    common::store_vec(static_cast<__nv_bfloat16*>(a.out) + roff * 256 + lane * 8,
+                      make_uint4(common::pack_bf16x2(vals[0], vals[1]),
+                                 common::pack_bf16x2(vals[2], vals[3]),
+                                 common::pack_bf16x2(vals[4], vals[5]),
+                                 common::pack_bf16x2(vals[6], vals[7])));
 }
 
 // ============================================================================
@@ -1880,7 +1861,9 @@ void launch_qsa_tier1(const QsaSparseGqaLaunchArgs& args, int Q, int dev, cudaSt
     qsa_volta_hmma_decode_kernel<G, Codec><<<grid, 128, 0, stream>>>(args, Q);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(ninfer::pdl::launch_dependent(
-        {dim3(static_cast<unsigned>(Q)), dim3(256), 0, stream}, qsa_decode_merge_kernel, args, Q));
+        {dim3(static_cast<unsigned>(Q), static_cast<unsigned>(args.geom.query_heads)), dim3(32), 0,
+         stream},
+        qsa_decode_merge_kernel, args, Q));
 }
 
 template <int G>

@@ -226,7 +226,18 @@ __device__ __forceinline__ void decode_shared_w8_f32(const SharedWeightView& w, 
         return;
     }
     case QType::Q8_G32_FP16: {
-        const int g           = k0 >> 5;
+        const int g = k0 >> 5;
+        if (w.storage_tag == kV100VoltaQpnTag) {
+            const float sc = __half2float(__ushort_as_half(
+                reinterpret_cast<const std::uint16_t*>(
+                    w.scales)[volta_qpn_q8_scale_index(row, g, w.stride_g)]));
+            const std::int64_t boff = volta_qpn_q8_code_byte_offset(row, k0, w.stride_g);
+            const uint2 raw         = *reinterpret_cast<const uint2*>(w.codes + boff);
+            const auto* c           = reinterpret_cast<const std::int8_t*>(&raw);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { out[j] = static_cast<float>(c[j]) * sc; }
+            return;
+        }
         const int lane_in_g   = (k0 & 31) >> 3;
         const std::int64_t gi = static_cast<std::int64_t>(row) * w.stride_g + g;
         const float sc        = __half2float(
@@ -938,15 +949,16 @@ __global__ __launch_bounds__(128, 6) void shared_down_fp8_t1_kernel(
 }
 
 template <bool Prepacked, class Act>
-__global__ __launch_bounds__(128, 6) void shared_gate_up_fp8_t8_hmma_kernel(
+__global__ __launch_bounds__(256, 2) void shared_gate_up_fp8_t8_hmma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const __nv_bfloat16* __restrict__ scales, DeviceValidity validity, Act act,
     float* __restrict__ mid_fp32, std::int32_t hidden, std::int32_t intermediate,
     std::int32_t tokens) {
-    constexpr int kWarps  = 4;
-    constexpr int kChunkK = 128;
+    constexpr int kWarps  = 8;
+    constexpr int kChunkK = 1024;
+    constexpr int kStride = kChunkK + 8;
 
-    __shared__ __align__(16) half sX[8][kChunkK + 8];
+    __shared__ __align__(16) half sX[8][kStride];
     __shared__ float s_red[kWarps][2][8][9];
     __shared__ unsigned s_x_fb[8];
     __shared__ std::uint8_t s_live[8];
@@ -966,59 +978,77 @@ __global__ __launch_bounds__(128, 6) void shared_gate_up_fp8_t8_hmma_kernel(
     }
     __syncthreads();
 
-    const int xt      = tid >> 4;
-    const int xk      = (tid & 15) * 8;
-    const bool x_live = (s_live[xt] != 0u);
-    const auto* x_ptr = x_live ? (x + static_cast<std::int64_t>(xt) * hidden + xk) : nullptr;
-
     const int my_row    = row0 + r + (is_up ? intermediate : 0);
     const bool row_live = (row0 + r) < intermediate;
 
-    const int k_local = warp * 32 + qp_split * 16;
-    unsigned x_fb_reg = 0u;
+    unsigned x_fb_mask = 0u;
     float c[8]{};
 
+    auto mma_fp8_u4 = [&](uint4 w_raw, int k_loc) {
+        const uint4 ax0 = *reinterpret_cast<const uint4*>(&sX[r][k_loc]);
+        const uint4 ax1 = *reinterpret_cast<const uint4*>(&sX[r][k_loc + 8]);
+        half2 b0, b1, b2, b3;
+        decode_fp8_quad_scaled(w_raw.x, b0, b1);
+        volta_qpn_mma(c, ax0.x, ax0.y, *reinterpret_cast<const unsigned*>(&b0),
+                      *reinterpret_cast<const unsigned*>(&b1));
+        decode_fp8_quad_scaled(w_raw.y, b2, b3);
+        volta_qpn_mma(c, ax0.z, ax0.w, *reinterpret_cast<const unsigned*>(&b2),
+                      *reinterpret_cast<const unsigned*>(&b3));
+        decode_fp8_quad_scaled(w_raw.z, b0, b1);
+        volta_qpn_mma(c, ax1.x, ax1.y, *reinterpret_cast<const unsigned*>(&b0),
+                      *reinterpret_cast<const unsigned*>(&b1));
+        decode_fp8_quad_scaled(w_raw.w, b2, b3);
+        volta_qpn_mma(c, ax1.z, ax1.w, *reinterpret_cast<const unsigned*>(&b2),
+                      *reinterpret_cast<const unsigned*>(&b3));
+    };
+
     for (int k0 = 0; k0 < hidden; k0 += kChunkK) {
-        uint4 hx = make_uint4(0u, 0u, 0u, 0u);
-        if (x_live && k0 + xk < hidden) {
-            bool fb = false;
-            hx      = shared_bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(x_ptr + k0), fb);
-            x_fb_reg |= static_cast<unsigned>(fb);
+        const int chunk_len  = min(kChunkK, hidden - k0);
+        const int chunk_vecs = chunk_len >> 3;
+        for (int idx = tid; idx < 8 * chunk_vecs; idx += 256) {
+            const int xt = idx / chunk_vecs;
+            const int xk = (idx - xt * chunk_vecs) << 3;
+            uint4 hx     = make_uint4(0u, 0u, 0u, 0u);
+            if (s_live[xt] != 0u) {
+                bool fb = false;
+                hx      = shared_bf16_u4_to_fp16_u4_fast(
+                    common::load_vec<uint4>(x + static_cast<std::int64_t>(xt) * hidden + k0 + xk),
+                    fb);
+                if (fb) { x_fb_mask |= (1u << xt); }
+            }
+            *reinterpret_cast<uint4*>(&sX[xt][xk]) = hx;
         }
-        *reinterpret_cast<uint4*>(&sX[xt][xk]) = hx;
         __syncthreads();
 
-        const int k_glob = k0 + k_local;
-        if (k_glob < hidden) {
-            uint4 w_raw = make_uint4(0u, 0u, 0u, 0u);
-            if (row_live) {
-                w_raw = load_fp8_16_elem<Prepacked>(codes, my_row, k_glob, hidden);
+        const int k_base = warp * 128 + qp_split * 16;
+        if (k_base < chunk_len) {
+            uint4 cur = row_live
+                            ? load_fp8_16_elem<Prepacked>(codes, my_row, k0 + k_base, hidden)
+                            : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int kl_cur = k_base + s * 32;
+                const int kl_nxt = kl_cur + 32;
+                uint4 nxt        = make_uint4(0u, 0u, 0u, 0u);
+                if (s < 3 && kl_nxt < chunk_len && row_live) {
+                    nxt = load_fp8_16_elem<Prepacked>(codes, my_row, k0 + kl_nxt, hidden);
+                }
+                if (kl_cur < chunk_len) { mma_fp8_u4(cur, kl_cur); }
+                cur = nxt;
             }
-            const uint4 ax0 = *reinterpret_cast<const uint4*>(&sX[r][k_local]);
-            const uint4 ax1 = *reinterpret_cast<const uint4*>(&sX[r][k_local + 8]);
-            half2 b0, b1, b2, b3;
-            decode_fp8_quad_scaled(w_raw.x, b0, b1);
-            volta_qpn_mma(c, ax0.x, ax0.y, *reinterpret_cast<const unsigned*>(&b0),
-                          *reinterpret_cast<const unsigned*>(&b1));
-            decode_fp8_quad_scaled(w_raw.y, b2, b3);
-            volta_qpn_mma(c, ax0.z, ax0.w, *reinterpret_cast<const unsigned*>(&b2),
-                          *reinterpret_cast<const unsigned*>(&b3));
-            decode_fp8_quad_scaled(w_raw.z, b0, b1);
-            volta_qpn_mma(c, ax1.x, ax1.y, *reinterpret_cast<const unsigned*>(&b0),
-                          *reinterpret_cast<const unsigned*>(&b1));
-            decode_fp8_quad_scaled(w_raw.w, b2, b3);
-            volta_qpn_mma(c, ax1.z, ax1.w, *reinterpret_cast<const unsigned*>(&b2),
-                          *reinterpret_cast<const unsigned*>(&b3));
         }
-        __syncthreads();
+        if (k0 + kChunkK < hidden) { __syncthreads(); }
     }
 
-    if (x_fb_reg) { atomicOr(&s_x_fb[xt], 1u); }
+    if (x_fb_mask) {
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (x_fb_mask & (1u << t)) { atomicOr(&s_x_fb[t], 1u); }
+        }
+    }
 
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        c[i] += __shfl_xor_sync(0xffffffffu, c[i], 8);
-    }
+    for (int i = 0; i < 8; ++i) { c[i] += __shfl_xor_sync(0xffffffffu, c[i], 8); }
 
     if (qp_split == 0) {
 #pragma unroll
@@ -1045,12 +1075,14 @@ __global__ __launch_bounds__(128, 6) void shared_gate_up_fp8_t8_hmma_kernel(
                     g = exact_dot_fp8_bf16(codes, row, gs, xr, hidden, Prepacked);
                     u = exact_dot_fp8_bf16(codes, row + intermediate, us, xr, hidden, Prepacked);
                 } else {
-                    g = (s_red[0][0][tl][rl] + s_red[1][0][tl][rl] + s_red[2][0][tl][rl] +
-                         s_red[3][0][tl][rl]) *
-                        gs;
-                    u = (s_red[0][1][tl][rl] + s_red[1][1][tl][rl] + s_red[2][1][tl][rl] +
-                         s_red[3][1][tl][rl]) *
-                        us;
+                    float gsum = 0.0F, usum = 0.0F;
+#pragma unroll
+                    for (int w = 0; w < kWarps; ++w) {
+                        gsum += s_red[w][0][tl][rl];
+                        usum += s_red[w][1][tl][rl];
+                    }
+                    g = gsum * gs;
+                    u = usum * us;
                 }
                 val = act(g, u);
             }
@@ -1060,15 +1092,16 @@ __global__ __launch_bounds__(128, 6) void shared_gate_up_fp8_t8_hmma_kernel(
 }
 
 template <bool Prepacked>
-__global__ __launch_bounds__(64, 8) void shared_down_fp8_t8_hmma_kernel(
+__global__ __launch_bounds__(128, 4) void shared_down_fp8_t8_hmma_kernel(
     const float* __restrict__ mid_fp32, const std::uint8_t* __restrict__ codes,
     const __nv_bfloat16* __restrict__ scales, DeviceValidity validity,
     __nv_bfloat16* __restrict__ shared_out, std::int32_t hidden, std::int32_t intermediate,
     std::int32_t tokens) {
-    constexpr int kWarps  = 2;
-    constexpr int kChunkK = 64;
+    constexpr int kWarps  = 4;
+    constexpr int kChunkK = 512;
+    constexpr int kStride = kChunkK + 8;
 
-    __shared__ __align__(16) half sX[8][kChunkK + 8];
+    __shared__ __align__(16) half sX[8][kStride];
     __shared__ float s_red[kWarps][8][17];
     __shared__ unsigned s_x_fb[8];
     __shared__ std::uint8_t s_live[8];
@@ -1088,37 +1121,15 @@ __global__ __launch_bounds__(64, 8) void shared_down_fp8_t8_hmma_kernel(
     }
     __syncthreads();
 
-    const int xt      = tid >> 3;
-    const int xk      = (tid & 7) * 8;
-    const bool x_live = (s_live[xt] != 0u);
-    const float* m_ptr =
-        x_live ? (mid_fp32 + static_cast<std::int64_t>(xt) * intermediate + xk) : nullptr;
-
     const int my_row    = row0 + row_grp * 8 + r;
     const bool row_live = my_row < hidden;
 
-    const int k_local = warp * 32 + qp_split * 16;
-    unsigned x_fb_reg = 0u;
+    unsigned x_fb_mask = 0u;
     float c[8]{};
 
-    for (int k0 = 0; k0 < intermediate; k0 += kChunkK) {
-        uint4 hx = make_uint4(0u, 0u, 0u, 0u);
-        if (x_live) {
-            bool fb        = false;
-            const float4 a = common::load_vec<float4>(m_ptr + k0);
-            const float4 b = common::load_vec<float4>(m_ptr + k0 + 4);
-            hx             = shared_fp32_f4x2_to_fp16_u4_fast(a, b, fb);
-            x_fb_reg |= static_cast<unsigned>(fb);
-        }
-        *reinterpret_cast<uint4*>(&sX[xt][xk]) = hx;
-        __syncthreads();
-
-        uint4 w_raw = make_uint4(0u, 0u, 0u, 0u);
-        if (row_live) {
-            w_raw = load_fp8_16_elem<Prepacked>(codes, my_row, k0 + k_local, intermediate);
-        }
-        const uint4 ax0 = *reinterpret_cast<const uint4*>(&sX[r][k_local]);
-        const uint4 ax1 = *reinterpret_cast<const uint4*>(&sX[r][k_local + 8]);
+    auto mma_fp8_u4 = [&](uint4 w_raw, int k_loc) {
+        const uint4 ax0 = *reinterpret_cast<const uint4*>(&sX[r][k_loc]);
+        const uint4 ax1 = *reinterpret_cast<const uint4*>(&sX[r][k_loc + 8]);
         half2 b0, b1, b2, b3;
         decode_fp8_quad_scaled(w_raw.x, b0, b1);
         volta_qpn_mma(c, ax0.x, ax0.y, *reinterpret_cast<const unsigned*>(&b0),
@@ -1132,15 +1143,56 @@ __global__ __launch_bounds__(64, 8) void shared_down_fp8_t8_hmma_kernel(
         decode_fp8_quad_scaled(w_raw.w, b2, b3);
         volta_qpn_mma(c, ax1.z, ax1.w, *reinterpret_cast<const unsigned*>(&b2),
                       *reinterpret_cast<const unsigned*>(&b3));
+    };
+
+    for (int k0 = 0; k0 < intermediate; k0 += kChunkK) {
+        const int chunk_len  = min(kChunkK, intermediate - k0);
+        const int chunk_vecs = chunk_len >> 3;
+        for (int idx = tid; idx < 8 * chunk_vecs; idx += 128) {
+            const int xt = idx / chunk_vecs;
+            const int xk = (idx - xt * chunk_vecs) << 3;
+            uint4 hx     = make_uint4(0u, 0u, 0u, 0u);
+            if (s_live[xt] != 0u) {
+                bool fb            = false;
+                const float* m_ptr = mid_fp32 + static_cast<std::int64_t>(xt) * intermediate + k0 + xk;
+                const float4 a     = common::load_vec<float4>(m_ptr);
+                const float4 b     = common::load_vec<float4>(m_ptr + 4);
+                hx                 = shared_fp32_f4x2_to_fp16_u4_fast(a, b, fb);
+                if (fb) { x_fb_mask |= (1u << xt); }
+            }
+            *reinterpret_cast<uint4*>(&sX[xt][xk]) = hx;
+        }
         __syncthreads();
+
+        const int k_base = warp * 128 + qp_split * 16;
+        if (k_base < chunk_len) {
+            uint4 cur = row_live
+                            ? load_fp8_16_elem<Prepacked>(codes, my_row, k0 + k_base, intermediate)
+                            : make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int kl_cur = k_base + s * 32;
+                const int kl_nxt = kl_cur + 32;
+                uint4 nxt        = make_uint4(0u, 0u, 0u, 0u);
+                if (s < 3 && kl_nxt < chunk_len && row_live) {
+                    nxt = load_fp8_16_elem<Prepacked>(codes, my_row, k0 + kl_nxt, intermediate);
+                }
+                if (kl_cur < chunk_len) { mma_fp8_u4(cur, kl_cur); }
+                cur = nxt;
+            }
+        }
+        if (k0 + kChunkK < intermediate) { __syncthreads(); }
     }
 
-    if (x_fb_reg) { atomicOr(&s_x_fb[xt], 1u); }
+    if (x_fb_mask) {
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (x_fb_mask & (1u << t)) { atomicOr(&s_x_fb[t], 1u); }
+        }
+    }
 
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        c[i] += __shfl_xor_sync(0xffffffffu, c[i], 8);
-    }
+    for (int i = 0; i < 8; ++i) { c[i] += __shfl_xor_sync(0xffffffffu, c[i], 8); }
 
     if (qp_split == 0) {
 #pragma unroll
@@ -1152,26 +1204,23 @@ __global__ __launch_bounds__(64, 8) void shared_down_fp8_t8_hmma_kernel(
     }
     __syncthreads();
 
-#pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int idx = pass * 64 + tid;
-        const int tl  = idx >> 4;
-        const int rl  = idx & 15;
-        const int row = row0 + rl;
-        if (tl < tokens && row < hidden) {
-            float val = 0.0F;
-            if (s_live[tl] != 0u) {
-                const float sc = __bfloat162float(scales[row]) * 256.0F;
-                if (__builtin_expect(s_x_fb[tl] != 0u, false)) {
-                    val = exact_dot_fp8_fp32(
-                        codes, row, sc, mid_fp32 + static_cast<std::int64_t>(tl) * intermediate,
-                        intermediate, Prepacked);
-                } else {
-                    val = (s_red[0][tl][rl] + s_red[1][tl][rl]) * sc;
-                }
+    const int tl  = tid >> 4;
+    const int rl  = tid & 15;
+    const int row = row0 + rl;
+    if (tl < tokens && row < hidden) {
+        float val = 0.0F;
+        if (s_live[tl] != 0u) {
+            const float sc = __bfloat162float(scales[row]) * 256.0F;
+            if (__builtin_expect(s_x_fb[tl] != 0u, false)) {
+                val = exact_dot_fp8_fp32(
+                    codes, row, sc, mid_fp32 + static_cast<std::int64_t>(tl) * intermediate,
+                    intermediate, Prepacked);
+            } else {
+                val = (s_red[0][tl][rl] + s_red[1][tl][rl] + s_red[2][tl][rl] + s_red[3][tl][rl]) *
+                      sc;
             }
-            shared_out[static_cast<std::int64_t>(tl) * hidden + row] = __float2bfloat16_rn(val);
         }
+        shared_out[static_cast<std::int64_t>(tl) * hidden + row] = __float2bfloat16_rn(val);
     }
 }
 
@@ -1578,7 +1627,7 @@ void launch_v100_shared_expert(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             } else if (tokens <= 8) {
                 const unsigned gu_blocks = static_cast<unsigned>((I + 7) / 8);
                 dispatch_moe_activation(ffn.activation, [&](auto act) {
-                    shared_gate_up_fp8_t8_hmma_kernel<Pre><<<gu_blocks, 128, 0, stream>>>(
+                    shared_gate_up_fp8_t8_hmma_kernel<Pre><<<gu_blocks, 256, 0, stream>>>(
                         x_bf16, gu_codes, gu_scales, validity, act, mid_fp32, H, I, tokens);
                 });
             } else {
@@ -1599,7 +1648,7 @@ void launch_v100_shared_expert(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                     mid_fp32, dn_codes, dn_scales, validity, shared_out, H, I);
             } else if (tokens <= 8) {
                 const unsigned dn_blocks = static_cast<unsigned>((H + 15) / 16);
-                shared_down_fp8_t8_hmma_kernel<Pre><<<dn_blocks, 64, 0, stream>>>(
+                shared_down_fp8_t8_hmma_kernel<Pre><<<dn_blocks, 128, 0, stream>>>(
                     mid_fp32, dn_codes, dn_scales, validity, shared_out, H, I, tokens);
             } else {
                 const dim3 dn_grid(static_cast<unsigned>((H + 63) / 64),
