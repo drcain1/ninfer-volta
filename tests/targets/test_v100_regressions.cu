@@ -3039,3 +3039,347 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
         }
     }
 }
+
+// Regression: V100 MoE router fast path (H=2048, E=256, K=8, TopKSoftmax + HMMA Split-K + Rank-Sort TopK).
+TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge values, validity, and Graph") {
+    using namespace ninfer::test::moe_util;
+    using namespace ninfer::test_poison;
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    constexpr int H = 2048;
+    constexpr int E = 256;
+    constexpr int K = 8;
+
+    // 1. Exact FP64 parity across T={1, 2, 4, 8, 16, 32, 64}, sh in {false, true}, renorm in {true, false},
+    //    both tight route_tokens workspace (SplitK=1/2/4) and large fused_moe workspace (SplitK=8).
+    for (const bool has_sh : {true, false}) {
+        const int ctrl_rows = E + (has_sh ? 1 : 0);
+        auto d_ctrl         = DeviceSyntheticBank::create(dev, QType::BF16, QuantLayout::Contiguous,
+                                                          1, ctrl_rows, H, 0xF101ULL + has_sh, 0.35F);
+        for (const bool renorm : {true, false}) {
+            for (const int T : {1, 2, 4, 8, 16, 32, 64}) {
+                if (!renorm && T != 1 && T != 8 && T != 32) { continue; }
+                for (const bool large_ws : {false, true}) {
+                    if (large_ws && T != 16 && T != 32 && T != 64) { continue; }
+                    CAPTURE(has_sh);
+                    CAPTURE(renorm);
+                    CAPTURE(T);
+                    CAPTURE(large_ws);
+
+                    MoeRoutingSpec spec{H, E, K, MoeRoutingKind::TopKSoftmax, has_sh, renorm,
+                                        1.0F, 1e-20F, 1, 1};
+                    std::uint64_t seq = 0;
+                    std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H);
+                    for (auto& v : h_x) {
+                        v = float_to_bf16_bits_rn(
+                            uniform_f32(seq++, 0xF200ULL + T * 7 + has_sh, -0.75F, 0.75F));
+                    }
+
+                    DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+                    h2d_sync(d_x.data(), h_x.data(), d_x.size());
+                    CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+                    CanaryDeviceBuffer d_wts(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+                    CanaryDeviceBuffer d_sh(dev.device_id(), static_cast<std::size_t>(T) * 4U);
+
+                    const std::size_t tight_ws = route_tokens_workspace_capacity_bytes(spec, 1, T);
+                    const std::size_t ws_bytes =
+                        large_ws ? std::max<std::size_t>(tight_ws, 1U << 20) : tight_ws;
+                    CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
+                    poison_u8_ff(d_ws.span(), stream);
+                    poison_f32_qnan(d_ids.span(), stream);
+                    poison_f32_qnan(d_wts.span(), stream);
+                    poison_f32_qnan(d_sh.span(), stream);
+
+                    WorkspaceArena ws(d_ws.span());
+                    Tensor t_x(d_x.span(), DType::BF16, {H, T});
+                    ExpertRoutes routes{Tensor(d_ids.span(), DType::I32, {K, T}),
+                                        Tensor(d_wts.span(), DType::FP32, {K, T})};
+                    Tensor t_sh(d_sh.span(), DType::FP32, {T});
+                    MoeRoutingInputs inputs{d_ctrl.dev_single_weight, {}};
+
+                    route_tokens(t_x, spec, inputs, routes, has_sh ? &t_sh : nullptr, ws, exec);
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    CHECK(d_ws.verify_guards());
+                    CHECK(d_ids.verify_guards());
+                    CHECK(d_wts.verify_guards());
+                    CHECK(d_sh.verify_guards());
+
+                    std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * K);
+                    std::vector<float> got_wts(static_cast<std::size_t>(T) * K);
+                    std::vector<float> got_sh(static_cast<std::size_t>(T), 0.0F);
+                    CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                                          cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(got_wts.data(), d_wts.span().data, got_wts.size() * 4U,
+                                          cudaMemcpyDeviceToHost));
+                    if (has_sh) {
+                        CUDA_CHECK(cudaMemcpy(got_sh.data(), d_sh.span().data, got_sh.size() * 4U,
+                                              cudaMemcpyDeviceToHost));
+                    }
+
+                    std::vector<std::int32_t> ref_ids;
+                    std::vector<float> ref_wts, ref_sh;
+                    reference_route_tokens_f64(
+                        h_x.data(), T, spec,
+                        reinterpret_cast<const std::uint16_t*>(d_ctrl.host.storage.data()), nullptr,
+                        nullptr, 1, static_cast<std::uint32_t>(T), ref_ids, ref_wts,
+                        has_sh ? &ref_sh : nullptr);
+
+                    for (std::size_t i = 0; i < ref_ids.size(); ++i) {
+                        REQUIRE(got_ids[i] == ref_ids[i]);
+                        REQUIRE(std::isfinite(got_wts[i]));
+                        REQUIRE(std::fabs(static_cast<double>(got_wts[i]) - ref_wts[i]) < 1e-4);
+                    }
+                    if (has_sh) {
+                        for (int t = 0; t < T; ++t) {
+                            REQUIRE(std::isfinite(got_sh[t]));
+                            REQUIRE(std::fabs(static_cast<double>(got_sh[t]) - ref_sh[t]) < 1e-4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Adversarial cases at T={1, 4, 8, 16, 32} under CUDA Graph capture + multi-replay:
+    //    - exact ties (10-way and all-256-way hitting >32 fallback)
+    //    - large inputs (> 16384 triggering HMMA FP32 fallback)
+    //    - all-tiny/subnormal inputs (< 2^-14 triggering HMMA FP32 fallback)
+    //    - all-NaN tokens + NaN shared_gate + partial-NaN tokens (3 finite experts)
+    //    - DeviceValidity (valid_columns + active_limit + active_offset) with poisoned inactive rows
+    for (const int T : {1, 4, 8, 16, 32}) {
+        CAPTURE(T);
+        constexpr int ctrl_rows = E + 1;
+        MoeRoutingSpec spec{H, E, K, MoeRoutingKind::TopKSoftmax, true, true, 1.0F, 1e-20F, 1, 1};
+        auto d_ctrl = DeviceSyntheticBank::create(dev, QType::BF16, QuantLayout::Contiguous, 1,
+                                                  ctrl_rows, H, 0xF301ULL + T, 0.25F);
+
+        DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(T) * H * 2U);
+        CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+        CanaryDeviceBuffer d_wts(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+        CanaryDeviceBuffer d_sh(dev.device_id(), static_cast<std::size_t>(T) * 4U);
+        const std::size_t ws_bytes =
+            std::max<std::size_t>(route_tokens_workspace_capacity_bytes(spec, 1, T), 1U << 20);
+        CanaryDeviceBuffer d_ws(dev.device_id(), ws_bytes);
+
+        const int stride = (T == 1) ? 1 : 4;
+        const int rows   = T / stride;
+        DeviceBuffer d_cols(dev.device_id(), static_cast<std::size_t>(rows) * 4U);
+        DeviceBuffer d_lim(dev.device_id(), 4U);
+
+        std::vector<std::int32_t> h_cols(static_cast<std::size_t>(rows), stride);
+        if (T >= 4) { h_cols[0] = 3; } // token 3 inactive
+        const std::uint32_t active_off = 5U;
+        const std::int32_t active_lim =
+            static_cast<std::int32_t>(active_off) + (T == 1 ? 1 : T - 1);
+        h2d_sync(d_cols.data(), h_cols.data(), d_cols.size());
+        h2d_sync(d_lim.data(), &active_lim, 4U);
+
+        Tensor t_x(d_x.span(), DType::BF16, {H, T});
+        ExpertRoutes routes{Tensor(d_ids.span(), DType::I32, {K, T}),
+                            Tensor(d_wts.span(), DType::FP32, {K, T})};
+        Tensor t_sh(d_sh.span(), DType::FP32, {T});
+        MoeRoutingInputs inputs{d_ctrl.dev_single_weight, {}};
+        MoeExecOptions opts{};
+        opts.validity = {Tensor(d_cols.span(), DType::I32, {rows}), stride,
+                         Tensor(d_lim.span(), DType::I32, {1}), active_off};
+
+        WorkspaceArena ws(d_ws.span());
+        cudaGraph_t graph     = nullptr;
+        cudaGraphExec_t gexec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+        route_tokens(t_x, spec, inputs, routes, &t_sh, ws, exec, opts);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+
+        for (int rep = 0; rep < 3; ++rep) {
+            CAPTURE(rep);
+            std::vector<std::uint16_t> h_ctrl(static_cast<std::size_t>(ctrl_rows) * H, 0U);
+            std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H, kBf16QuietNaN);
+
+            auto is_active = [&](int t) {
+                const int live = (T == 1) ? 1 : (T - 1);
+                return t < live && (t % stride) < h_cols[static_cast<std::size_t>(t / stride)];
+            };
+
+            if (rep == 0) {
+                // 256-way exact tie (hits >32 fallback) + shared_gate=0 -> 0.5f exact
+                for (int t = 0; t < T; ++t) {
+                    if (is_active(t)) {
+                        std::fill_n(h_x.data() + static_cast<std::size_t>(t) * H, H,
+                                    float_to_bf16_bits_rn(1.0F));
+                    }
+                }
+            } else if (rep == 1) {
+                // Large (>16384), subnormal (1e-6), 10-way tie, and all-NaN active token
+                for (int e : {5, 19, 130, 200, 201, 202, 203, 204, 205, 206}) {
+                    h_ctrl[static_cast<std::size_t>(e) * H + 0] = float_to_bf16_bits_rn(2.0F);
+                }
+                h_ctrl[static_cast<std::size_t>(77) * H + 1024] = float_to_bf16_bits_rn(4.0F);
+                h_ctrl[static_cast<std::size_t>(12) * H + 2047] = float_to_bf16_bits_rn(1e-6F);
+                for (int t = 0; t < T; ++t) {
+                    if (!is_active(t)) { continue; }
+                    std::fill_n(h_x.data() + static_cast<std::size_t>(t) * H, H, 0U);
+                    if (t == 0) {
+                        h_x[static_cast<std::size_t>(t) * H + 0]    = float_to_bf16_bits_rn(20000.0F);
+                        h_x[static_cast<std::size_t>(t) * H + 1024] = float_to_bf16_bits_rn(20000.0F);
+                    } else if (t == 1) {
+                        h_x[static_cast<std::size_t>(t) * H + 2047] = float_to_bf16_bits_rn(1e-6F);
+                    } else if (t == 2) {
+                        std::fill_n(h_x.data() + static_cast<std::size_t>(t) * H, H, kBf16QuietNaN);
+                    } else {
+                        h_x[static_cast<std::size_t>(t) * H + 0]    = float_to_bf16_bits_rn(1.0F);
+                        h_x[static_cast<std::size_t>(t) * H + 1024] = float_to_bf16_bits_rn(1.0F);
+                    }
+                }
+            } else {
+                // Partial-NaN: only 3 finite experts (10, 42, 250), remaining 253 experts NaN,
+                // plus NaN shared_gate row -> must emit [42, 250, 10, -1, -1, -1, -1, -1] and sh=0.0f.
+                for (int e = 0; e < E; ++e) {
+                    if (e != 10 && e != 42 && e != 250) {
+                        h_ctrl[static_cast<std::size_t>(e) * H + (e & 1023)] = kBf16QuietNaN;
+                    }
+                }
+                h_ctrl[static_cast<std::size_t>(42) * H + 0]  = float_to_bf16_bits_rn(3.0F);
+                h_ctrl[static_cast<std::size_t>(250) * H + 0] = float_to_bf16_bits_rn(2.0F);
+                h_ctrl[static_cast<std::size_t>(10) * H + 0]  = float_to_bf16_bits_rn(1.0F);
+                h_ctrl[static_cast<std::size_t>(E) * H + 0]   = kBf16QuietNaN;
+                for (int t = 0; t < T; ++t) {
+                    if (!is_active(t)) { continue; }
+                    std::fill_n(h_x.data() + static_cast<std::size_t>(t) * H, H, 0U);
+                    h_x[static_cast<std::size_t>(t) * H + 0] = float_to_bf16_bits_rn(1.0F);
+                }
+            }
+
+            h2d_sync(d_ctrl.dev_buf.data(), h_ctrl.data(), h_ctrl.size() * 2U);
+            h2d_sync(d_x.data(), h_x.data(), h_x.size() * 2U);
+            poison_u8_ff(d_ws.span(), stream);
+            poison_f32_qnan(d_ids.span(), stream);
+            poison_f32_qnan(d_wts.span(), stream);
+            poison_f32_qnan(d_sh.span(), stream);
+
+            CUDA_CHECK(cudaGraphLaunch(gexec, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(d_ws.verify_guards());
+            CHECK(d_ids.verify_guards());
+            CHECK(d_wts.verify_guards());
+            CHECK(d_sh.verify_guards());
+
+            std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * K);
+            std::vector<float> got_wts(static_cast<std::size_t>(T) * K);
+            std::vector<float> got_sh(static_cast<std::size_t>(T));
+            CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_wts.data(), d_wts.span().data, got_wts.size() * 4U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_sh.data(), d_sh.span().data, got_sh.size() * 4U,
+                                  cudaMemcpyDeviceToHost));
+
+            for (int t = 0; t < T; ++t) {
+                const bool active = is_active(t);
+                if (!active || (rep == 1 && t == 2)) {
+                    REQUIRE(std::bit_cast<std::uint32_t>(got_sh[t]) == 0U);
+                    for (int j = 0; j < K; ++j) {
+                        REQUIRE(got_ids[static_cast<std::size_t>(t) * K + j] == -1);
+                        REQUIRE(std::bit_cast<std::uint32_t>(
+                                    got_wts[static_cast<std::size_t>(t) * K + j]) == 0U);
+                    }
+                    continue;
+                }
+                if (rep == 2) {
+                    REQUIRE(std::bit_cast<std::uint32_t>(got_sh[t]) == 0U);
+                    REQUIRE(got_ids[static_cast<std::size_t>(t) * K + 0] == 42);
+                    REQUIRE(got_ids[static_cast<std::size_t>(t) * K + 1] == 250);
+                    REQUIRE(got_ids[static_cast<std::size_t>(t) * K + 2] == 10);
+                    for (int j = 3; j < K; ++j) {
+                        REQUIRE(got_ids[static_cast<std::size_t>(t) * K + j] == -1);
+                        REQUIRE(std::bit_cast<std::uint32_t>(
+                                    got_wts[static_cast<std::size_t>(t) * K + j]) == 0U);
+                    }
+                    continue;
+                }
+                REQUIRE(got_sh[t] == 0.5F);
+                if (rep == 0) {
+                    for (int j = 0; j < K; ++j) {
+                        REQUIRE(got_ids[static_cast<std::size_t>(t) * K + j] == j);
+                        REQUIRE(got_wts[static_cast<std::size_t>(t) * K + j] ==
+                                doctest::Approx(0.125F));
+                    }
+                } else if (t == 1) {
+                    REQUIRE(got_ids[static_cast<std::size_t>(t) * K + 0] == 12);
+                    for (int j = 1; j < K; ++j) {
+                        REQUIRE(got_ids[static_cast<std::size_t>(t) * K + j] == j - 1);
+                    }
+                } else {
+                    const int expected_ids[K]{77, 5, 19, 130, 200, 201, 202, 203};
+                    for (int j = 0; j < K; ++j) {
+                        REQUIRE(got_ids[static_cast<std::size_t>(t) * K + j] == expected_ids[j]);
+                    }
+                }
+            }
+        }
+
+        CUDA_CHECK(cudaGraphExecDestroy(gexec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    }
+
+    // 3. TopKSigmoid with correction_bias at T={1, 4, 8, 16, 32} (E=256, H=2048, K=8).
+    {
+        auto d_ctrl = DeviceSyntheticBank::create(dev, QType::BF16, QuantLayout::Contiguous, 1, E,
+                                                  H, 0xF401ULL, 0.30F);
+        std::uint64_t seq = 0;
+        std::vector<float> h_bias(E);
+        for (auto& b : h_bias) { b = uniform_f32(seq++, 0xF402ULL, -0.25F, 0.25F); }
+        DeviceBuffer d_bias(dev.device_id(), h_bias.size() * 4U);
+        h2d_sync(d_bias.data(), h_bias.data(), d_bias.size());
+
+        for (const int T : {1, 4, 8, 16, 32}) {
+            CAPTURE(T);
+            MoeRoutingSpec spec{H, E, K, MoeRoutingKind::TopKSigmoid, false, true, 2.5F, 1e-20F,
+                                1, 1};
+            std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H);
+            for (auto& v : h_x) {
+                v = float_to_bf16_bits_rn(uniform_f32(seq++, 0xF410ULL + T, -0.7F, 0.7F));
+            }
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+            CanaryDeviceBuffer d_wts(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+            CanaryDeviceBuffer d_ws(dev.device_id(),
+                                    route_tokens_workspace_capacity_bytes(spec, 1, T));
+            poison_u8_ff(d_ws.span(), stream);
+
+            WorkspaceArena ws(d_ws.span());
+            Tensor t_x(d_x.span(), DType::BF16, {H, T});
+            ExpertRoutes routes{Tensor(d_ids.span(), DType::I32, {K, T}),
+                                Tensor(d_wts.span(), DType::FP32, {K, T})};
+            MoeRoutingInputs inputs{d_ctrl.dev_single_weight,
+                                    Tensor(d_bias.span(), DType::FP32, {E})};
+
+            route_tokens(t_x, spec, inputs, routes, nullptr, ws, exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(d_ws.verify_guards());
+            CHECK(d_ids.verify_guards());
+            CHECK(d_wts.verify_guards());
+
+            std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * K);
+            std::vector<float> got_wts(static_cast<std::size_t>(T) * K);
+            CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_wts.data(), d_wts.span().data, got_wts.size() * 4U,
+                                  cudaMemcpyDeviceToHost));
+
+            std::vector<std::int32_t> ref_ids;
+            std::vector<float> ref_wts;
+            reference_route_tokens_f64(
+                h_x.data(), T, spec,
+                reinterpret_cast<const std::uint16_t*>(d_ctrl.host.storage.data()), h_bias.data(),
+                nullptr, 1, static_cast<std::uint32_t>(T), ref_ids, ref_wts, nullptr);
+            for (std::size_t i = 0; i < ref_ids.size(); ++i) {
+                REQUIRE(got_ids[i] == ref_ids[i]);
+                REQUIRE(std::fabs(static_cast<double>(got_wts[i]) - ref_wts[i]) < 1e-4);
+            }
+        }
+    }
+}

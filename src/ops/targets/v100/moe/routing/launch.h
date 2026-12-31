@@ -15,7 +15,8 @@ namespace ninfer::ops::v100::moe {
 void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeRoutingSpec& spec,
                          const MoeRoutingInputs& weights, std::int32_t* out_ids,
                          float* out_weights, float* out_shared_gate, DeviceValidity validity,
-                         float* scratch_scores, cudaStream_t stream);
+                         float* scratch_scores, cudaStream_t stream,
+                         std::int32_t max_split_k = 1);
 
 void launch_pack_token_packet(const __nv_bfloat16* x, const std::int32_t* route_ids,
                               const float* route_weights, std::int32_t tokens,
