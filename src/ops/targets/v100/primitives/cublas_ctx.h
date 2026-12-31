@@ -8,7 +8,7 @@
 
 namespace ninfer::ops::v100 {
 
-inline constexpr std::size_t kCublasWorkspaceBytes = 4ULL << 20; // 4 MiB graph-safe cuBLAS workspace
+inline constexpr std::size_t kCublasWorkspaceBytes = 1ULL << 20; // 1 MiB graph-safe cuBLAS workspace
 
 // Compute C[M, N] = alpha * A^T * B + beta * C (column-major: A is [K, M] = row-major [M, K],
 // B is [K, N], C is [M, N]) using FP16 Tensor Core HMMA with FP32 accumulation.

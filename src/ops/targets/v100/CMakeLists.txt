@@ -1,5 +1,6 @@
 include("${PROJECT_SOURCE_DIR}/src/ops/cmake/NinferOpsTarget.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/base/sources.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/linear/sources.cmake")
 
 ninfer_init_ops_target(
   HW_PROFILE_SOURCE hw_profile.cpp
@@ -11,7 +12,8 @@ ninfer_add_ops_domain(
 
 ninfer_add_ops_domain(
   NAME linear
-  HOST_SOURCES linear/entry.cpp
+  NON_RDC_SOURCES ${NINFER_V100_LINEAR_NON_RDC_SOURCES}
+  HOST_SOURCES ${NINFER_V100_LINEAR_HOST_SOURCES}
   EXTRA_PRIVATE_LIBS CUDA::cublas)
 
 ninfer_add_ops_domain(
