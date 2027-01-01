@@ -71,10 +71,11 @@ __global__ void combine_contributions_kernel(
     float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
     if constexpr (AddRes) {
         if constexpr (OutFp32) {
-            acc = *reinterpret_cast<const float4*>(static_cast<const float*>(residual) + row_off);
+            acc = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(residual) +
+                                                        row_off));
         } else {
-            const uint2 rb = *reinterpret_cast<const uint2*>(
-                static_cast<const __nv_bfloat16*>(residual) + row_off);
+            const uint2 rb = __ldg(reinterpret_cast<const uint2*>(
+                static_cast<const __nv_bfloat16*>(residual) + row_off));
             const float2 r0 = common::bf16x2_bits_to_float2(rb.x);
             const float2 r1 = common::bf16x2_bits_to_float2(rb.y);
             acc             = make_float4(r0.x, r0.y, r1.x, r1.y);
@@ -83,21 +84,34 @@ __global__ void combine_contributions_kernel(
 
     if (contributions) {
         const std::int32_t base_a = t * top_k;
-        for (std::int32_t j = 0; j < top_k; ++j) {
-            const std::int32_t e = route_ids[base_a + j];
-            if (!subset.selects(e, t)) { continue; }
-            const float w  = route_weights ? route_weights[base_a + j] : 1.0F;
-            const float4 c = *reinterpret_cast<const float4*>(
-                contributions + static_cast<std::int64_t>(base_a + j) * hidden + h);
-            acc.x = fmaf(w, c.x, acc.x);
-            acc.y = fmaf(w, c.y, acc.y);
-            acc.z = fmaf(w, c.z, acc.z);
-            acc.w = fmaf(w, c.w, acc.w);
+        if (route_weights) {
+            for (std::int32_t j = 0; j < top_k; ++j) {
+                const std::int32_t e = __ldg(route_ids + base_a + j);
+                if (!subset.selects(e, t)) { continue; }
+                const float w  = __ldg(route_weights + base_a + j);
+                const float4 c = __ldg(reinterpret_cast<const float4*>(
+                    contributions + static_cast<std::int64_t>(base_a + j) * hidden + h));
+                acc.x = fmaf(w, c.x, acc.x);
+                acc.y = fmaf(w, c.y, acc.y);
+                acc.z = fmaf(w, c.z, acc.z);
+                acc.w = fmaf(w, c.w, acc.w);
+            }
+        } else {
+            for (std::int32_t j = 0; j < top_k; ++j) {
+                const std::int32_t e = __ldg(route_ids + base_a + j);
+                if (!subset.selects(e, t)) { continue; }
+                const float4 c = __ldg(reinterpret_cast<const float4*>(
+                    contributions + static_cast<std::int64_t>(base_a + j) * hidden + h));
+                acc.x += c.x;
+                acc.y += c.y;
+                acc.z += c.z;
+                acc.w += c.w;
+            }
         }
     }
     if (shared_out) {
-        const float sc  = shared_coeff ? shared_coeff[t] : 1.0F;
-        const uint2 sb  = *reinterpret_cast<const uint2*>(shared_out + row_off);
+        const float sc  = shared_coeff ? __ldg(shared_coeff + t) : 1.0F;
+        const uint2 sb  = __ldg(reinterpret_cast<const uint2*>(shared_out + row_off));
         const float2 s0 = common::bf16x2_bits_to_float2(sb.x);
         const float2 s1 = common::bf16x2_bits_to_float2(sb.y);
         acc.x           = fmaf(sc, s0.x, acc.x);
@@ -278,7 +292,7 @@ void launch_combine_contributions(const float* contributions, const std::int32_t
                                   MoeEpilogue epilogue, DeviceValidity validity,
                                   std::int32_t hidden, std::int32_t tokens, std::int32_t top_k,
                                   cudaStream_t stream) {
-    constexpr int kThr  = 128;
+    const int kThr      = (tokens <= 16) ? 64 : 128;
     const dim3 grid(static_cast<unsigned>(((hidden / 4) + kThr - 1) / kThr),
                     static_cast<unsigned>(tokens));
     const bool fp32     = (out_dtype == DType::FP32);
@@ -308,7 +322,7 @@ void launch_finalize_routed_sum(const float* routed_sum, const __nv_bfloat16* sh
                                 const float* shared_coeff, const void* residual, void* out,
                                 DType out_dtype, MoeEpilogue epilogue, DeviceValidity validity,
                                 std::int32_t hidden, std::int32_t tokens, cudaStream_t stream) {
-    constexpr int kThr  = 128;
+    const int kThr      = (tokens <= 16) ? 64 : 128;
     const dim3 grid(static_cast<unsigned>(((hidden / 4) + kThr - 1) / kThr),
                     static_cast<unsigned>(tokens));
     const bool fp32     = (out_dtype == DType::FP32);
