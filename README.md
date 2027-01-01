@@ -103,22 +103,23 @@ docker build -t ninfer:v100 \
 
 ### Measured 5-Cycle A/B vs `archive/v1-volta` (`9f9ac047`)
 
-Measured on Tesla V100-PCIE-32GB (HBM2 1053 MHz, Qwen4-35B-A3B, FP8 KV, FP32 GDN, host n-gram table, `--prefill-chunk 8192`, cold prefix cache, 5 alternating cycles per side, 0 errors):
+Measured on Tesla V100-PCIE-32GB (HBM2 1053 MHz, Qwen4-35B-A3B, FP8 KV, FP32 GDN, host n-gram table, `--prefill-chunk 8192`, vision enabled, CUDA graphs on, cold prefix cache, 5 alternating cycles per side, 0 errors; measured on `f0d72d7b8` before the 10-line subnormal sentinel fix in `20c889acc`, which kept identical 60–64 register occupancy):
 
 | Workload | `archive/v1-volta` (`9f9ac047`) | V100 v2 (`volta`) | Delta |
 |---|---:|---:|---:|
-| Prefill `p512` (501 tok) | 2,251.7 tok/s | 3,311.4 tok/s | +47.1% |
-| Prefill `p4k` (3,964 tok) | 5,730.1 tok/s | 5,665.8 tok/s | -1.1% |
-| Prefill `p16k` (16,655 tok) | 5,342.9 tok/s | 5,483.7 tok/s | +2.6% |
-| Prefill `p32k` (33,425 tok) | 5,185.8 tok/s | 5,290.7 tok/s | +2.0% |
-| Decode `B=1` plain | 124.5 tok/s | 125.1 tok/s | +0.5% |
-| Decode `C=4` plain | 312.7 tok/s | 266.5 tok/s | -14.8% |
-| MTP `K=3` (code / prose) | 208.7 / 210.3 tok/s | 196.0 / 194.6 tok/s | -6.1% / -7.4% |
-| DFlash2 `K=7` (code / prose) | 244.3 / 203.2 tok/s | 200.6 / 166.1 tok/s | -17.9% / -18.3% |
-| DFlash2 `K=7` `C=4` decode | 328.5 tok/s | 277.4 tok/s | -15.6% |
-| Cold startup (plain / DFlash2 / MTP) | 78.5 / 84.9 / 91.9 s | 67.0 / 70.1 / 78.6 s | -14.6% / -17.4% / -14.4% |
+| Prefill `p512` (650 tok) | 3,353.3 tok/s | 3,500.6 tok/s | +4.4% |
+| Prefill `p4k` (4,707 tok) | 5,620.4 tok/s | 5,696.0 tok/s | +1.4% |
+| Prefill `p16k` (18,982 tok) | 5,459.3 tok/s | 5,467.5 tok/s | +0.2% |
+| Prefill `p32k` (38,017 tok) | 5,347.8 tok/s | 5,337.5 tok/s | -0.2% |
+| Decode `B=1` plain | 125.5 tok/s | 125.6 tok/s | +0.1% |
+| Decode `C=4` plain | 301.7 tok/s | 327.5 tok/s | +8.6% |
+| MTP `K=3` (code / prose) | 192.9 / 172.7 tok/s | 188.8 / 169.0 tok/s | -2.1% / -2.2% |
+| MTP `K=3` `C=4` decode | 336.5 tok/s | 440.8 tok/s | +31.0% |
+| DFlash2 `K=7` (code / prose) | 188.2 / 184.9 tok/s | 179.2 / 156.3 tok/s | -4.8% / -15.5% |
+| DFlash2 `K=7` `C=4` decode | 334.2 tok/s | 429.6 tok/s | +28.5% |
+| Cold startup (plain / DFlash2 / MTP) | 79.7 / 85.1 / 95.5 s | 66.1 / 70.1 / 79.1 s | -17.1% / -17.6% / -17.2% |
 
-Notes: v2 DFlash2 matches or exceeds v1 token acceptance per round; the v1 lead on speculative workloads comes from v1's cost-model adaptive `K` scheduler vs v2's fixed `K=7` (`--spec-adaptive 0`), and `C=4` plain runs at 99.8% GPU utilization (`284.5 tok/s` direct engine).
+Notes: v2 runs with V100 adaptive speculative defaults (`--spec-adaptive 1`, `max_adaptive_verify_tokens=16`, `min_adaptive_draft_tokens=2`, `min_accept_to_expand=0.35`, `max_accept_to_shrink=0.15`), keeping batched `C=4` speculative verification inside `T <= 16` graphs (`+28.5%` DFlash2, `+31.0%` MTP) while `B=1` DFlash2 remains behind v1 on prose/code due to `W=8` graph-width stepping (`K=4..6` still executes `T=8` graphs) and synchronous `gdn_replay_fold`. Full `ctest --preset v100-release` passes 86/86 tests including `v100_spill_gate` (`STACK:0 LOCAL:0` across hot-path kernels).
 
 ### Upgrading from Legacy V100 (`archive/v1-volta`)
 
