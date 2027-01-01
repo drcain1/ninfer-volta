@@ -4885,6 +4885,86 @@ TEST_CASE("v100 regression: NVFP4 singleton and small-T gate/down cancellation")
     run_case(4, false, false, false);
     run_case(5, false, false, true);
     run_case(9, false, true, true);
+
+    for (const int T : {1, 4}) {
+        for (const bool extreme_fb : {false, true}) {
+            CAPTURE(T);
+            CAPTURE(extreme_fb);
+            set_unit_scales_and_zero(gu, 2 * I, H);
+            set_unit_scales_and_zero(dn, H, I);
+            gu.host.matrix_scales[0] = std::ldexp(1.0F, -23);
+            dn.host.matrix_scales[0] = 1.0F;
+            set_fp4_one(gu, 0, 0, 0, 2 * I, H);
+            set_fp4_one(gu, 0, I + 0, 1, 2 * I, H);
+            set_fp4_one(dn, 0, 0, 0, H, I);
+            upload_exact_bank(gu);
+            upload_exact_bank(dn);
+
+            MoeExpertsView experts{};
+            experts.bank = {gu.dev_matrix_view, dn.dev_matrix_view, static_cast<std::uint32_t>(E),
+                            MemoryKind::Device, dev.device_id()};
+            const HostMoeBankRef hbank{&gu.host.parent, &dn.host.parent, nullptr,
+                                       static_cast<std::uint32_t>(E)};
+
+            std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H, 0U);
+            h_x[0] = float_to_bf16_bits_rn(std::ldexp(1.0F, 23));
+            h_x[1] = float_to_bf16_bits_rn(std::ldexp(1.0F, extreme_fb ? -110 : -105));
+
+            std::vector<std::int32_t> h_ids(static_cast<std::size_t>(T) * K);
+            std::vector<float> h_wts(static_cast<std::size_t>(T) * K, 0.0F);
+            for (int t = 0; t < T; ++t) {
+                if (t == 0) {
+                    h_ids[t * K + 0] = 0;
+                    h_wts[t * K + 0] = 1.0F;
+                    for (int j = 1; j < K; ++j) { h_ids[t * K + j] = 1 + j; }
+                } else {
+                    for (int j = 0; j < K; ++j) { h_ids[t * K + j] = 1 + ((t + j) % (E - 1)); }
+                }
+            }
+
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            DeviceBuffer d_ids(dev.device_id(), h_ids.size() * 4U);
+            DeviceBuffer d_wts(dev.device_id(), h_wts.size() * 4U);
+            const std::size_t out_bytes = static_cast<std::size_t>(T) * H * 4U;
+            CanaryDeviceBuffer d_out(dev.device_id(), out_bytes);
+            h2d_sync(d_x.data(), h_x.data(), d_x.size());
+            h2d_sync(d_ids.data(), h_ids.data(), d_ids.size());
+            h2d_sync(d_wts.data(), h_wts.data(), d_wts.size());
+
+            SharedExpertSpec sh_spec{};
+            SharedExpertTerm sh_term{};
+            const std::size_t ws_bytes = routed_moe_workspace_capacity_bytes(
+                spec, sh_spec, ExpertSubsetKind::All, DType::FP32, MoeEpilogue::Write, 1, T);
+            CanaryDeviceBuffer d_ws(dev.device_id(), ws_bytes);
+            poison_u8_ff(d_ws.span(), stream);
+            WorkspaceArena ws(d_ws.span());
+
+            Tensor t_x = make_dev_tensor(d_x, DType::BF16, {H, T});
+            Tensor t_out(d_out.span(), DType::FP32, {H, T});
+            ExpertRoutes routes{make_dev_tensor(d_ids, DType::I32, {K, T}),
+                                make_dev_tensor(d_wts, DType::FP32, {K, T})};
+
+            routed_moe(t_x, spec, experts, routes, {}, sh_term, MoeEpilogue::Write, t_out, ws, exec,
+                       {});
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(d_ws.verify_guards());
+            CHECK(d_out.verify_guards());
+
+            HostSharedExpertRef hsh{};
+            std::vector<double> ref_out;
+            reference_routed_moe_f64(h_x.data(), T, spec, hbank, h_ids.data(), h_wts.data(),
+                                     ExpertSubsetKind::All, nullptr, hsh, MoeEpilogue::Write,
+                                     nullptr, nullptr, 1, static_cast<std::uint32_t>(T), 0U,
+                                     ref_out, nullptr);
+
+            std::vector<float> got(ref_out.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, out_bytes, cudaMemcpyDeviceToHost));
+            CHECK(std::isfinite(got[0]));
+            CHECK(got[0] > 0.0F);
+            CHECK(ref_out[0] > 0.0);
+            CHECK(std::fabs(static_cast<double>(got[0]) - ref_out[0]) <= 1e-2 * std::fabs(ref_out[0]));
+        }
+    }
 }
 
 TEST_CASE("v100 regression: target device properties publish sm_70 adaptive spec defaults") {

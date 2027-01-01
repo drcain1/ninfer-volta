@@ -112,6 +112,17 @@ __device__ __forceinline__ float scale_gu_val(float val, float inv_scale, float 
     return res;
 }
 
+__device__ __forceinline__ float scale_gu_val_finite(float val, float mscale,
+                                                     bool is_mul) noexcept {
+    float f;
+    if (__builtin_expect(try_hoist_gu_scale(1.0f, mscale, is_mul, f), true)) {
+        return val * f;
+    }
+    const double d = static_cast<double>(val);
+    return static_cast<float>(is_mul ? (d * static_cast<double>(mscale))
+                                     : (d / static_cast<double>(mscale)));
+}
+
 __device__ __forceinline__ float scale_dn_val(float val, float inv_scale, float mscale, float coeff,
                                               bool is_mul) noexcept {
     float f;
@@ -636,15 +647,8 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
             gate = common::warp_reduce_sum(gate + g1);
             up   = common::warp_reduce_sum(up + u1);
             if (lane == 0) {
-                float gs = gate * hoisted_f;
-                float us = up * hoisted_f;
-                if (__builtin_expect(!is_normal_f32(gs) && gate != 0.0f, false)) {
-                    gs = __int_as_float(0x7f800000);
-                }
-                if (__builtin_expect(!is_normal_f32(us) && up != 0.0f, false)) {
-                    us = __int_as_float(0x7f800000);
-                }
-                activation[assign * I + r0 + ri * 2] = eval_moe_activation(act_spec, gs, us);
+                activation[assign * I + r0 + ri * 2] =
+                    eval_moe_activation(act_spec, gate * hoisted_f, up * hoisted_f);
             }
         }
     } else {
@@ -672,8 +676,8 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
             gate = common::warp_reduce_sum(gate);
             up   = common::warp_reduce_sum(up);
             if (lane == 0) {
-                gate = scale_gu_val(gate, 1.0f, mat.matrix_scale, is_mul);
-                up   = scale_gu_val(up, 1.0f, mat.matrix_scale, is_mul);
+                gate = scale_gu_val_finite(gate, mat.matrix_scale, is_mul);
+                up   = scale_gu_val_finite(up, mat.matrix_scale, is_mul);
                 activation[assign * I + row] = eval_moe_activation(act_spec, gate, up);
             }
         }
