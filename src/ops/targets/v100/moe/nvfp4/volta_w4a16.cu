@@ -311,6 +311,112 @@ __device__ __forceinline__ void decode_nvfp4_k32_to_smem_x256inv_swiz(uint4* row
     dec_word(w4.w, sc1, 3);
 }
 
+__device__ __forceinline__ void dot_pair_f32_from_bf16_k32_perm(
+    uint4 gw, std::uint16_t gs16, uint4 uw, std::uint16_t us16, const uint4* sx, float& gout,
+    float& uout) noexcept {
+    const float2 gsc = v100_fp8_u16_to_f32x2_x16384(gs16);
+    const float2 usc = v100_fp8_u16_to_f32x2_x16384(us16);
+    auto d16 = [&](unsigned gw0, unsigned gw1, unsigned uw0, unsigned uw1, uint4 xa, uint4 xb,
+                   float& g, float& u) {
+        const unsigned* ha = reinterpret_cast<const unsigned*>(&xa);
+        const unsigned* hb = reinterpret_cast<const unsigned*>(&xb);
+        float gs0 = 0.0f, gs1 = 0.0f, us0 = 0.0f, us1 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float ax    = __uint_as_float(ha[j] << 16);
+            const float ay    = __uint_as_float(ha[j] & 0xffff0000u);
+            const unsigned gb = ((gw0 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (gw0 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (gw0 >> 3) & 0x0e000e00u);
+            const unsigned ub = ((uw0 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (uw0 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (uw0 >> 3) & 0x0e000e00u);
+            const float2 gf   = __half22float2(*reinterpret_cast<const half2*>(&gb));
+            const float2 uf   = __half22float2(*reinterpret_cast<const half2*>(&ub));
+            gs0               = fmaf(ax, gf.x, gs0);
+            gs1               = fmaf(ay, gf.y, gs1);
+            us0               = fmaf(ax, uf.x, us0);
+            us1               = fmaf(ay, uf.y, us1);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float ax    = __uint_as_float(hb[j] << 16);
+            const float ay    = __uint_as_float(hb[j] & 0xffff0000u);
+            const unsigned gb = ((gw1 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (gw1 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (gw1 >> 3) & 0x0e000e00u);
+            const unsigned ub = ((uw1 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (uw1 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (uw1 >> 3) & 0x0e000e00u);
+            const float2 gf   = __half22float2(*reinterpret_cast<const half2*>(&gb));
+            const float2 uf   = __half22float2(*reinterpret_cast<const half2*>(&ub));
+            gs0               = fmaf(ax, gf.x, gs0);
+            gs1               = fmaf(ay, gf.y, gs1);
+            us0               = fmaf(ax, uf.x, us0);
+            us1               = fmaf(ay, uf.y, us1);
+        }
+        g = gs0 + gs1;
+        u = us0 + us1;
+    };
+    float g0, u0, g1, u1;
+    d16(gw.x, gw.y, uw.x, uw.y, sx[0], sx[1], g0, u0);
+    d16(gw.z, gw.w, uw.z, uw.w, sx[2], sx[3], g1, u1);
+    gout = fmaf(g0, gsc.x, g1 * gsc.y);
+    uout = fmaf(u0, usc.x, u1 * usc.y);
+}
+
+__device__ __forceinline__ void dot_pair_f32_from_fp16_k32_perm(
+    uint4 gw, std::uint16_t gs16, uint4 uw, std::uint16_t us16, const uint4* sx, float& gout,
+    float& uout) noexcept {
+    const float2 gsc = v100_fp8_u16_to_f32x2_x16384(gs16);
+    const float2 usc = v100_fp8_u16_to_f32x2_x16384(us16);
+    auto d16 = [&](unsigned gw0, unsigned gw1, unsigned uw0, unsigned uw1, uint4 xa, uint4 xb,
+                   float& g, float& u) {
+        const half2* ha = reinterpret_cast<const half2*>(&xa);
+        const half2* hb = reinterpret_cast<const half2*>(&xb);
+        float gs0 = 0.0f, gs1 = 0.0f, us0 = 0.0f, us1 = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 af   = __half22float2(ha[j]);
+            const unsigned gb = ((gw0 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (gw0 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (gw0 >> 3) & 0x0e000e00u);
+            const unsigned ub = ((uw0 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (uw0 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (uw0 >> 3) & 0x0e000e00u);
+            const float2 gf   = __half22float2(*reinterpret_cast<const half2*>(&gb));
+            const float2 uf   = __half22float2(*reinterpret_cast<const half2*>(&ub));
+            gs0               = fmaf(af.x, gf.x, gs0);
+            gs1               = fmaf(af.y, gf.y, gs1);
+            us0               = fmaf(af.x, uf.x, us0);
+            us1               = fmaf(af.y, uf.y, us1);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 af   = __half22float2(hb[j]);
+            const unsigned gb = ((gw1 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (gw1 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (gw1 >> 3) & 0x0e000e00u);
+            const unsigned ub = ((uw1 << (12 - 4 * j)) & 0x80008000u) |
+                                (j < 3 ? (uw1 << (9 - 4 * j)) & 0x0e000e00u
+                                       : (uw1 >> 3) & 0x0e000e00u);
+            const float2 gf   = __half22float2(*reinterpret_cast<const half2*>(&gb));
+            const float2 uf   = __half22float2(*reinterpret_cast<const half2*>(&ub));
+            gs0               = fmaf(af.x, gf.x, gs0);
+            gs1               = fmaf(af.y, gf.y, gs1);
+            us0               = fmaf(af.x, uf.x, us0);
+            us1               = fmaf(af.y, uf.y, us1);
+        }
+        g = gs0 + gs1;
+        u = us0 + us1;
+    };
+    float g0, u0, g1, u1;
+    d16(gw.x, gw.y, uw.x, uw.y, sx[0], sx[1], g0, u0);
+    d16(gw.z, gw.w, uw.z, uw.w, sx[2], sx[3], g1, u1);
+    gout = fmaf(g0, gsc.x, g1 * gsc.y);
+    uout = fmaf(u0, usc.x, u1 * usc.y);
+}
+
 __device__ __forceinline__ float dot_f32_from_fp16_k16_perm(unsigned w0, unsigned w1, uint4 xa,
                                                             uint4 xb) noexcept {
     const half2* ha = reinterpret_cast<const half2*>(&xa);
@@ -506,51 +612,32 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
     std::uint16_t us_c      = __ldg(reinterpret_cast<const std::uint16_t*>(u_sc0));
 
     __shared__ uint4 s_x[x_vectors];
-    __shared__ float s_inv[64];
-    bool quad_fb = false;
+    bool elem_fb = false;
     {
         const uint4 raw_x = __ldg(
             reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * H) + tid);
-        unsigned my_max = 0u;
         const unsigned ws[4]{raw_x.x, raw_x.y, raw_x.z, raw_x.w};
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            my_max = max(my_max, max(ws[j] & 0x7fffu, (ws[j] >> 16) & 0x7fffu));
+            const unsigned lo = ws[j] & 0x7fffu;
+            const unsigned hi = (ws[j] >> 16) & 0x7fffu;
+            elem_fb |= (lo >= 0x6f80u) || (lo > 0u && lo < 0x0b00u);
+            elem_fb |= (hi >= 0x6f80u) || (hi > 0u && hi < 0x0b00u);
         }
-        my_max  = max(my_max, __shfl_xor_sync(0xffffffffu, my_max, 1));
-        my_max  = max(my_max, __shfl_xor_sync(0xffffffffu, my_max, 2));
-        quad_fb = (my_max >= 0x7f80u) || (my_max > 0u && my_max < 0x0880u);
-        if (__builtin_expect(!quad_fb, true)) {
-            float sc_x  = 1.0f;
-            float inv_x = 1.0f;
-            if (my_max > 0u) {
-                const int exp_m = static_cast<int>(my_max >> 7) - 127;
-                const int sh    = max(-113, min(124, 14 - exp_m));
-                sc_x            = __uint_as_float(static_cast<unsigned>(sh + 127) << 23);
-                inv_x           = __uint_as_float(static_cast<unsigned>(127 - sh) << 23);
-            }
-            const auto* bf = reinterpret_cast<const __nv_bfloat16*>(&raw_x);
-            __align__(16) half2 h[4];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                h[j] = __floats2half2_rn(__bfloat162float(bf[j]) * sc_x,
-                                         __bfloat162float(bf[j + 4]) * sc_x);
-            }
-            s_x[tid] = *reinterpret_cast<const uint4*>(h);
-            if ((tid & 3) == 0) { s_inv[tid >> 2] = inv_x; }
-        }
+        s_x[tid] = make_uint4((ws[0] & 0xffffu) | ((ws[2] & 0xffffu) << 16),
+                              (ws[0] >> 16) | (ws[2] & 0xffff0000u),
+                              (ws[1] & 0xffffu) | ((ws[3] & 0xffffu) << 16),
+                              (ws[1] >> 16) | (ws[3] & 0xffff0000u));
     }
     float hoisted_f = 0.0f;
     const bool use_hoisted =
         try_hoist_gu_scale(1.0f, mat.matrix_scale, is_mul, hoisted_f);
-    const bool any_fb = (__syncthreads_or(quad_fb ? 1 : 0) != 0) || !use_hoisted;
+    const bool any_fb = (__syncthreads_or(elem_fb ? 1 : 0) != 0) || !use_hoisted;
 
     if (__builtin_expect(!any_fb, true)) {
-        const float inv0 = s_inv[lane];
-        const float inv1 = s_inv[32 + lane];
-        const int g2_1   = 32 + lane;
+        const int g2_1 = 32 + lane;
 
-#pragma unroll
+#pragma unroll 1
         for (int ri = 0; ri < RowsPerWarp; ++ri) {
             constexpr int kRowCodeStep  = 2 * (H / 2);
             constexpr int kRowScaleStep = static_cast<int>(
@@ -568,18 +655,7 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
                 u_sc0 + ri * kRowScaleStep + kHalfScaleOff));
 
             float gate, up;
-            {
-                const float2 gsc = v100_fp8_u16_to_f32x2_x16384(gs_c);
-                const float2 usc = v100_fp8_u16_to_f32x2_x16384(us_c);
-                const uint4 a0   = s_x[lane * 4 + 0];
-                const uint4 a1   = s_x[lane * 4 + 1];
-                gate             = dot_f32_from_fp16_k16_perm(gw_c.x, gw_c.y, a0, a1) * gsc.x;
-                up               = dot_f32_from_fp16_k16_perm(uw_c.x, uw_c.y, a0, a1) * usc.x;
-                const uint4 a2   = s_x[lane * 4 + 2];
-                const uint4 a3   = s_x[lane * 4 + 3];
-                gate = fmaf(dot_f32_from_fp16_k16_perm(gw_c.z, gw_c.w, a2, a3), gsc.y, gate) * inv0;
-                up   = fmaf(dot_f32_from_fp16_k16_perm(uw_c.z, uw_c.w, a2, a3), usc.y, up) * inv0;
-            }
+            dot_pair_f32_from_bf16_k32_perm(gw_c, gs_c, uw_c, us_c, &s_x[lane * 4], gate, up);
             if constexpr (RowsPerWarp > 1) {
                 if (ri + 1 < RowsPerWarp) {
                     gw_c = __ldcs(reinterpret_cast<const uint4*>(
@@ -592,22 +668,10 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
                         u_sc0 + (ri + 1) * kRowScaleStep));
                 }
             }
-            {
-                const float2 gsc = v100_fp8_u16_to_f32x2_x16384(gs_n);
-                const float2 usc = v100_fp8_u16_to_f32x2_x16384(us_n);
-                const uint4 a0   = s_x[g2_1 * 4 + 0];
-                const uint4 a1   = s_x[g2_1 * 4 + 1];
-                float g1         = dot_f32_from_fp16_k16_perm(gw_n.x, gw_n.y, a0, a1) * gsc.x;
-                float u1         = dot_f32_from_fp16_k16_perm(uw_n.x, uw_n.y, a0, a1) * usc.x;
-                const uint4 a2   = s_x[g2_1 * 4 + 2];
-                const uint4 a3   = s_x[g2_1 * 4 + 3];
-                g1               = fmaf(dot_f32_from_fp16_k16_perm(gw_n.z, gw_n.w, a2, a3), gsc.y, g1);
-                u1               = fmaf(dot_f32_from_fp16_k16_perm(uw_n.z, uw_n.w, a2, a3), usc.y, u1);
-                gate             = fmaf(g1, inv1, gate);
-                up               = fmaf(u1, inv1, up);
-            }
-            gate = common::warp_reduce_sum(gate);
-            up   = common::warp_reduce_sum(up);
+            float g1, u1;
+            dot_pair_f32_from_bf16_k32_perm(gw_n, gs_n, uw_n, us_n, &s_x[g2_1 * 4], g1, u1);
+            gate = common::warp_reduce_sum(gate + g1);
+            up   = common::warp_reduce_sum(up + u1);
             if (lane == 0) {
                 float gs = gate * hoisted_f;
                 float us = up * hoisted_f;
@@ -1796,14 +1860,8 @@ __global__ __launch_bounds__(256, 3) void grouped_gate_up_decode_k256_v100(
                 u_sc0 + ri * kRow32ScaleStep + kHalfScaleOff));
 
             float gate, up;
-            {
-                const uint4 a0 = smem.c1.x_u4[lane * 4 + 0];
-                const uint4 a1 = smem.c1.x_u4[lane * 4 + 1];
-                const uint4 a2 = smem.c1.x_u4[lane * 4 + 2];
-                const uint4 a3 = smem.c1.x_u4[lane * 4 + 3];
-                gate           = dot_f32_from_fp16_k32_perm(gw_c, gs_c, a0, a1, a2, a3);
-                up             = dot_f32_from_fp16_k32_perm(uw_c, us_c, a0, a1, a2, a3);
-            }
+            dot_pair_f32_from_fp16_k32_perm(gw_c, gs_c, uw_c, us_c, &smem.c1.x_u4[lane * 4], gate,
+                                            up);
             if (ri + 1 < 4) {
                 gw_c = __ldcs(reinterpret_cast<const uint4*>(g_code0 + (ri + 1) * kRow32CodeStep));
                 gs_c = __ldg(reinterpret_cast<const std::uint16_t*>(
@@ -1812,16 +1870,11 @@ __global__ __launch_bounds__(256, 3) void grouped_gate_up_decode_k256_v100(
                 us_c = __ldg(reinterpret_cast<const std::uint16_t*>(
                     u_sc0 + (ri + 1) * kRow32ScaleStep));
             }
-            {
-                const uint4 a0 = smem.c1.x_u4[g2_1 * 4 + 0];
-                const uint4 a1 = smem.c1.x_u4[g2_1 * 4 + 1];
-                const uint4 a2 = smem.c1.x_u4[g2_1 * 4 + 2];
-                const uint4 a3 = smem.c1.x_u4[g2_1 * 4 + 3];
-                gate += dot_f32_from_fp16_k32_perm(gw_n, gs_n, a0, a1, a2, a3);
-                up += dot_f32_from_fp16_k32_perm(uw_n, us_n, a0, a1, a2, a3);
-            }
-            gate = common::warp_reduce_sum(gate);
-            up   = common::warp_reduce_sum(up);
+            float g1, u1;
+            dot_pair_f32_from_fp16_k32_perm(gw_n, gs_n, uw_n, us_n, &smem.c1.x_u4[g2_1 * 4], g1,
+                                            u1);
+            gate = common::warp_reduce_sum(gate + g1);
+            up   = common::warp_reduce_sum(up + u1);
             if (lane == 0) {
                 const float gv = gate * hf;
                 const float uv = up * hf;
