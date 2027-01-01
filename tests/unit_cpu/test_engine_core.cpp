@@ -889,6 +889,103 @@ TEST_CASE("Speculation recovers from a zero budget and large batches keep full w
     }
 }
 
+TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes active rows") {
+    SchedulerPolicy policy{};
+    policy.speculative.enabled                    = true;
+    policy.speculative.max_draft_tokens           = 7;
+    policy.speculative.max_accept_to_shrink       = 0.35;
+    policy.speculative.max_adaptive_verify_tokens = 16;
+
+    ModelSpec model{};
+    model.max_batch_size   = 8;
+    model.max_draft_tokens = 7;
+
+    auto plan_for = [&](std::span<const SchedulableSeq> active, const SchedulerPolicy& p) {
+        const auto offer = StepScheduler(p).build_offer(0, 1, ServingRole::Unified, false, false,
+                                                        active, model, 0);
+        auto env = DomainPlanner().plan_step(1, 0, std::span{&offer, 1}, model, p, 0, false);
+        REQUIRE(env.has_value());
+        return env->replica_commands.front();
+    };
+
+    auto make_seq = [](std::uint32_t id, std::uint32_t cur, std::uint32_t max_b,
+                       std::uint32_t max_out = 64) {
+        SchedulableSeq s{};
+        s.request_id        = id;
+        s.is_decode_ready   = true;
+        s.max_output_tokens = max_out;
+        s.draft_budget      = cur;
+        s.max_draft_budget  = max_b;
+        return s;
+    };
+
+    // B=1 stays uncapped at K=7.
+    {
+        std::vector<SchedulableSeq> active{make_seq(1, 7, 7)};
+        const auto cmd = plan_for(active, policy);
+        CHECK(cmd.verify_width == 8);
+        CHECK(cmd.work[0].draft_budget == 7);
+    }
+
+    // B=3 caps K to floor(16/3)-1 = 4 (T=15<=16) and promotes active row 1 while leaving paused row 2 at 0.
+    {
+        std::vector<SchedulableSeq> active{
+            make_seq(1, 7, 7),
+            make_seq(2, 2, 7),
+            make_seq(3, 0, 7),
+        };
+        const auto cmd = plan_for(active, policy);
+        CHECK(cmd.verify_width == 5);
+        CHECK(cmd.work[0].draft_budget == 4);
+        CHECK(cmd.work[1].draft_budget == 4);
+        CHECK(cmd.work[2].draft_budget == 0);
+    }
+
+    // B=4 caps K to floor(16/4)-1 = 3 (T=16), promotes active rows within their output cap, keeps paused rows at 0.
+    {
+        std::vector<SchedulableSeq> active{
+            make_seq(1, 7, 7, 64),
+            make_seq(2, 1, 7, 64),
+            make_seq(3, 1, 7, 3),
+            make_seq(4, 0, 7, 64),
+        };
+        const auto cmd = plan_for(active, policy);
+        CHECK(cmd.verify_width == 4);
+        CHECK(cmd.work[0].draft_budget == 3);
+        CHECK(cmd.work[1].draft_budget == 3);
+        CHECK(cmd.work[2].draft_budget == 2);
+        CHECK(cmd.work[3].draft_budget == 0);
+    }
+
+    // Disabled adaptive mode (max_accept_to_shrink < 0) keeps static K=7 at B=4.
+    {
+        SchedulerPolicy fixed = policy;
+        fixed.speculative.max_accept_to_shrink = -1.0;
+        std::vector<SchedulableSeq> active{
+            make_seq(1, 7, 7),
+            make_seq(2, 7, 7),
+            make_seq(3, 7, 7),
+            make_seq(4, 7, 7),
+        };
+        const auto cmd = plan_for(active, fixed);
+        CHECK(cmd.verify_width == 8);
+        for (const auto& w : cmd.work) CHECK(w.draft_budget == 7);
+    }
+
+    // Floor prevents K=0 fallback on moderate acceptance (0.20) while still falling to 0 when broken (<0.05).
+    {
+        SchedulerPolicy floored = policy;
+        floored.speculative.ewma_alpha                = 1.0;
+        floored.speculative.min_adaptive_draft_tokens = 2;
+        AdaptiveSpecState st{};
+        st.reset(7);
+        for (int i = 0; i < 8; ++i) st.observe(5, 1, floored.speculative);
+        CHECK(st.current_budget == 2);
+        for (int i = 0; i < 3; ++i) st.observe(5, 0, floored.speculative);
+        CHECK(st.current_budget == 0);
+    }
+}
+
 TEST_CASE("Grammar rejection is distinguished from a fully approved speculative prefix") {
     auto compiler = make_byte_grammar_compiler();
     EngineConfig cfg;

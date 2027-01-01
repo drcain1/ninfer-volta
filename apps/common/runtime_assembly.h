@@ -61,8 +61,8 @@ struct EngineRuntimeOverrides {
     engine::BatchShapePolicy batch_shape   = engine::BatchShapePolicy::GraphBucketFirst;
     std::uint32_t min_pp_chunk_tokens      = 512;
     bool spec_adaptive                     = true;
-    double spec_min_accept_to_expand       = 0.45;
-    double spec_max_accept_to_shrink       = 0.20;
+    std::optional<double> spec_min_accept_to_expand{};
+    std::optional<double> spec_max_accept_to_shrink{};
     std::optional<engine::BudgetPolicy> budget_policy{};
     std::optional<std::uint32_t> itl_prefill_chunk_cap{};
     std::optional<std::uint32_t> prefill_decode_credit_tokens{};

@@ -1,6 +1,7 @@
 #include "ninfer/engine/scheduler.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 namespace ninfer::engine {
@@ -87,38 +88,59 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
     const std::uint32_t limit = std::min<std::uint32_t>(
         max_batch, static_cast<std::uint32_t>(offer.decode_candidates.size()));
 
+    const bool adaptive_batched = offer.speculative_enabled &&
+                                  policy.speculative.max_accept_to_shrink >= 0.0 &&
+                                  limit >= 2U && limit <= kAdaptiveSpecBatchLimit;
+    const std::uint32_t batch_cap =
+        (adaptive_batched && policy.speculative.max_adaptive_verify_tokens > 0U)
+            ? ((policy.speculative.max_adaptive_verify_tokens / limit) > 2U
+                   ? ((policy.speculative.max_adaptive_verify_tokens / limit) - 1U)
+                   : 1U)
+            : 0U;
+
+    auto clamp_draft_budget = [&](const SchedulableSeq& s, std::uint32_t budget) noexcept {
+        if (budget == 0U) return 0U;
+        if (s.max_output_tokens > 0U) {
+            const std::uint32_t rem_out =
+                s.max_output_tokens > s.generated_tokens
+                    ? (s.max_output_tokens - s.generated_tokens)
+                    : 0U;
+            budget = rem_out > 1U ? std::min(budget, rem_out - 1U) : 0U;
+        }
+        if (model_spec.max_context_tokens > 0U) {
+            const std::uint32_t rem_ctx =
+                model_spec.max_context_tokens > s.computed_tokens
+                    ? (model_spec.max_context_tokens - s.computed_tokens)
+                    : 0U;
+            budget = rem_ctx > 1U ? std::min(budget, rem_ctx - 1U) : 0U;
+        }
+        if (s.has_grammar) {
+            // GrammarSession::kMaxLookahead == 32 (1 base + up to 31 drafts).
+            budget = std::min<std::uint32_t>(budget, 31U);
+        }
+        return budget;
+    };
+
     bool any_spec           = false;
     std::uint32_t max_draft = 0;
+    std::array<std::uint32_t, kAdaptiveSpecBatchLimit> seq_caps{};
 
     cmd.work.reserve(limit);
     for (std::uint32_t i = 0; i < limit; ++i) {
         const auto& s = offer.decode_candidates[i];
         model::SequenceStepWork w;
-        w.request_id        = s.request_id;
-        w.seq_id            = s.seq_id;
+        w.request_id = s.request_id;
+        w.seq_id     = s.seq_id;
         std::uint32_t eff_draft =
             offer.speculative_enabled
                 ? (limit > kAdaptiveSpecBatchLimit ? s.max_draft_budget : s.draft_budget)
                 : 0U;
-        if (eff_draft > 0) {
-            if (s.max_output_tokens > 0) {
-                const std::uint32_t rem_out =
-                    s.max_output_tokens > s.generated_tokens
-                        ? (s.max_output_tokens - s.generated_tokens)
-                        : 0U;
-                eff_draft = rem_out > 1U ? std::min(eff_draft, rem_out - 1U) : 0U;
-            }
-            if (model_spec.max_context_tokens > 0) {
-                const std::uint32_t rem_ctx =
-                    model_spec.max_context_tokens > s.computed_tokens
-                        ? (model_spec.max_context_tokens - s.computed_tokens)
-                        : 0U;
-                eff_draft = rem_ctx > 1U ? std::min(eff_draft, rem_ctx - 1U) : 0U;
-            }
-            if (s.has_grammar) {
-                // GrammarSession::kMaxLookahead == 32 (1 base + up to 31 drafts).
-                eff_draft = std::min<std::uint32_t>(eff_draft, 31U);
-            }
+        if (batch_cap > 0U && eff_draft > batch_cap) { eff_draft = batch_cap; }
+        eff_draft = clamp_draft_budget(s, eff_draft);
+        if (adaptive_batched) {
+            std::uint32_t cap = s.max_draft_budget > 0U ? s.max_draft_budget : s.draft_budget;
+            if (batch_cap > 0U && cap > batch_cap) { cap = batch_cap; }
+            seq_caps[i] = clamp_draft_budget(s, cap);
         }
         w.kind             = eff_draft > 0 ? model::SequenceWorkKind::SpecVerify
                                            : model::SequenceWorkKind::Decode;
@@ -133,6 +155,15 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
             max_draft      = std::max(max_draft, eff_draft);
         }
         cmd.work.push_back(std::move(w));
+    }
+
+    if (adaptive_batched && any_spec) {
+        for (std::uint32_t i = 0; i < limit; ++i) {
+            auto& w = cmd.work[i];
+            if (w.draft_budget > 0U && w.draft_budget < max_draft) {
+                w.draft_budget = std::min(max_draft, seq_caps[i]);
+            }
+        }
     }
 
     cmd.mode         = any_spec ? model::StepMode::SpeculativeVerify : model::StepMode::Decode;
@@ -275,7 +306,9 @@ void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
     const double rate =
         static_cast<double>(std::min(accepted, proposed)) / static_cast<double>(proposed);
     ewma_accept_rate = policy.ewma_alpha * rate + (1.0 - policy.ewma_alpha) * ewma_accept_rate;
-    if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > 0) {
+    const std::uint32_t floor_budget =
+        (ewma_accept_rate < 0.05) ? 0U : std::min(policy.min_adaptive_draft_tokens, max_budget);
+    if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > floor_budget) {
         --current_budget;
     } else if (ewma_accept_rate >= policy.min_accept_to_expand && current_budget < max_budget) {
         ++current_budget;

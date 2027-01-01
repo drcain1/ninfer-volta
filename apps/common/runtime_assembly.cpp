@@ -117,11 +117,28 @@ void apply_engine_overrides(engine::SchedulerPolicy& scheduler,
     scheduler.max_prefill_decode_credit_steps =
         overrides.max_prefill_decode_credit_steps.value_or(scheduler.max_prefill_decode_credit_steps);
     if (overrides.spec_adaptive) {
-        scheduler.speculative.min_accept_to_expand = overrides.spec_min_accept_to_expand;
-        scheduler.speculative.max_accept_to_shrink = overrides.spec_max_accept_to_shrink;
+#if defined(NINFER_TARGET_V100)
+        constexpr double kDefaultSpecMinExpand               = 0.45;
+        constexpr double kDefaultSpecMaxShrink               = 0.35;
+        constexpr std::uint32_t kDefaultAdaptiveVerifyTokens = 16U;
+        constexpr std::uint32_t kDefaultMinAdaptiveDraft     = 2U;
+#else
+        constexpr double kDefaultSpecMinExpand               = 0.45;
+        constexpr double kDefaultSpecMaxShrink               = 0.20;
+        constexpr std::uint32_t kDefaultAdaptiveVerifyTokens = 0U;
+        constexpr std::uint32_t kDefaultMinAdaptiveDraft     = 0U;
+#endif
+        scheduler.speculative.min_accept_to_expand =
+            overrides.spec_min_accept_to_expand.value_or(kDefaultSpecMinExpand);
+        scheduler.speculative.max_accept_to_shrink =
+            overrides.spec_max_accept_to_shrink.value_or(kDefaultSpecMaxShrink);
+        scheduler.speculative.max_adaptive_verify_tokens = kDefaultAdaptiveVerifyTokens;
+        scheduler.speculative.min_adaptive_draft_tokens  = kDefaultMinAdaptiveDraft;
     } else {
-        scheduler.speculative.min_accept_to_expand = 0.0;
-        scheduler.speculative.max_accept_to_shrink = -1.0;
+        scheduler.speculative.min_accept_to_expand       = 0.0;
+        scheduler.speculative.max_accept_to_shrink       = -1.0;
+        scheduler.speculative.max_adaptive_verify_tokens = 0U;
+        scheduler.speculative.min_adaptive_draft_tokens  = 0U;
     }
 }
 
@@ -1247,11 +1264,13 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         if (et.contains("spec_min_expand")) {
             out.engine_overrides.spec_min_accept_to_expand =
-                et.f64_or("spec_min_expand", out.engine_overrides.spec_min_accept_to_expand);
+                et.f64_or("spec_min_expand",
+                          out.engine_overrides.spec_min_accept_to_expand.value_or(0.45));
         }
         if (et.contains("spec_max_shrink")) {
             out.engine_overrides.spec_max_accept_to_shrink =
-                et.f64_or("spec_max_shrink", out.engine_overrides.spec_max_accept_to_shrink);
+                et.f64_or("spec_max_shrink",
+                          out.engine_overrides.spec_max_accept_to_shrink.value_or(0.20));
         }
     }
 

@@ -35,7 +35,7 @@ graph = true
 warmup = true
 prefix_cache = true
 overlap = true
-spec_adaptive = false
+spec_adaptive = true
 
 [observability]
 log_level = "info"
