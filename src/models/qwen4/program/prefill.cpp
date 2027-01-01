@@ -63,6 +63,7 @@ void Qwen4StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
 
 StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
                                                    const EnvelopeSyncInfo& si) {
+    sync_background_state_work(ctx.compute_stream);
     const auto& cmd  = ctx.command;
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;

@@ -174,7 +174,29 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
 
+    // The next target joins the shared replay arena. Fold inputs belong to their flight.
+    // A stream wait consumes the dependency without retiring the older flight.
+    struct FoldFlight {
+        CompletionEvent done;
+        MemorySpan metadata;
+        mutable bool outstanding = false;
+    };
+    std::optional<DeviceStream> spec_fold_stream_;
+    CompletionEvent spec_fold_ready_event_;
+    DeviceBuffer fold_metadata_;
+    std::vector<FoldFlight> fold_flights_;
+    FoldFlight* pending_fold_ = nullptr;
+    mutable GpuStepFailure fold_failure_{UINT32_MAX, {}};
+
     explicit Qwen4StepExecutor(Qwen4InstanceState& state);
+    ~Qwen4StepExecutor() override;
+    void sync_background_state_work(const ExecutionView& compute_stream) override;
+
+    [[nodiscard]] static bool supports_async_spec_fold(const Qwen4InstanceState& state) noexcept;
+    [[nodiscard]] static std::size_t fold_metadata_offset_stride(std::int32_t max_graph_b) noexcept;
+    [[nodiscard]] static std::size_t fold_metadata_slot_bytes(std::int32_t max_graph_b) noexcept;
+    [[nodiscard]] static std::size_t
+    required_fold_metadata_bytes(const Qwen4InstanceState& state) noexcept;
 
     [[nodiscard]] static std::size_t
     required_graph_scratch_bytes(const Qwen4Config& cfg, std::int32_t max_graph_b,
@@ -230,7 +252,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
                                 ResidualContinuation& cont, const Tensor& embedding,
                                 WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                 const ExecutionView& exec);
+                                 const ExecutionView& exec, std::uint32_t flight_slot);
     StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
                                               const BatchedStepBinding& b);
 

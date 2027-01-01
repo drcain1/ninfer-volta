@@ -1,5 +1,6 @@
 #include "qwen4/program/internal.h"
 
+#include "ninfer/core/transfer.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sequence.h"
@@ -120,6 +121,9 @@ void Qwen4StepExecutor::run_spec_prepare_inputs(const BatchedStepBinding& b,
 void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
                                                 const BatchedStepBinding& b, WorkspaceArena& ws,
                                                 const ExecutionView& exec) {
+    // Proposal consumes only draft state. Target now reuses the main replay
+    // storage and reads the previous live GDN/QSA/PLE state.
+    sync_background_state_work(exec);
     const auto& rid         = st.topo.rank(st.config.rank);
     const std::int32_t B    = b.B;
     const std::int32_t W    = b.W;
@@ -244,6 +248,7 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
                                                const BatchedStepBinding& b,
                                                ResidualContinuation& cont, WorkspaceArena& ws,
                                                const ExecutionView& exec) {
+    sync_background_state_work(exec);
     const auto& rid         = st.topo.rank(st.config.rank);
     const std::int32_t B    = b.B;
     const std::int32_t W    = b.W;
@@ -407,7 +412,8 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
 }
 
 void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                                const ExecutionView& exec) {
+                                                const ExecutionView& exec,
+                                                std::uint32_t flight_slot) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
     const std::int32_t W = b.W;
@@ -470,6 +476,7 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
 
     // 4/64 Dual-Boundary Checkpoint Folding BEFORE live state mutation overwrites src_state_offset!
     if (!b.view.captures.empty()) {
+        sync_background_state_work(exec);
         for (const auto& cap : b.view.captures) {
             st.text_exec->fold_speculative_checkpoint_row(
                 replay, b.ctx_views.arena, b.ctx_views.image_bytes, cap.row,
@@ -527,8 +534,13 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
                                          lic_cnt, ws, exec, df2_cids_v, df2_pq_v, &lp);
     };
 
+    const bool async_fold = spec_fold_stream_.has_value() && rid.pp.size == 1U &&
+                            b.view.captures.empty() && !b.is_zero_src && !st.offload_moe;
+
     auto run_fold_commit_align = [&]() {
-        st.text_exec->fold_speculative_state(replay, b.view.state(b.ctx_views), lic_cnt, exec);
+        if (!async_fold) {
+            st.text_exec->fold_speculative_state(replay, b.view.state(b.ctx_views), lic_cnt, exec);
+        }
         if (!st.weights.owns_lm_head) { return; }
         Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
@@ -577,6 +589,27 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         } else {
             run_verify_head();
             run_fold_commit_align();
+        }
+        if (async_fold) {
+            sync_background_state_work(exec);
+            auto& flight                 = fold_flights_[flight_slot];
+            const auto& metadata         = flight.metadata;
+            const std::size_t off_stride = fold_metadata_offset_stride(st.max_graph_batch);
+            const std::size_t off_bytes  = static_cast<std::size_t>(B) * sizeof(std::int64_t);
+            Tensor src(metadata.subspan(0U, off_bytes), DType::I64, {B});
+            Tensor dst(metadata.subspan(off_stride, off_bytes), DType::I64, {B});
+            Tensor counts(metadata.subspan(2U * off_stride, lic_cnt.bytes()), DType::I32, {B});
+            copy_bytes_async(src.memory_span(), b.view.src_state_offsets.const_memory_span(), exec);
+            copy_bytes_async(dst.memory_span(), b.view.dst_state_offsets.const_memory_span(), exec);
+            copy_bytes_async(counts.memory_span(), lic_cnt.const_memory_span(), exec);
+            spec_fold_ready_event_.record(exec);
+            const auto fold_exec = spec_fold_stream_->view();
+            spec_fold_ready_event_.wait(fold_exec);
+            st.text_exec->fold_speculative_state(replay, b.ctx_views.state(src, dst), counts,
+                                                 fold_exec);
+            flight.done.record(fold_exec);
+            flight.outstanding = true;
+            pending_fold_      = &flight;
         }
         return;
     }
@@ -637,7 +670,7 @@ StepSubmitStatus Qwen4StepExecutor::finish_spec_after_target(const GpuStepContex
         return StepSubmitStatus::AwaitingDecision;
     }
 
-    run_spec_decision_stage(b, ws, exec);
+    run_spec_decision_stage(b, ws, exec, cmd.flight_slot);
     slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
     enqueue_batched_output_d2h(cmd.flight_slot, b, ctx.output_staging, exec);
     return StepSubmitStatus::Completed;

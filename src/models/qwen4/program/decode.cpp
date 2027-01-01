@@ -73,6 +73,34 @@ std::size_t Qwen4StepExecutor::required_graph_scratch_bytes(
     return align_up(std::max<std::size_t>(256U, a.peak_bytes()), 256U);
 }
 
+bool Qwen4StepExecutor::supports_async_spec_fold(const Qwen4InstanceState& state) noexcept {
+    const std::int32_t max_w =
+        std::max<std::int32_t>(1, static_cast<std::int32_t>(state.config.draft_tokens + 1U));
+    return max_w > 1 && state.topo.rank(state.config.rank).pp.size == 1U && !state.offload_moe &&
+           (state.ctx_layout.local_gdn_layers > 0U || state.ctx_layout.local_qsa_layers > 0U ||
+            state.ctx_layout.local_owns_ple_layer);
+}
+
+std::size_t Qwen4StepExecutor::fold_metadata_offset_stride(std::int32_t max_graph_b) noexcept {
+    return align_up(
+        static_cast<std::size_t>(std::max<std::int32_t>(1, max_graph_b)) * sizeof(std::int64_t),
+        256U);
+}
+
+std::size_t Qwen4StepExecutor::fold_metadata_slot_bytes(std::int32_t max_graph_b) noexcept {
+    const std::size_t off_stride = fold_metadata_offset_stride(max_graph_b);
+    const std::size_t cnt_stride = align_up(
+        static_cast<std::size_t>(std::max<std::int32_t>(1, max_graph_b)) * sizeof(std::int32_t),
+        256U);
+    return 2U * off_stride + cnt_stride;
+}
+
+std::size_t
+Qwen4StepExecutor::required_fold_metadata_bytes(const Qwen4InstanceState& state) noexcept {
+    if (!supports_async_spec_fold(state)) { return 0U; }
+    return fold_metadata_slot_bytes(state.max_graph_batch) * state.max_flight_slots;
+}
+
 Qwen4StepExecutor::Qwen4StepExecutor(Qwen4InstanceState& state)
     : GpuStepExecutor(state.ple_driver ? &state.ple_driver->unrecoverable_error() : nullptr),
       st(state),
@@ -135,7 +163,41 @@ Qwen4StepExecutor::Qwen4StepExecutor(Qwen4InstanceState& state)
         }
     }
 
+    if (supports_async_spec_fold(st)) {
+        spec_fold_stream_.emplace(st.dev_ctx);
+        spec_fold_ready_event_        = CompletionEvent(st.dev_ctx);
+        const std::size_t slot_stride = fold_metadata_slot_bytes(st.max_graph_batch);
+        fold_metadata_ = DeviceBuffer(st.config.device_id, slot_stride * st.max_flight_slots);
+        fold_flights_.reserve(st.max_flight_slots);
+        for (std::uint32_t i = 0; i < st.max_flight_slots; ++i) {
+            fold_flights_.push_back({CompletionEvent(st.dev_ctx),
+                                     fold_metadata_.span().subspan(i * slot_stride, slot_stride),
+                                     false});
+        }
+    }
+
     bind_graph_scratch();
+}
+
+Qwen4StepExecutor::~Qwen4StepExecutor() {
+    if (!spec_fold_stream_) { return; }
+    try {
+        // Also drain a partially submitted fold if a launch or event record failed.
+        spec_fold_ready_event_.record(spec_fold_stream_->view());
+        spec_fold_ready_event_.synchronize();
+    } catch (...) {
+        device_synchronize(st.dev_ctx.device_id());
+    }
+}
+
+void Qwen4StepExecutor::sync_background_state_work(const ExecutionView& compute_stream) {
+    // Sequence release itself does not touch the state. ContextStore already
+    // fences reuse with this flight's compute epoch, advanced only after
+    // is_step_retired observes done. Join only at an actual state dependency.
+    if (pending_fold_) {
+        pending_fold_->done.wait(compute_stream);
+        pending_fold_ = nullptr;
+    }
 }
 
 void Qwen4StepExecutor::bind_graph_scratch() {
@@ -447,6 +509,8 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
     auto& ws               = ctx.workspace;
     const auto& rid        = st.topo.rank(st.config.rank);
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
+
+    if (cmd.mode != model::StepMode::SpeculativeVerify) { sync_background_state_work(exec); }
 
     const bool zero_src_pure_decode =
         is_zero_src && si.coupled && !si.domain_is_spec && !si.domain_any_ragged &&
@@ -1153,14 +1217,30 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
 }
 
 void Qwen4StepExecutor::on_cancel_step(std::uint32_t flight_slot) noexcept {
+    // Backend teardown still polls is_step_retired for cancelled flights.
+    try {
+        sync_background_state_work(st.dev_ctx.compute_view());
+    } catch (...) {
+        fold_failure_ = {flight_slot, std::current_exception()};
+    }
     if (flight_slot < pending_ple.size()) { pending_ple[flight_slot].phase = PendingPlePhase::None; }
     if (flight_slot < pending_decisions.size()) { pending_decisions[flight_slot].active = false; }
     if (st.ple_driver) { st.ple_driver->cancel(flight_slot); }
 }
 
 bool Qwen4StepExecutor::is_step_retired(std::uint32_t flight_slot) const noexcept {
-    if (!st.ple_driver) { return true; }
-    return st.ple_driver->is_retired(flight_slot);
+    if (st.ple_driver && !st.ple_driver->is_retired(flight_slot)) { return false; }
+    if (flight_slot >= fold_flights_.size()) { return true; }
+    const auto& flight = fold_flights_[flight_slot];
+    if (!flight.outstanding) { return true; }
+    try {
+        if (!flight.done.ready()) { return false; }
+        flight.outstanding = false;
+        return true;
+    } catch (...) {
+        fold_failure_ = {flight_slot, std::current_exception()};
+        return false;
+    }
 }
 
 std::optional<model::DecisionNeeded>
@@ -1219,6 +1299,7 @@ StepSubmitStatus Qwen4StepExecutor::on_decision_batch(const GpuDecisionContext& 
     slot_pd.active          = false;
 
     if (pd.binding.decisions.aborted) {
+        sync_background_state_work(ctx.compute_stream);
         slot_had_output[ctx.flight_slot]    = false;
         slot_output_layout[ctx.flight_slot] = OutputStagingLayout{};
         return StepSubmitStatus::Completed;
@@ -1236,7 +1317,7 @@ StepSubmitStatus Qwen4StepExecutor::on_decision_batch(const GpuDecisionContext& 
     if (pd.stage == model::DecisionStage::HeadSampling) {
         run_decode_split_head(si, b, ws, exec);
     } else {
-        run_spec_decision_stage(b, ws, exec);
+        run_spec_decision_stage(b, ws, exec, cmd.flight_slot);
     }
     slot_had_output[ctx.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
     enqueue_batched_output_d2h(ctx.flight_slot, b, ctx.output_staging, exec);

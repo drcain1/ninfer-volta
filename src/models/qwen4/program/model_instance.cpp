@@ -359,6 +359,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
     // 4. Zero-pollution cleanup of all warmup-touched state, aux tables, Zone-3 head, and Vision pool.
     {
         auto reset_exec = dev_ctx.compute_view();
+        step_executor->sync_background_state_work(reset_exec);
         initialize_fixed_aux_page_tables(aux_pool, reset_exec);
         if (touched_zone3_bytes > 0U) {
             zero_device_bytes_kernel_async(

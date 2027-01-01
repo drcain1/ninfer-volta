@@ -758,10 +758,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                  256U);
     const std::size_t ragged_samp_per_slot =
         align_up(static_cast<std::size_t>(max_graph_batch) * 4U * sizeof(std::int32_t) + 256U, 256U);
+    const std::size_t fold_metadata_dev_bytes =
+        Qwen4StepExecutor::required_fold_metadata_bytes(*this);
     const std::size_t backend_staging_dev_bytes =
         static_cast<std::size_t>(max_flight_slots) * scatter_cap_per_slot *
             sizeof(DevicePageScatterEntry) +
-        ple_cont_dev_bytes + ple_dflash_dev_bytes + ple_vis_dev_bytes;
+        ple_cont_dev_bytes + ple_dflash_dev_bytes + ple_vis_dev_bytes + fold_metadata_dev_bytes;
     const std::size_t backend_staging_host_bytes =
         static_cast<std::size_t>(max_flight_slots) *
         (output_staging_bytes_per_slot + scatter_cap_per_slot * sizeof(DevicePageScatterEntry) +
