@@ -4660,3 +4660,229 @@ TEST_CASE("v100 regression: NVFP4 grouped k256 hybrid (T=5..8, 17, 32) H=2048 I=
         }
     }
 }
+
+TEST_CASE("v100 regression: NVFP4 singleton and small-T gate/down cancellation") {
+    using namespace ninfer::test::moe_util;
+    using namespace ninfer::test_poison;
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    constexpr int H   = 2048;
+    constexpr int I   = 512;
+    constexpr int E   = 16;
+    constexpr int K   = 8;
+    constexpr auto layout = QuantLayout::BatchedBlockScaleK16M128x4;
+
+    auto upload_exact_bank = [&](DeviceSyntheticBank& bank) {
+        const auto& g = bank.host.parent.geometry;
+        std::memcpy(bank.host.storage.data() + g.matrix_scale_offset, bank.host.matrix_scales.data(),
+                    bank.host.matrix_scales.size() * sizeof(float));
+        auto preparer = ops::make_weight_preparer();
+        const artifact::WeightPrepRequest req{g, WeightUsage::ExpertBank, 0U};
+        artifact::WeightPrepPlan prep{};
+        if (preparer) { prep = preparer->plan_device_weight(req); }
+        CUDA_CHECK(cudaMemcpyAsync(bank.dev_buf.data(), bank.host.storage.data(),
+                                   bank.host.storage.size(), cudaMemcpyHostToDevice, stream));
+        bank.dev_parent             = bank.host.parent;
+        bank.dev_parent.memory_kind = MemoryKind::Device;
+        bank.dev_parent.device_id   = dev.device_id();
+        bank.dev_parent.data        = bank.dev_buf.data();
+        if (preparer) {
+            DeviceBuffer scratch;
+            if (prep.scratch_bytes > 0U) {
+                scratch = DeviceBuffer(dev.device_id(), static_cast<std::size_t>(prep.scratch_bytes));
+            }
+            preparer->prepare_device_weight(
+                bank.dev_parent, req, bank.dev_buf.span(),
+                prep.scratch_bytes > 0U ? scratch.span() : MemorySpan{}, exec);
+            bank.dev_parent.prepared = prep.meta;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(bank.dev_matrix_scales.data(), bank.host.matrix_scales.data(),
+                                   bank.host.matrix_scales.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        bank.dev_bank_view   = bind_weight_bank(bank.dev_parent, bank.host.bank_layout);
+        bank.dev_matrix_view = device_weight_bank(bank.dev_bank_view);
+        bank.dev_matrix_view.matrix_scales =
+            reinterpret_cast<const float*>(bank.dev_matrix_scales.data());
+    };
+
+    auto set_unit_scales_and_zero = [&](DeviceSyntheticBank& bank, int rows, int cols) {
+        const auto& g               = bank.host.parent.geometry;
+        const std::uint64_t s_mat_b = static_cast<std::uint64_t>(rows) * g.scale_row_bytes;
+        std::fill(bank.host.storage.begin(), bank.host.storage.end(), std::byte{0});
+        std::fill(bank.host.matrix_scales.begin(), bank.host.matrix_scales.end(), 1.0F);
+        const std::uint8_t one_fp8 = float_to_fp8_e4m3fn_host(1.0F);
+        for (int m = 0; m < E; ++m) {
+            auto* s_dst = reinterpret_cast<std::uint8_t*>(
+                bank.host.storage.data() + g.scale_offset + static_cast<std::uint64_t>(m) * s_mat_b);
+            for (int r = 0; r < rows; ++r) {
+                for (int grp = 0; grp < cols / 16; ++grp) {
+                    s_dst[nvfp4_scale_byte_offset(r, grp, cols)] = one_fp8;
+                }
+            }
+        }
+    };
+
+    auto set_fp4_one = [&](DeviceSyntheticBank& bank, int m, int row, int col, int rows, int cols) {
+        const auto& g               = bank.host.parent.geometry;
+        const std::uint64_t c_mat_b = static_cast<std::uint64_t>(rows) * g.code_bytes_per_row;
+        auto* c_dst = reinterpret_cast<std::uint8_t*>(bank.host.storage.data() +
+                                                      static_cast<std::uint64_t>(m) * c_mat_b);
+        const std::size_t idx = static_cast<std::size_t>(row) * (cols / 2) + (col / 2);
+        const std::uint8_t n  = float_to_fp4_e2m1_host(1.0F);
+        if ((col & 1) == 0) {
+            c_dst[idx] = static_cast<std::uint8_t>((c_dst[idx] & 0xF0U) | n);
+        } else {
+            c_dst[idx] = static_cast<std::uint8_t>((c_dst[idx] & 0x0FU) | (n << 4U));
+        }
+    };
+
+    auto gu = DeviceSyntheticBank::create(dev, QType::NVFP4_MUL, layout, E, 2 * I, H, 0xF101ULL, 0.0F);
+    auto dn = DeviceSyntheticBank::create(dev, QType::NVFP4_MUL, layout, E, H, I, 0xF201ULL, 0.0F);
+
+    RoutedMoeSpec spec{};
+    spec.experts            = E;
+    spec.top_k              = K;
+    spec.ffn.hidden         = H;
+    spec.ffn.intermediate   = I;
+    spec.ffn.gate_up_qtype  = QType::NVFP4_MUL;
+    spec.ffn.down_qtype     = QType::NVFP4_MUL;
+    spec.ffn.gate_up_layout = layout;
+    spec.ffn.down_layout    = layout;
+    spec.ffn.gate_up_policy = ActivationPolicy::AllowA4;
+    spec.ffn.down_policy    = ActivationPolicy::AllowA4;
+    spec.ffn.activation     = {MoeActivationKind::SwiGlu};
+
+    auto run_case = [&](int T, bool gate_cancel, bool nine_split, bool inplace_res) {
+        CAPTURE(T);
+        CAPTURE(gate_cancel);
+        CAPTURE(nine_split);
+        CAPTURE(inplace_res);
+
+        set_unit_scales_and_zero(gu, 2 * I, H);
+        set_unit_scales_and_zero(dn, H, I);
+        if (gate_cancel) {
+            set_fp4_one(gu, 0, 0, 0, 2 * I, H);
+            set_fp4_one(gu, 0, 0, 1, 2 * I, H);
+            set_fp4_one(gu, 0, 0, 2, 2 * I, H);
+            set_fp4_one(gu, 0, I + 0, 0, 2 * I, H);
+            set_fp4_one(dn, 0, 0, 0, H, I);
+        } else {
+            set_fp4_one(gu, 0, 0, 0, 2 * I, H);
+            set_fp4_one(gu, 0, 1, 0, 2 * I, H);
+            set_fp4_one(gu, 0, 2, 0, 2 * I, H);
+            set_fp4_one(gu, 0, I + 0, 1, 2 * I, H);
+            set_fp4_one(gu, 0, I + 1, 2, 2 * I, H);
+            set_fp4_one(gu, 0, I + 2, 3, 2 * I, H);
+            set_fp4_one(dn, 0, 0, 0, H, I);
+            set_fp4_one(dn, 0, 0, 1, H, I);
+            set_fp4_one(dn, 0, 0, 2, H, I);
+        }
+        upload_exact_bank(gu);
+        upload_exact_bank(dn);
+
+        MoeExpertsView experts{};
+        experts.bank = {gu.dev_matrix_view, dn.dev_matrix_view, static_cast<std::uint32_t>(E),
+                        MemoryKind::Device, dev.device_id()};
+        const HostMoeBankRef hbank{&gu.host.parent, &dn.host.parent, nullptr,
+                                   static_cast<std::uint32_t>(E)};
+
+        std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H, 0U);
+        for (int t = 0; t < T; ++t) {
+            if (gate_cancel) {
+                h_x[static_cast<std::size_t>(t) * H + 0] = float_to_bf16_bits_rn(64.0F);
+                h_x[static_cast<std::size_t>(t) * H + 1] = float_to_bf16_bits_rn(1.0F / 64.0F);
+                h_x[static_cast<std::size_t>(t) * H + 2] = float_to_bf16_bits_rn(-64.0F);
+            } else {
+                h_x[static_cast<std::size_t>(t) * H + 0] = float_to_bf16_bits_rn(32.0F);
+                h_x[static_cast<std::size_t>(t) * H + 1] = float_to_bf16_bits_rn(2.0F);
+                h_x[static_cast<std::size_t>(t) * H + 2] = float_to_bf16_bits_rn(1.0F / 2048.0F);
+                h_x[static_cast<std::size_t>(t) * H + 3] = float_to_bf16_bits_rn(-2.0F);
+            }
+        }
+        std::vector<std::int32_t> h_ids(static_cast<std::size_t>(T) * K);
+        std::vector<float> h_wts(static_cast<std::size_t>(T) * K, 0.0F);
+        for (int t = 0; t < T; ++t) {
+            if (nine_split) {
+                h_ids[t * K + 0] = 0;
+                h_wts[t * K + 0] = 1.0F;
+                for (int j = 1; j < K; ++j) { h_ids[t * K + j] = 1 + j; }
+            } else {
+                if (t == 0) {
+                    h_ids[t * K + 0] = 0;
+                    h_wts[t * K + 0] = 1.0F;
+                    for (int j = 1; j < K; ++j) { h_ids[t * K + j] = 1 + j; }
+                } else {
+                    for (int j = 0; j < K; ++j) { h_ids[t * K + j] = 1 + ((t + j) % (E - 1)); }
+                }
+            }
+        }
+
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+        DeviceBuffer d_ids(dev.device_id(), h_ids.size() * 4U);
+        DeviceBuffer d_wts(dev.device_id(), h_wts.size() * 4U);
+        const std::size_t out_bytes = static_cast<std::size_t>(T) * H * 4U;
+        CanaryDeviceBuffer d_out(dev.device_id(), out_bytes);
+        h2d_sync(d_x.data(), h_x.data(), d_x.size());
+        h2d_sync(d_ids.data(), h_ids.data(), d_ids.size());
+        h2d_sync(d_wts.data(), h_wts.data(), d_wts.size());
+
+        std::vector<float> h_init(static_cast<std::size_t>(T) * H, inplace_res ? 1.25F : 0.0F);
+        std::vector<double> h_res_f64(h_init.begin(), h_init.end());
+        CUDA_CHECK(cudaMemcpy(d_out.span().data, h_init.data(), out_bytes, cudaMemcpyHostToDevice));
+
+        const MoeEpilogue ep = inplace_res ? MoeEpilogue::AddResidual : MoeEpilogue::Write;
+        SharedExpertSpec sh_spec{};
+        SharedExpertTerm sh_term{};
+        const std::size_t ws_bytes = routed_moe_workspace_capacity_bytes(
+            spec, sh_spec, ExpertSubsetKind::All, DType::FP32, ep, 1, T);
+        CanaryDeviceBuffer d_ws(dev.device_id(), ws_bytes);
+        poison_u8_ff(d_ws.span(), stream);
+        WorkspaceArena ws(d_ws.span());
+
+        Tensor t_x = make_dev_tensor(d_x, DType::BF16, {H, T});
+        Tensor t_out(d_out.span(), DType::FP32, {H, T});
+        ExpertRoutes routes{make_dev_tensor(d_ids, DType::I32, {K, T}),
+                            make_dev_tensor(d_wts, DType::FP32, {K, T})};
+
+        routed_moe(t_x, spec, experts, routes, {}, sh_term, ep, t_out, ws, exec, {});
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_ws.verify_guards());
+        CHECK(d_out.verify_guards());
+
+        HostSharedExpertRef hsh{};
+        std::vector<double> ref_out;
+        reference_routed_moe_f64(h_x.data(), T, spec, hbank, h_ids.data(), h_wts.data(),
+                                 ExpertSubsetKind::All, nullptr, hsh, ep,
+                                 inplace_res ? h_res_f64.data() : nullptr, nullptr, 1,
+                                 static_cast<std::uint32_t>(T), 0U, ref_out, nullptr);
+
+        std::vector<float> got(ref_out.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, out_bytes, cudaMemcpyDeviceToHost));
+
+        const int check_tokens = nine_split ? T : 1;
+        const double expected  = (gate_cancel ? 0.50390617 : 0.015625) + (inplace_res ? 1.25 : 0.0);
+        for (int t = 0; t < check_tokens; ++t) {
+            CAPTURE(t);
+            const double ref_v = ref_out[static_cast<std::size_t>(t) * H + 0];
+            const float got_v  = got[static_cast<std::size_t>(t) * H + 0];
+            CHECK(ref_v == doctest::Approx(expected).epsilon(1e-4));
+            CHECK(static_cast<double>(got_v) == doctest::Approx(ref_v).epsilon(1e-3));
+            for (int h = 1; h < H; ++h) {
+                const double r = ref_out[static_cast<std::size_t>(t) * H + h];
+                const float g  = got[static_cast<std::size_t>(t) * H + h];
+                CHECK(static_cast<double>(g) == doctest::Approx(r).epsilon(1e-4));
+            }
+        }
+    };
+
+    run_case(1, true, false, false);
+    run_case(4, true, false, false);
+    run_case(5, true, false, false);
+    run_case(9, true, true, false);
+    run_case(1, false, false, false);
+    run_case(4, false, false, false);
+    run_case(5, false, false, true);
+    run_case(9, false, true, true);
+}

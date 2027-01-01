@@ -34,7 +34,7 @@ __global__ void combine_contributions_kernel(
     const float* __restrict__ contributions, const std::int32_t* __restrict__ route_ids,
     const float* __restrict__ route_weights, DeviceSubset subset,
     const __nv_bfloat16* __restrict__ shared_out, const float* __restrict__ shared_coeff,
-    const void* __restrict__ residual, void* __restrict__ out, DeviceValidity validity,
+    const void* residual, void* out, DeviceValidity validity,
     std::int32_t hidden, std::int32_t tokens, std::int32_t top_k) {
     const std::int32_t t = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t h = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x) * 4;
@@ -70,15 +70,27 @@ __global__ void combine_contributions_kernel(
 
     float4 acc = make_float4(0.0F, 0.0F, 0.0F, 0.0F);
     if constexpr (AddRes) {
-        if constexpr (OutFp32) {
-            acc = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(residual) +
-                                                        row_off));
+        if (residual == out) {
+            if constexpr (OutFp32) {
+                acc = *reinterpret_cast<const float4*>(static_cast<const float*>(out) + row_off);
+            } else {
+                const uint2 rb = *reinterpret_cast<const uint2*>(
+                    static_cast<const __nv_bfloat16*>(out) + row_off);
+                const float2 r0 = common::bf16x2_bits_to_float2(rb.x);
+                const float2 r1 = common::bf16x2_bits_to_float2(rb.y);
+                acc             = make_float4(r0.x, r0.y, r1.x, r1.y);
+            }
         } else {
-            const uint2 rb = __ldg(reinterpret_cast<const uint2*>(
-                static_cast<const __nv_bfloat16*>(residual) + row_off));
-            const float2 r0 = common::bf16x2_bits_to_float2(rb.x);
-            const float2 r1 = common::bf16x2_bits_to_float2(rb.y);
-            acc             = make_float4(r0.x, r0.y, r1.x, r1.y);
+            if constexpr (OutFp32) {
+                acc = __ldg(reinterpret_cast<const float4*>(static_cast<const float*>(residual) +
+                                                            row_off));
+            } else {
+                const uint2 rb = __ldg(reinterpret_cast<const uint2*>(
+                    static_cast<const __nv_bfloat16*>(residual) + row_off));
+                const float2 r0 = common::bf16x2_bits_to_float2(rb.x);
+                const float2 r1 = common::bf16x2_bits_to_float2(rb.y);
+                acc             = make_float4(r0.x, r0.y, r1.x, r1.y);
+            }
         }
     }
 
@@ -132,8 +144,8 @@ template <bool OutFp32, bool AddRes>
 __global__ void finalize_routed_sum_kernel(const float* __restrict__ routed_sum,
                                            const __nv_bfloat16* __restrict__ shared_out,
                                            const float* __restrict__ shared_coeff,
-                                           const void* __restrict__ residual,
-                                           void* __restrict__ out, DeviceValidity validity,
+                                           const void* residual,
+                                           void* out, DeviceValidity validity,
                                            std::int32_t hidden, std::int32_t tokens) {
     const std::int32_t t = static_cast<std::int32_t>(blockIdx.y);
     const std::int32_t h = static_cast<std::int32_t>(blockIdx.x * blockDim.x + threadIdx.x) * 4;
