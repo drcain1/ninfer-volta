@@ -51,7 +51,9 @@ ninfer_add_unit_test(test_model_contract
 
 ninfer_add_unit_test(test_engine
   SOURCES test_engine_core.cpp test_engine_control_bus.cpp test_engine_pipeline.cpp
-  LIBS ninfer_base ninfer_context ninfer_grammar ninfer_model_contract ninfer_engine ninfer_distributed
+          "${PROJECT_SOURCE_DIR}/src/models/common/memory_setup.cpp"
+  LIBS ninfer_base ninfer_context ninfer_weight_meta ninfer_grammar ninfer_model_contract ninfer_engine ninfer_distributed
+  PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
 
 ninfer_add_unit_test(test_net_protocol

@@ -525,7 +525,7 @@ devices = [0]
     }
 }
 
-TEST_CASE("Adaptive speculative profile selects sm_70 limits without altering other targets") {
+TEST_CASE("Adaptive speculative defaults propagate from target device properties") {
     struct StubModelInstance final : model::ModelInstance {
         model::ModelRuntimeDescriptor desc{};
         model::ExecutionBackend& execution_backend() noexcept override {
@@ -537,17 +537,23 @@ TEST_CASE("Adaptive speculative profile selects sm_70 limits without altering ot
         const model::ModelRuntimeDescriptor& descriptor() const noexcept override { return desc; }
     };
 
-    auto make_inst = [](std::string cc) {
+    auto make_inst = [](AdaptiveSpecDefaults defaults) {
         StubModelInstance inst;
-        inst.desc.topology            = model::build_topology(model::ParallelConfig{});
-        inst.desc.speculative_enabled = true;
-        inst.desc.draft_tokens        = 7;
-        inst.desc.compute_capability  = std::move(cc);
+        inst.desc.topology               = model::build_topology(model::ParallelConfig{});
+        inst.desc.speculative_enabled    = true;
+        inst.desc.draft_tokens           = 7;
+        inst.desc.adaptive_spec_defaults = defaults;
         return inst;
     };
 
     {
-        auto v100_inst = make_inst("7.0");
+        auto v100_inst = make_inst(AdaptiveSpecDefaults{
+            .min_accept_to_expand       = 0.35,
+            .max_accept_to_shrink       = 0.15,
+            .max_adaptive_verify_tokens = 16U,
+            .min_adaptive_draft_tokens  = 2U,
+            .promote_batch_draft_budget = true,
+        });
         const auto cfg = build_engine_config(v100_inst);
         CHECK(cfg.scheduler.speculative.min_accept_to_expand == doctest::Approx(0.35));
         CHECK(cfg.scheduler.speculative.max_accept_to_shrink == doctest::Approx(0.15));
@@ -565,7 +571,7 @@ TEST_CASE("Adaptive speculative profile selects sm_70 limits without altering ot
     }
 
     {
-        auto other_inst = make_inst("12.0");
+        auto other_inst = make_inst(AdaptiveSpecDefaults{});
         const auto cfg  = build_engine_config(other_inst);
         CHECK(cfg.scheduler.speculative.min_accept_to_expand == doctest::Approx(0.45));
         CHECK(cfg.scheduler.speculative.max_accept_to_shrink == doctest::Approx(0.20));

@@ -75,7 +75,8 @@ model::StepCommand
 build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const ReplicaOffer& offer,
                      const model::ModelSpec& model_spec, const SchedulerPolicy& policy,
                      std::uint64_t weight_epoch, std::uint32_t forced_graph_bucket = 0,
-                     bool force_eager = false, bool allow_mixed_pack = true) {
+                     bool force_eager = false, bool allow_mixed_pack = true,
+                     std::uint32_t domain_batch_rows = 0) {
     model::StepCommand cmd;
     cmd.step_id      = step_id;
     cmd.flight_slot  = flight_slot;
@@ -88,29 +89,32 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
     const std::uint32_t limit = std::min<std::uint32_t>(
         max_batch, static_cast<std::uint32_t>(offer.decode_candidates.size()));
 
+    const std::uint32_t domain_rows = std::max(limit, domain_batch_rows);
+    std::uint32_t eff_batch         = domain_rows;
+    if (!force_eager) {
+        const std::uint32_t bucket =
+            forced_graph_bucket > 0U
+                ? forced_graph_bucket
+                : StepScheduler::select_graph_bucket(domain_rows, model_spec.graph_buckets);
+        if (bucket > eff_batch) { eff_batch = bucket; }
+    }
     const bool adaptive_batched = offer.speculative_enabled &&
                                   policy.speculative.max_accept_to_shrink >= 0.0 &&
-                                  limit >= 2U && limit <= kAdaptiveSpecBatchLimit;
-    const bool promote_batched = adaptive_batched && policy.speculative.promote_batch_draft_budget;
-    std::uint32_t batch_cap    = 0U;
+                                  eff_batch >= 2U && eff_batch <= kAdaptiveSpecBatchLimit;
+    const bool promote_batched = adaptive_batched &&
+                                 policy.speculative.promote_batch_draft_budget &&
+                                 limit >= 2U && limit <= kAdaptiveSpecBatchLimit;
+    std::optional<std::uint32_t> batch_cap{};
     if (adaptive_batched && policy.speculative.max_adaptive_verify_tokens > 0U) {
-        std::uint32_t eff_batch = limit;
-        if (!force_eager) {
-            const std::uint32_t bucket =
-                forced_graph_bucket > 0U
-                    ? forced_graph_bucket
-                    : StepScheduler::select_graph_bucket(limit, model_spec.graph_buckets);
-            if (bucket > eff_batch) { eff_batch = bucket; }
-        }
         const std::uint32_t max_w = policy.speculative.max_adaptive_verify_tokens / eff_batch;
         if (!force_eager && !model_spec.spec_verify_widths.empty()) {
-            std::uint32_t chosen_w = model_spec.spec_verify_widths.front();
+            std::uint32_t chosen_w = 0U;
             for (const std::uint32_t w : model_spec.spec_verify_widths) {
-                if (w <= max_w) { chosen_w = w; }
+                if (w >= 2U && w <= max_w) { chosen_w = std::max(chosen_w, w); }
             }
-            batch_cap = chosen_w > 1U ? (chosen_w - 1U) : 1U;
+            batch_cap = chosen_w >= 2U ? (chosen_w - 1U) : 0U;
         } else {
-            batch_cap = max_w > 2U ? (max_w - 1U) : 1U;
+            batch_cap = max_w >= 2U ? (max_w - 1U) : 0U;
         }
     }
 
@@ -151,11 +155,11 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
             offer.speculative_enabled
                 ? (limit > kAdaptiveSpecBatchLimit ? s.max_draft_budget : s.draft_budget)
                 : 0U;
-        if (batch_cap > 0U && eff_draft > batch_cap) { eff_draft = batch_cap; }
+        if (batch_cap.has_value() && eff_draft > *batch_cap) { eff_draft = *batch_cap; }
         eff_draft = clamp_draft_budget(s, eff_draft);
         if (promote_batched) {
             std::uint32_t cap = s.max_draft_budget > 0U ? s.max_draft_budget : s.draft_budget;
-            if (batch_cap > 0U && cap > batch_cap) { cap = batch_cap; }
+            if (batch_cap.has_value() && cap > *batch_cap) { cap = *batch_cap; }
             seq_caps[i] = clamp_draft_budget(s, cap);
         }
         w.kind             = eff_draft > 0 ? model::SequenceWorkKind::SpecVerify
@@ -610,20 +614,26 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
 
     env.is_hybrid_step = (decode_replicas > 0 && prefill_replicas > 0);
 
+    std::uint32_t domain_max_decode_rows = 0;
+    if (decode_replicas > 0) {
+        const std::uint32_t max_batch = std::min(
+            policy.max_batch_size,
+            model_spec.max_batch_size > 0 ? model_spec.max_batch_size : policy.max_batch_size);
+        for (std::size_t i = 0; i < offers.size(); ++i) {
+            if (choices[i] == Choice::Decode) {
+                const std::uint32_t rows = std::min<std::uint32_t>(
+                    max_batch, static_cast<std::uint32_t>(offers[i].decode_candidates.size()));
+                domain_max_decode_rows = std::max(domain_max_decode_rows, rows);
+            }
+        }
+    }
+
     // Determine aligned CUDA Graph bucket for pure-Decode coupled steps.
     std::uint32_t aligned_bucket = 0;
     bool force_eager             = env.is_hybrid_step;
     if (!force_eager && decode_replicas > 0) {
-        std::uint32_t max_rows = 0;
-        for (std::size_t i = 0; i < offers.size(); ++i) {
-            if (choices[i] == Choice::Decode) {
-                const std::uint32_t rows = std::min<std::uint32_t>(
-                    policy.max_batch_size,
-                    static_cast<std::uint32_t>(offers[i].decode_candidates.size()));
-                max_rows = std::max(max_rows, rows);
-            }
-        }
-        aligned_bucket = StepScheduler::select_graph_bucket(max_rows, model_spec.graph_buckets);
+        aligned_bucket =
+            StepScheduler::select_graph_bucket(domain_max_decode_rows, model_spec.graph_buckets);
         if (aligned_bucket == 0) force_eager = true;
     }
 
@@ -649,7 +659,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                 offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty();
             built[i] = build_decode_command(step_id, flight_slot, offers[i], model_spec, policy,
                                             weight_epoch, aligned_bucket, force_eager || will_pack,
-                                            adaptive);
+                                            adaptive, domain_max_decode_rows);
             collective_verify_width = std::max(collective_verify_width, built[i]->verify_width);
             for (const auto& w : built[i]->work) {
                 if (w.kind == model::SequenceWorkKind::Prefill) any_packed_prefill = true;

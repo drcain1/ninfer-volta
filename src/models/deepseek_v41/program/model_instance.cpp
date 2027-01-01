@@ -152,6 +152,7 @@ void DeepSeekV41InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) 
         config.enable_vision && model_cfg.vision.has_value() &&
         config.serving_role != ServingRole::DecodeOnly;
     runtime_desc.device_name = dev_ctx.properties().name;
+    runtime_desc.adaptive_spec_defaults = dev_ctx.properties().adaptive_spec_defaults;
     if (dev_ctx.properties().compute_capability_major > 0) {
         runtime_desc.compute_capability =
             std::to_string(dev_ctx.properties().compute_capability_major) + "." +

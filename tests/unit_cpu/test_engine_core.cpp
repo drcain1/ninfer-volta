@@ -1,4 +1,5 @@
 #include "ninfer/engine/scheduler.h"
+#include "common/memory_setup.h"
 #include "ninfer/media/acquire.h"
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/runtime.h"
@@ -897,11 +898,13 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
     policy.speculative.max_adaptive_verify_tokens = 16;
     policy.speculative.promote_batch_draft_budget = true;
 
+    const ninfer::DeviceProperties device{};
     ModelSpec model{};
     model.max_batch_size     = 8;
     model.max_draft_tokens   = 7;
     model.graph_buckets      = {1, 2, 3, 4};
-    model.spec_verify_widths = {4, 8};
+    model.spec_verify_widths =
+        ninfer::models::common::planned_spec_verify_widths(1U, model.max_draft_tokens, device);
 
     auto plan_for = [&](std::span<const SchedulableSeq> active, const SchedulerPolicy& p,
                         const ModelSpec& m) {
@@ -912,9 +915,9 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
         return env->replica_commands.front();
     };
 
-    auto executed_verify_width = [](std::uint32_t req_w, std::uint32_t max_draft) {
-        const std::uint32_t mid = 1U + max_draft / 2U;
-        return req_w <= mid ? mid : (max_draft + 1U);
+    auto executed_verify_width = [&](const StepCommand& cmd, const ModelSpec& m) {
+        return ninfer::models::common::select_graph_verify_width(
+            cmd.verify_width, cmd.graph_bucket_rows, m.max_draft_tokens, device);
     };
 
     auto make_seq = [](std::uint32_t id, std::uint32_t cur, std::uint32_t max_b,
@@ -937,8 +940,8 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
 
     {
         std::vector<SchedulableSeq> active{make_seq(1, 7, 7), make_seq(2, 5, 7)};
-        const auto cmd = plan_for(active, policy, model);
-        const auto exec_w = executed_verify_width(cmd.verify_width, model.max_draft_tokens);
+        const auto cmd    = plan_for(active, policy, model);
+        const auto exec_w = executed_verify_width(cmd, model);
         CHECK(cmd.verify_width == 8);
         CHECK(cmd.graph_bucket_rows * exec_w == 16);
         CHECK(cmd.work[0].draft_budget == 7);
@@ -951,8 +954,8 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
             make_seq(2, 2, 7),
             make_seq(3, 0, 7),
         };
-        const auto cmd = plan_for(active, policy, model);
-        const auto exec_w = executed_verify_width(cmd.verify_width, model.max_draft_tokens);
+        const auto cmd    = plan_for(active, policy, model);
+        const auto exec_w = executed_verify_width(cmd, model);
         CHECK(cmd.verify_width == 4);
         CHECK(exec_w == 4);
         CHECK(cmd.graph_bucket_rows * exec_w <= 16);
@@ -968,14 +971,69 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
             make_seq(3, 1, 7, 3),
             make_seq(4, 0, 7, 64),
         };
-        const auto cmd = plan_for(active, policy, model);
-        const auto exec_w = executed_verify_width(cmd.verify_width, model.max_draft_tokens);
+        const auto cmd    = plan_for(active, policy, model);
+        const auto exec_w = executed_verify_width(cmd, model);
         CHECK(cmd.verify_width == 4);
         CHECK(cmd.graph_bucket_rows * exec_w == 16);
         CHECK(cmd.work[0].draft_budget == 3);
         CHECK(cmd.work[1].draft_budget == 3);
         CHECK(cmd.work[2].draft_budget == 2);
         CHECK(cmd.work[3].draft_budget == 0);
+    }
+
+    {
+        ModelSpec k8_model        = model;
+        k8_model.max_draft_tokens = 8;
+        k8_model.spec_verify_widths =
+            ninfer::models::common::planned_spec_verify_widths(1U, k8_model.max_draft_tokens, device);
+        REQUIRE(k8_model.spec_verify_widths == std::vector<std::uint32_t>{5U, 9U});
+        SchedulerPolicy k8_policy        = policy;
+        k8_policy.speculative.max_draft_tokens = 8;
+
+        std::vector<SchedulableSeq> b4{
+            make_seq(1, 8, 8),
+            make_seq(2, 8, 8),
+            make_seq(3, 8, 8),
+            make_seq(4, 8, 8),
+        };
+        const auto cmd4 = plan_for(b4, k8_policy, k8_model);
+        CHECK(cmd4.mode == StepMode::Decode);
+        CHECK(cmd4.verify_width == 1);
+        CHECK(cmd4.use_graph);
+        CHECK(cmd4.graph_bucket_rows * executed_verify_width(cmd4, k8_model) == 4);
+        for (const auto& w : cmd4.work) CHECK(w.draft_budget == 0);
+
+        std::vector<SchedulableSeq> b2{make_seq(1, 8, 8), make_seq(2, 8, 8)};
+        const auto cmd2 = plan_for(b2, k8_policy, k8_model);
+        CHECK(cmd2.mode == StepMode::SpeculativeVerify);
+        CHECK(cmd2.verify_width == 5);
+        CHECK(cmd2.graph_bucket_rows * executed_verify_width(cmd2, k8_model) == 10);
+    }
+
+    {
+        std::vector<SchedulableSeq> r0{make_seq(1, 7, 7)};
+        std::vector<SchedulableSeq> r1{
+            make_seq(2, 7, 7),
+            make_seq(3, 7, 7),
+            make_seq(4, 7, 7),
+            make_seq(5, 7, 7),
+        };
+        StepScheduler sched(policy);
+        const std::array<ReplicaOffer, 2> offers{{
+            sched.build_offer(0, 1, ServingRole::Unified, false, false, r0, model, 0),
+            sched.build_offer(1, 1, ServingRole::Unified, false, false, r1, model, 0),
+        }};
+        auto env = DomainPlanner().plan_step(1, 0, offers, model, policy, 0, true);
+        REQUIRE(env.has_value());
+        REQUIRE(env->replica_commands.size() == 2);
+        CHECK(env->replica_commands[0].verify_width == 4);
+        CHECK(env->replica_commands[1].verify_width == 4);
+        CHECK(env->replica_commands[0].collective.verify_width == 4);
+        CHECK(env->replica_commands[0].collective.domain_max_tokens == 16);
+        CHECK(env->replica_commands[1].collective.verify_width == 4);
+        CHECK(env->replica_commands[1].collective.domain_max_tokens == 16);
+        CHECK(env->replica_commands[0].work[0].draft_budget == 3);
+        for (const auto& w : env->replica_commands[1].work) CHECK(w.draft_budget == 3);
     }
 
     {

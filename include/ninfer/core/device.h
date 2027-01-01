@@ -127,6 +127,14 @@ struct DeviceMemoryProfile {
 
 [[nodiscard]] DeviceMemoryProfile probe_device_memory_profile(std::int32_t device_id);
 
+struct AdaptiveSpecDefaults {
+    double min_accept_to_expand              = 0.45;
+    double max_accept_to_shrink              = 0.20;
+    std::uint32_t max_adaptive_verify_tokens = 0U;
+    std::uint32_t min_adaptive_draft_tokens  = 0U;
+    bool promote_batch_draft_budget          = false;
+};
+
 struct DeviceProperties {
     std::int32_t device_id       = 0;
     std::string name;
@@ -144,6 +152,7 @@ struct DeviceProperties {
     std::uint32_t max_graph_executables    = 0;
     bool prefer_eager_light_heads          = false;
     std::size_t min_graph_executable_bytes = 0;
+    AdaptiveSpecDefaults adaptive_spec_defaults{};
 };
 
 // Applied by the selected target during DeviceContext initialization.

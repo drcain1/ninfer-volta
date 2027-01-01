@@ -157,6 +157,7 @@ struct ModelRuntimeDescriptor {
     bool vision_enabled                 = false;
     std::string device_name{};
     std::string compute_capability{};
+    AdaptiveSpecDefaults adaptive_spec_defaults{};
     ModelTextResources text_resources;
 
     // All pipeline stages publish the agreed placement, including ranks without a local table.
