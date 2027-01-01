@@ -50,6 +50,7 @@ struct SpeculativePolicy {
     std::uint32_t probe_interval_steps = 16;
     std::uint32_t max_adaptive_verify_tokens = 0;
     std::uint32_t min_adaptive_draft_tokens  = 0;
+    bool promote_batch_draft_budget          = false;
     // Allow another proposal after all token authorities have replied. The
     // previous flight still owns its slot and retirement fences.
     bool overlap_retirement = true;

@@ -525,6 +525,56 @@ devices = [0]
     }
 }
 
+TEST_CASE("Adaptive speculative profile selects sm_70 limits without altering other targets") {
+    struct StubModelInstance final : model::ModelInstance {
+        model::ModelRuntimeDescriptor desc{};
+        model::ExecutionBackend& execution_backend() noexcept override {
+            return *static_cast<model::ExecutionBackend*>(nullptr);
+        }
+        const model::ExecutionBackend& execution_backend() const noexcept override {
+            return *static_cast<const model::ExecutionBackend*>(nullptr);
+        }
+        const model::ModelRuntimeDescriptor& descriptor() const noexcept override { return desc; }
+    };
+
+    auto make_inst = [](std::string cc) {
+        StubModelInstance inst;
+        inst.desc.topology            = model::build_topology(model::ParallelConfig{});
+        inst.desc.speculative_enabled = true;
+        inst.desc.draft_tokens        = 7;
+        inst.desc.compute_capability  = std::move(cc);
+        return inst;
+    };
+
+    {
+        auto v100_inst = make_inst("7.0");
+        const auto cfg = build_engine_config(v100_inst);
+        CHECK(cfg.scheduler.speculative.min_accept_to_expand == doctest::Approx(0.45));
+        CHECK(cfg.scheduler.speculative.max_accept_to_shrink == doctest::Approx(0.35));
+        CHECK(cfg.scheduler.speculative.max_adaptive_verify_tokens == 16U);
+        CHECK(cfg.scheduler.speculative.min_adaptive_draft_tokens == 2U);
+        CHECK(cfg.scheduler.speculative.promote_batch_draft_budget);
+
+        EngineRuntimeOverrides fixed{};
+        fixed.spec_adaptive = false;
+        const auto fcfg     = build_engine_config(v100_inst, fixed);
+        CHECK(fcfg.scheduler.speculative.max_accept_to_shrink == doctest::Approx(-1.0));
+        CHECK(fcfg.scheduler.speculative.max_adaptive_verify_tokens == 0U);
+        CHECK(fcfg.scheduler.speculative.min_adaptive_draft_tokens == 0U);
+        CHECK_FALSE(fcfg.scheduler.speculative.promote_batch_draft_budget);
+    }
+
+    {
+        auto other_inst = make_inst("12.0");
+        const auto cfg  = build_engine_config(other_inst);
+        CHECK(cfg.scheduler.speculative.min_accept_to_expand == doctest::Approx(0.45));
+        CHECK(cfg.scheduler.speculative.max_accept_to_shrink == doctest::Approx(0.20));
+        CHECK(cfg.scheduler.speculative.max_adaptive_verify_tokens == 0U);
+        CHECK(cfg.scheduler.speculative.min_adaptive_draft_tokens == 0U);
+        CHECK_FALSE(cfg.scheduler.speculative.promote_batch_draft_budget);
+    }
+}
+
 } // namespace ninfer::runtime
 
 namespace ninfer::bench {

@@ -105,8 +105,30 @@ std::string_view budget_policy_name(engine::BudgetPolicy policy) {
     throw std::logic_error("unknown scheduler budget policy");
 }
 
+struct AdaptiveSpecProfile {
+    double min_accept_to_expand              = 0.45;
+    double max_accept_to_shrink              = 0.20;
+    std::uint32_t max_adaptive_verify_tokens = 0U;
+    std::uint32_t min_adaptive_draft_tokens  = 0U;
+    bool promote_batch_draft_budget          = false;
+};
+
+AdaptiveSpecProfile resolve_adaptive_spec_profile(std::string_view compute_capability) noexcept {
+    if (compute_capability == "7.0") {
+        return AdaptiveSpecProfile{
+            .min_accept_to_expand       = 0.45,
+            .max_accept_to_shrink       = 0.35,
+            .max_adaptive_verify_tokens = 16U,
+            .min_adaptive_draft_tokens  = 2U,
+            .promote_batch_draft_budget = true,
+        };
+    }
+    return AdaptiveSpecProfile{};
+}
+
 void apply_engine_overrides(engine::SchedulerPolicy& scheduler,
-                            const EngineRuntimeOverrides& overrides) {
+                            const EngineRuntimeOverrides& overrides,
+                            std::string_view compute_capability = {}) {
     scheduler.batch_shape         = overrides.batch_shape;
     scheduler.min_pp_chunk_tokens = overrides.min_pp_chunk_tokens;
     scheduler.budget              = overrides.budget_policy.value_or(scheduler.budget);
@@ -117,28 +139,20 @@ void apply_engine_overrides(engine::SchedulerPolicy& scheduler,
     scheduler.max_prefill_decode_credit_steps =
         overrides.max_prefill_decode_credit_steps.value_or(scheduler.max_prefill_decode_credit_steps);
     if (overrides.spec_adaptive) {
-#if defined(NINFER_TARGET_V100)
-        constexpr double kDefaultSpecMinExpand               = 0.45;
-        constexpr double kDefaultSpecMaxShrink               = 0.35;
-        constexpr std::uint32_t kDefaultAdaptiveVerifyTokens = 16U;
-        constexpr std::uint32_t kDefaultMinAdaptiveDraft     = 2U;
-#else
-        constexpr double kDefaultSpecMinExpand               = 0.45;
-        constexpr double kDefaultSpecMaxShrink               = 0.20;
-        constexpr std::uint32_t kDefaultAdaptiveVerifyTokens = 0U;
-        constexpr std::uint32_t kDefaultMinAdaptiveDraft     = 0U;
-#endif
+        const auto profile = resolve_adaptive_spec_profile(compute_capability);
         scheduler.speculative.min_accept_to_expand =
-            overrides.spec_min_accept_to_expand.value_or(kDefaultSpecMinExpand);
+            overrides.spec_min_accept_to_expand.value_or(profile.min_accept_to_expand);
         scheduler.speculative.max_accept_to_shrink =
-            overrides.spec_max_accept_to_shrink.value_or(kDefaultSpecMaxShrink);
-        scheduler.speculative.max_adaptive_verify_tokens = kDefaultAdaptiveVerifyTokens;
-        scheduler.speculative.min_adaptive_draft_tokens  = kDefaultMinAdaptiveDraft;
+            overrides.spec_max_accept_to_shrink.value_or(profile.max_accept_to_shrink);
+        scheduler.speculative.max_adaptive_verify_tokens = profile.max_adaptive_verify_tokens;
+        scheduler.speculative.min_adaptive_draft_tokens  = profile.min_adaptive_draft_tokens;
+        scheduler.speculative.promote_batch_draft_budget = profile.promote_batch_draft_budget;
     } else {
         scheduler.speculative.min_accept_to_expand       = 0.0;
         scheduler.speculative.max_accept_to_shrink       = -1.0;
         scheduler.speculative.max_adaptive_verify_tokens = 0U;
         scheduler.speculative.min_adaptive_draft_tokens  = 0U;
+        scheduler.speculative.promote_batch_draft_budget = false;
     }
 }
 
@@ -341,7 +355,7 @@ engine::EngineConfig build_engine_config(model::ModelInstance& instance,
     eng.scheduler.max_batch_size                   = desc.model_spec.max_batch_size;
     eng.scheduler.speculative.enabled              = desc.speculative_enabled;
     eng.scheduler.speculative.max_draft_tokens     = desc.draft_tokens;
-    apply_engine_overrides(eng.scheduler, overrides);
+    apply_engine_overrides(eng.scheduler, overrides, desc.compute_capability);
     return eng;
 }
 

@@ -30,7 +30,6 @@ if(TARGET ninfer_deepseek_v41)
   target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_DEEPSEEK_V41=1)
 endif()
 ninfer_apply_warnings(ninfer_runtime)
-ninfer_apply_target_private_defines(ninfer_runtime)
 ninfer_assert_no_compile_dependency(ninfer_runtime
   ninfer_gpu_runtime
   ninfer_gpu_internal

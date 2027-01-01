@@ -664,7 +664,13 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
 
     // 9. Populate ModelRuntimeDescriptor for L4 EngineCore / ServingRuntime.
     build_runtime_descriptor(max_seqs);
-    if (config.enable_graph) runtime_desc.model_spec.graph_buckets = std::move(buckets);
+    if (config.enable_graph) {
+        runtime_desc.model_spec.graph_buckets = std::move(buckets);
+        if (config.speculative != model::SpeculativeKind::None && config.draft_tokens > 0U) {
+            runtime_desc.model_spec.spec_verify_widths = common::planned_spec_verify_widths(
+                1U, config.draft_tokens, dev_ctx.properties());
+        }
+    }
     runtime_desc.remote_snapshot_budget = snapshot_budget;
 
     log::debug("model",

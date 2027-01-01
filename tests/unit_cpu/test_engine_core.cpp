@@ -895,17 +895,26 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
     policy.speculative.max_draft_tokens           = 7;
     policy.speculative.max_accept_to_shrink       = 0.35;
     policy.speculative.max_adaptive_verify_tokens = 16;
+    policy.speculative.promote_batch_draft_budget = true;
 
     ModelSpec model{};
-    model.max_batch_size   = 8;
-    model.max_draft_tokens = 7;
+    model.max_batch_size     = 8;
+    model.max_draft_tokens   = 7;
+    model.graph_buckets      = {1, 2, 3, 4};
+    model.spec_verify_widths = {4, 8};
 
-    auto plan_for = [&](std::span<const SchedulableSeq> active, const SchedulerPolicy& p) {
+    auto plan_for = [&](std::span<const SchedulableSeq> active, const SchedulerPolicy& p,
+                        const ModelSpec& m) {
         const auto offer = StepScheduler(p).build_offer(0, 1, ServingRole::Unified, false, false,
-                                                        active, model, 0);
-        auto env = DomainPlanner().plan_step(1, 0, std::span{&offer, 1}, model, p, 0, false);
+                                                        active, m, 0);
+        auto env = DomainPlanner().plan_step(1, 0, std::span{&offer, 1}, m, p, 0, false);
         REQUIRE(env.has_value());
         return env->replica_commands.front();
+    };
+
+    auto executed_verify_width = [](std::uint32_t req_w, std::uint32_t max_draft) {
+        const std::uint32_t mid = 1U + max_draft / 2U;
+        return req_w <= mid ? mid : (max_draft + 1U);
     };
 
     auto make_seq = [](std::uint32_t id, std::uint32_t cur, std::uint32_t max_b,
@@ -921,9 +930,19 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
 
     {
         std::vector<SchedulableSeq> active{make_seq(1, 7, 7)};
-        const auto cmd = plan_for(active, policy);
+        const auto cmd = plan_for(active, policy, model);
         CHECK(cmd.verify_width == 8);
         CHECK(cmd.work[0].draft_budget == 7);
+    }
+
+    {
+        std::vector<SchedulableSeq> active{make_seq(1, 7, 7), make_seq(2, 5, 7)};
+        const auto cmd = plan_for(active, policy, model);
+        const auto exec_w = executed_verify_width(cmd.verify_width, model.max_draft_tokens);
+        CHECK(cmd.verify_width == 8);
+        CHECK(cmd.graph_bucket_rows * exec_w == 16);
+        CHECK(cmd.work[0].draft_budget == 7);
+        CHECK(cmd.work[1].draft_budget == 7);
     }
 
     {
@@ -932,10 +951,13 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
             make_seq(2, 2, 7),
             make_seq(3, 0, 7),
         };
-        const auto cmd = plan_for(active, policy);
-        CHECK(cmd.verify_width == 5);
-        CHECK(cmd.work[0].draft_budget == 4);
-        CHECK(cmd.work[1].draft_budget == 4);
+        const auto cmd = plan_for(active, policy, model);
+        const auto exec_w = executed_verify_width(cmd.verify_width, model.max_draft_tokens);
+        CHECK(cmd.verify_width == 4);
+        CHECK(exec_w == 4);
+        CHECK(cmd.graph_bucket_rows * exec_w <= 16);
+        CHECK(cmd.work[0].draft_budget == 3);
+        CHECK(cmd.work[1].draft_budget == 3);
         CHECK(cmd.work[2].draft_budget == 0);
     }
 
@@ -946,12 +968,26 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
             make_seq(3, 1, 7, 3),
             make_seq(4, 0, 7, 64),
         };
-        const auto cmd = plan_for(active, policy);
+        const auto cmd = plan_for(active, policy, model);
+        const auto exec_w = executed_verify_width(cmd.verify_width, model.max_draft_tokens);
         CHECK(cmd.verify_width == 4);
+        CHECK(cmd.graph_bucket_rows * exec_w == 16);
         CHECK(cmd.work[0].draft_budget == 3);
         CHECK(cmd.work[1].draft_budget == 3);
         CHECK(cmd.work[2].draft_budget == 2);
         CHECK(cmd.work[3].draft_budget == 0);
+    }
+
+    {
+        SchedulerPolicy unpromoted{};
+        unpromoted.speculative.enabled              = true;
+        unpromoted.speculative.max_draft_tokens     = 7;
+        unpromoted.speculative.max_accept_to_shrink = 0.20;
+        std::vector<SchedulableSeq> active{make_seq(1, 7, 7), make_seq(2, 2, 7)};
+        const auto cmd = plan_for(active, unpromoted, model);
+        CHECK(cmd.verify_width == 8);
+        CHECK(cmd.work[0].draft_budget == 7);
+        CHECK(cmd.work[1].draft_budget == 2);
     }
 
     {
@@ -963,7 +999,7 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
             make_seq(3, 7, 7),
             make_seq(4, 7, 7),
         };
-        const auto cmd = plan_for(active, fixed);
+        const auto cmd = plan_for(active, fixed, model);
         CHECK(cmd.verify_width == 8);
         for (const auto& w : cmd.work) CHECK(w.draft_budget == 7);
     }

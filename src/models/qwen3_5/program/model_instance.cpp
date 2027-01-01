@@ -42,6 +42,10 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
         runtime_desc.model_spec.graph_buckets = common::select_graph_buckets(
             config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
             kGraphPolicy);
+        if (config.speculative != model::SpeculativeKind::None && config.draft_tokens > 0U) {
+            runtime_desc.model_spec.spec_verify_widths = common::planned_spec_verify_widths(
+                1U, config.draft_tokens, dev_ctx.properties());
+        }
     }
 
     runtime_desc.weight_arena_bytes     = weights.device_weight_bytes();

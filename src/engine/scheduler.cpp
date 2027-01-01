@@ -91,12 +91,28 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
     const bool adaptive_batched = offer.speculative_enabled &&
                                   policy.speculative.max_accept_to_shrink >= 0.0 &&
                                   limit >= 2U && limit <= kAdaptiveSpecBatchLimit;
-    const std::uint32_t batch_cap =
-        (adaptive_batched && policy.speculative.max_adaptive_verify_tokens > 0U)
-            ? ((policy.speculative.max_adaptive_verify_tokens / limit) > 2U
-                   ? ((policy.speculative.max_adaptive_verify_tokens / limit) - 1U)
-                   : 1U)
-            : 0U;
+    const bool promote_batched = adaptive_batched && policy.speculative.promote_batch_draft_budget;
+    std::uint32_t batch_cap    = 0U;
+    if (adaptive_batched && policy.speculative.max_adaptive_verify_tokens > 0U) {
+        std::uint32_t eff_batch = limit;
+        if (!force_eager) {
+            const std::uint32_t bucket =
+                forced_graph_bucket > 0U
+                    ? forced_graph_bucket
+                    : StepScheduler::select_graph_bucket(limit, model_spec.graph_buckets);
+            if (bucket > eff_batch) { eff_batch = bucket; }
+        }
+        const std::uint32_t max_w = policy.speculative.max_adaptive_verify_tokens / eff_batch;
+        if (!force_eager && !model_spec.spec_verify_widths.empty()) {
+            std::uint32_t chosen_w = model_spec.spec_verify_widths.front();
+            for (const std::uint32_t w : model_spec.spec_verify_widths) {
+                if (w <= max_w) { chosen_w = w; }
+            }
+            batch_cap = chosen_w > 1U ? (chosen_w - 1U) : 1U;
+        } else {
+            batch_cap = max_w > 2U ? (max_w - 1U) : 1U;
+        }
+    }
 
     auto clamp_draft_budget = [&](const SchedulableSeq& s, std::uint32_t budget) noexcept {
         if (budget == 0U) return 0U;
@@ -137,7 +153,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
                 : 0U;
         if (batch_cap > 0U && eff_draft > batch_cap) { eff_draft = batch_cap; }
         eff_draft = clamp_draft_budget(s, eff_draft);
-        if (adaptive_batched) {
+        if (promote_batched) {
             std::uint32_t cap = s.max_draft_budget > 0U ? s.max_draft_budget : s.draft_budget;
             if (batch_cap > 0U && cap > batch_cap) { cap = batch_cap; }
             seq_caps[i] = clamp_draft_budget(s, cap);
@@ -157,7 +173,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
         cmd.work.push_back(std::move(w));
     }
 
-    if (adaptive_batched && any_spec) {
+    if (promote_batched && any_spec) {
         for (std::uint32_t i = 0; i < limit; ++i) {
             auto& w = cmd.work[i];
             if (w.draft_budget > 0U && w.draft_budget < max_draft) {
