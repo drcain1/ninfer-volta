@@ -417,43 +417,6 @@ __device__ __forceinline__ void dot_pair_f32_from_fp16_k32_perm(
     uout = fmaf(u0, usc.x, u1 * usc.y);
 }
 
-__device__ __forceinline__ float dot_f32_from_fp16_k16_perm(unsigned w0, unsigned w1, uint4 xa,
-                                                            uint4 xb) noexcept {
-    const half2* ha = reinterpret_cast<const half2*>(&xa);
-    const half2* hb = reinterpret_cast<const half2*>(&xb);
-    float s0        = 0.0f;
-    float s1        = 0.0f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned bw =
-            ((w0 << (12 - 4 * j)) & 0x80008000u) |
-            (j < 3 ? (w0 << (9 - 4 * j)) & 0x0e000e00u : (w0 >> 3) & 0x0e000e00u);
-        const float2 af = __half22float2(ha[j]);
-        const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&bw));
-        s0              = fmaf(af.x, wf.x, s0);
-        s1              = fmaf(af.y, wf.y, s1);
-    }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned bw =
-            ((w1 << (12 - 4 * j)) & 0x80008000u) |
-            (j < 3 ? (w1 << (9 - 4 * j)) & 0x0e000e00u : (w1 >> 3) & 0x0e000e00u);
-        const float2 af = __half22float2(hb[j]);
-        const float2 wf = __half22float2(*reinterpret_cast<const half2*>(&bw));
-        s0              = fmaf(af.x, wf.x, s0);
-        s1              = fmaf(af.y, wf.y, s1);
-    }
-    return s0 + s1;
-}
-
-__device__ __forceinline__ float dot_f32_from_fp16_k32_perm(uint4 w, std::uint16_t sc16,
-                                                            uint4 xa0, uint4 xa1, uint4 xb0,
-                                                            uint4 xb1) noexcept {
-    const float2 sc = v100_fp8_u16_to_f32x2_x16384(sc16);
-    return fmaf(dot_f32_from_fp16_k16_perm(w.x, w.y, xa0, xa1), sc.x,
-                dot_f32_from_fp16_k16_perm(w.z, w.w, xb0, xb1) * sc.y);
-}
-
 __device__ __forceinline__ void mma_nvfp4_word_x256inv(float (&acc)[8], unsigned word, half2 sc,
                                                        uint4 av) noexcept {
     const unsigned b0 = ((word << 12) & 0x80008000u) | ((word << 9) & 0x0e000e00u);
@@ -810,10 +773,8 @@ __global__ __launch_bounds__(256, 3) void vector_down_small_t_i512_k8_kernel(
                         __floats2half2_rn(lo.w * sc_a, hi.w * sc_a)};
                     return *reinterpret_cast<const uint4*>(h);
                 };
-                const uint4 a0 = pack_perm(f0, f1);
-                const uint4 a1 = pack_perm(f2, f3);
-                const uint4 a2 = pack_perm(f4, f5);
-                const uint4 a3 = pack_perm(f6, f7);
+                const uint4 a[4]{pack_perm(f0, f1), pack_perm(f2, f3), pack_perm(f4, f5),
+                                 pack_perm(f6, f7)};
 
 #pragma unroll 1
                 for (int st = 0; st < Steps; ++st) {
@@ -826,8 +787,10 @@ __global__ __launch_bounds__(256, 3) void vector_down_small_t_i512_k8_kernel(
                     const std::uint16_t s3 =
                         __ldg(reinterpret_cast<const std::uint16_t*>(scale_ptr + 12));
 
-                    float v0 = dot_f32_from_fp16_k32_perm(wc0, sc0, a0, a1, a2, a3) * inv_a;
-                    float v1 = dot_f32_from_fp16_k32_perm(wc1, sc1, a0, a1, a2, a3) * inv_a;
+                    float v0, v1;
+                    dot_pair_f32_from_fp16_k32_perm(wc0, sc0, wc1, sc1, a, v0, v1);
+                    v0 *= inv_a;
+                    v1 *= inv_a;
 #pragma unroll
                     for (int off = 8; off > 0; off >>= 1) {
                         v0 += __shfl_xor_sync(half_mask, v0, off, 16);
@@ -847,8 +810,9 @@ __global__ __launch_bounds__(256, 3) void vector_down_small_t_i512_k8_kernel(
                         sc1 = __ldg(reinterpret_cast<const std::uint16_t*>(scale_ptr + 4));
                     }
 
-                    v0 = dot_f32_from_fp16_k32_perm(w2, s2, a0, a1, a2, a3) * inv_a;
-                    v1 = dot_f32_from_fp16_k32_perm(w3, s3, a0, a1, a2, a3) * inv_a;
+                    dot_pair_f32_from_fp16_k32_perm(w2, s2, w3, s3, a, v0, v1);
+                    v0 *= inv_a;
+                    v1 *= inv_a;
 #pragma unroll
                     for (int off = 8; off > 0; off >>= 1) {
                         v0 += __shfl_xor_sync(half_mask, v0, off, 16);
@@ -2116,11 +2080,8 @@ __global__ __launch_bounds__(256, 3) void grouped_down_decode_k256_v100(
         const int dst_row =
             (det_contrib != nullptr) ? grp.sorted_assign[p0] : grp.sorted_tokens[p0];
 
-        const uint4* ap = a_h2 + static_cast<std::int64_t>(p0) * 64 + lane16 * 4;
-        const uint4 a0  = __ldg(ap + 0);
-        const uint4 a1  = __ldg(ap + 1);
-        const uint4 a2  = __ldg(ap + 2);
-        const uint4 a3  = __ldg(ap + 3);
+        const uint4* ap  = a_h2 + static_cast<std::int64_t>(p0) * 64 + lane16 * 4;
+        const uint4 a[4]{__ldg(ap + 0), __ldg(ap + 1), __ldg(ap + 2), __ldg(ap + 3)};
 
         const int r0_base     = row_tile * 128 + hw_id * 2;
         const auto* code_ptr  = mat.codes + static_cast<std::int64_t>(r0_base) * 256 + lane16 * 16;
@@ -2140,8 +2101,8 @@ __global__ __launch_bounds__(256, 3) void grouped_down_decode_k256_v100(
             const uint4 w3         = __ldcs(reinterpret_cast<const uint4*>(code_ptr + 96 * 256));
             const std::uint16_t s3 = __ldg(reinterpret_cast<const std::uint16_t*>(scale_ptr + 12));
 
-            float v0 = dot_f32_from_fp16_k32_perm(wc0, sc0, a0, a1, a2, a3);
-            float v1 = dot_f32_from_fp16_k32_perm(wc1, sc1, a0, a1, a2, a3);
+            float v0, v1;
+            dot_pair_f32_from_fp16_k32_perm(wc0, sc0, wc1, sc1, a, v0, v1);
 #pragma unroll
             for (int off = 8; off > 0; off >>= 1) {
                 v0 += __shfl_xor_sync(half_mask, v0, off, 16);
@@ -2166,8 +2127,7 @@ __global__ __launch_bounds__(256, 3) void grouped_down_decode_k256_v100(
                 sc1 = __ldg(reinterpret_cast<const std::uint16_t*>(scale_ptr + 4));
             }
 
-            v0 = dot_f32_from_fp16_k32_perm(w2, s2, a0, a1, a2, a3);
-            v1 = dot_f32_from_fp16_k32_perm(w3, s3, a0, a1, a2, a3);
+            dot_pair_f32_from_fp16_k32_perm(w2, s2, w3, s3, a, v0, v1);
 #pragma unroll
             for (int off = 8; off > 0; off >>= 1) {
                 v0 += __shfl_xor_sync(half_mask, v0, off, 16);
