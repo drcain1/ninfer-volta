@@ -549,8 +549,8 @@ TEST_CASE("Adaptive speculative profile selects sm_70 limits without altering ot
     {
         auto v100_inst = make_inst("7.0");
         const auto cfg = build_engine_config(v100_inst);
-        CHECK(cfg.scheduler.speculative.min_accept_to_expand == doctest::Approx(0.45));
-        CHECK(cfg.scheduler.speculative.max_accept_to_shrink == doctest::Approx(0.35));
+        CHECK(cfg.scheduler.speculative.min_accept_to_expand == doctest::Approx(0.35));
+        CHECK(cfg.scheduler.speculative.max_accept_to_shrink == doctest::Approx(0.15));
         CHECK(cfg.scheduler.speculative.max_adaptive_verify_tokens == 16U);
         CHECK(cfg.scheduler.speculative.min_adaptive_draft_tokens == 2U);
         CHECK(cfg.scheduler.speculative.promote_batch_draft_budget);

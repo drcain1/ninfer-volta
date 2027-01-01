@@ -116,8 +116,8 @@ struct AdaptiveSpecProfile {
 AdaptiveSpecProfile resolve_adaptive_spec_profile(std::string_view compute_capability) noexcept {
     if (compute_capability == "7.0") {
         return AdaptiveSpecProfile{
-            .min_accept_to_expand       = 0.45,
-            .max_accept_to_shrink       = 0.35,
+            .min_accept_to_expand       = 0.35,
+            .max_accept_to_shrink       = 0.15,
             .max_adaptive_verify_tokens = 16U,
             .min_adaptive_draft_tokens  = 2U,
             .promote_batch_draft_budget = true,
