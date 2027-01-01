@@ -14,7 +14,7 @@ namespace ninfer::ops::v100::moe {
 struct Nvfp4MoeScratch {
     GroupedRoutingBuffers grp{};
     bool use_volta_w4a16          = false;
-    float* mid_fp32               = nullptr; // A16 / direct small-T path: [I, A] FP32
+    float* mid_fp32               = nullptr;
     std::uint16_t* x_fp16         = nullptr; // Volta W4A16 path: [H, T] K8-permuted FP16
     float* x_scale                = nullptr; // Volta W4A16 path: [T]
     std::uint8_t* x_fallback      = nullptr; // Volta W4A16 path: [T]

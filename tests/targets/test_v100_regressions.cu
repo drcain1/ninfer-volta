@@ -588,7 +588,6 @@ TEST_CASE("v100 regression: QSA Fp8G128 K preserves second group across >32 UE8M
     }
 }
 
-// Regression #10: Direct small-T (1 <= T <= 4) NVFP4 routed MoE path (H=2048, I=512, K=8).
 TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accuracy and edge cases") {
     using namespace ninfer::test::moe_util;
     using namespace ninfer::test_poison;
@@ -602,11 +601,9 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
     constexpr auto layout    = QuantLayout::BatchedBlockScaleK16M128x4;
     constexpr auto sh_layout = QuantLayout::BlockScaleK16M128x4;
 
-    // 1. T in {1, 2, 3, 4} across NVFP4 & NVFP4_MUL, subset kinds, shared scaling, BF16/FP32,
-    //    Write / in-place AddResidual / out-of-place AddResidual, absent expert, hit_counter + observe_route_tokens.
     for (const QType qt : {QType::NVFP4, QType::NVFP4_MUL}) {
         CAPTURE(static_cast<int>(qt));
-        constexpr int phys_e = E - 2; // logical experts 14 and 15 absent (UINT32_MAX)
+        constexpr int phys_e = E - 2;
         auto gu = DeviceSyntheticBank::create(dev, qt, layout, phys_e, 2 * I, H, 0xA101ULL + static_cast<int>(qt), 0.22F);
         auto dn = DeviceSyntheticBank::create(dev, qt, layout, phys_e, H, I, 0xA201ULL + static_cast<int>(qt), 0.22F);
         auto sh_gu = DeviceSyntheticBank::create(dev, qt, sh_layout, 1, 2 * I, H, 0xA301ULL + static_cast<int>(qt), 0.20F);
@@ -676,14 +673,12 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
             for (int t = 0; t < T; ++t) {
                 float wsum = 0.0F;
                 for (int j = 0; j < K; ++j) {
-                    // Distinct logical experts per token, intentionally hitting absent experts 14,15
                     h_ids[t * K + j] = (t * 5 + j * 3) % E;
                     h_wts[t * K + j] = 0.1F + 0.08F * static_cast<float>((t * 3 + j) % 7);
                     wsum += h_wts[t * K + j];
                 }
                 for (int j = 0; j < K; ++j) { h_wts[t * K + j] /= wsum; }
             }
-            // Varying per-token shared_coeff catches hardcoded index 0 bugs immediately.
             std::vector<float> h_sh_coeff(T);
             for (int t = 0; t < T; ++t) {
                 constexpr float kCoeffs[4]{0.25F, 0.875F, -0.625F, 1.375F};
@@ -825,7 +820,6 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
                 CHECK(m.rel_l2 < 0.01);
             }
 
-            // Verify per-expert hit counter (ping-pong bank 1) and observe_route_tokens (counted ONCE).
             std::vector<std::uint32_t> got_hits(2 * E);
             CUDA_CHECK(cudaMemcpy(got_hits.data(), d_hits.data(), d_hits.size(), cudaMemcpyDeviceToHost));
             for (int e = 0; e < E; ++e) {
@@ -846,9 +840,6 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
             }
         }
 
-        // 2. Non-contiguous validity mask (token 0 INVALID, tokens 1 & 3 VALID, token 2 INVALID)
-        //    plus CUDA Graph replay shrinking active_limit from 4 -> 2 -> 0, with poisoned inactive
-        //    inputs/routes/coeffs/scratch and raw NaN payload preservation in inactive AddResidual rows.
         {
             constexpr int T = 4;
             const float qnan = std::bit_cast<float>(kF32QuietNaN);
@@ -857,7 +848,6 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
             std::vector<std::int32_t> h_ids(static_cast<std::size_t>(T) * K, 0x7fffffff);
             std::vector<float> h_wts(static_cast<std::size_t>(T) * K, qnan);
             std::vector<float> h_shc(T, qnan);
-            // stride_per_row = 1, valid_columns = {0, 1, 0, 1} -> tokens 0, 2 invalid; 1, 3 valid!
             const std::vector<std::int32_t> h_vcols{0, 1, 0, 1};
             for (int t : {1, 3}) {
                 h_shc[t] = (t == 1) ? 0.5F : -1.25F;
@@ -866,7 +856,6 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
                         float_to_bf16_bits_rn(uniform_f32(seq++, 0xD100ULL + t, -0.75F, 0.75F));
                 }
                 for (int j = 0; j < K; ++j) {
-                    // Pair invalid route slots (-1 and E) with valid routes on live tokens.
                     h_ids[t * K + j] = (j == 6) ? -1 : ((j == 7) ? E : ((t * 3 + j) % phys_e));
                     h_wts[t * K + j] = (j >= 6) ? qnan : (0.125F + 0.02F * static_cast<float>(j));
                 }
@@ -941,7 +930,6 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
             CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
 
             std::vector<std::uint16_t> h_aux(static_cast<std::size_t>(T) * H, 0x3F3FU);
-            // Plant distinct raw NaN bit patterns in inactive tokens 0 and 2.
             h_aux[0 * H + 0] = 0xFFFFU;
             h_aux[2 * H + 7] = 0x7FCDU;
             std::vector<double> h_aux_f64(h_aux.size());
@@ -1005,7 +993,6 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
                     CHECK(m.rel_l2 < 0.015);
                 }
 
-                // Verify hits, observe_route_tokens valid_token_count (even when token 0 is invalid!), and coact sample.
                 std::vector<std::uint32_t> got_hits(2 * E);
                 CUDA_CHECK(cudaMemcpy(got_hits.data(), d_hits.data(), d_hits.size(), cudaMemcpyDeviceToHost));
                 for (int e = 0; e < E; ++e) {
@@ -1036,9 +1023,6 @@ TEST_CASE("v100 regression: NVFP4 direct small-T (T=1..4) H=2048 I=512 K=8 accur
     }
 }
 
-// Regression #11: Prepared VoltaQpn FP8 Linear and Split across T={16,17,24,32},
-// covering Split-K (N=2048 K=4096; N=4096 K=2048) and single-pass Tiles=4 (N=6144 K=2048),
-// tight-workspace fallback, x_fb overflow/subnormal fallback, Split with bias, and weight NaN propagation.
 TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24,32") {
     using namespace ninfer::test_poison;
     auto& dev         = v100_dev();
@@ -1072,8 +1056,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
 
         const auto all_rows = iota_rows(s.n);
 
-        // 1. Accuracy across T={16, 17, 24, 32} for Linear (with bias+residual) and Split (with bias),
-        //    plus tight-workspace non-Split-K/unstaged fallback on N=2048 K=4096.
         for (const std::int32_t T : {16, 17, 24, 32}) {
             CAPTURE(T);
             auto h_x = make_host_bf16(static_cast<std::size_t>(s.k) * T, 0xF820ULL + s.n + T);
@@ -1111,7 +1093,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
             const auto m_lin = compare_bf16_vs_f64(h_out, ref_lin);
             CHECK(m_lin.rel_l2 < 0.015);
 
-            // Split with 3 slices (including non-zero row_offset into a shared destination) + bias.
             const std::int32_t s0 = s.split_rows[0];
             const std::int32_t s1 = s.split_rows[1];
             const std::int32_t s2 = s.split_rows[2];
@@ -1154,7 +1135,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
             const auto m_sp = compare_bf16_vs_f64(h_split, ref_sp);
             CHECK(m_sp.rel_l2 < 0.015);
 
-            // Tight workspace (256B) exercises non-Split-K, non-staged direct path (Staged=false).
             if (s.n == 2048 && (T == 17 || T == 32)) {
                 test_util::CanaryDeviceBuffer d_tiny(dev.device_id(), 256U);
                 WorkspaceArena tiny_ws(d_tiny.span());
@@ -1169,14 +1149,11 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
             }
         }
 
-        // 2. x_fb overflow (> FP16 max) & subnormal-risk (< 0x3d80) fallback across Linear and Split.
         for (const std::int32_t T : {16, 17, 32}) {
             CAPTURE(T);
             auto h_x = make_host_bf16(static_cast<std::size_t>(s.k) * T, 0xF840ULL + s.n + T);
-            // Token 1: overflow trigger (65536.0 > FP16 max 65504) at col=0, zeros elsewhere.
             for (int c = 0; c < s.k; ++c) { h_x[static_cast<std::size_t>(1) * s.k + c] = 0U; }
             h_x[static_cast<std::size_t>(1) * s.k + 0] = float_to_bf16_bits_rn(65536.0F);
-            // Token T-1: subnormal-risk trigger (1e-4 < 2^-4 = 0x3d80) across all cols.
             for (int c = 0; c < s.k; ++c) {
                 h_x[static_cast<std::size_t>(T - 1) * s.k + c] =
                     float_to_bf16_bits_rn((c & 1) ? 1.0e-4F : -5.0e-5F);
@@ -1205,7 +1182,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
                                  ref_fb);
             const auto m_fb_lin = compare_bf16_vs_f64(h_out, ref_fb);
             CHECK(m_fb_lin.rel_l2 < 0.015);
-            // Spot-check the subnormal-risk token T-1 individually so large token 1 cannot mask error.
             std::vector<std::uint16_t> h_sub(static_cast<std::size_t>(s.n));
             std::vector<double> ref_sub(static_cast<std::size_t>(s.n));
             for (int r = 0; r < s.n; ++r) {
@@ -1216,7 +1192,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
             const auto m_sub = compare_bf16_vs_f64(h_sub, ref_sub);
             CHECK(m_sub.rel_l2 < 0.015);
 
-            // Split path with the same x_fb triggers + bias.
             const std::int32_t s0 = s.split_rows[0];
             const std::int32_t s1 = s.split_rows[1];
             const std::int32_t s2 = s.split_rows[2];
@@ -1260,7 +1235,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
         }
     }
 
-    // 3. Weight NaN propagation without lane bleed across Split-K=5, Split-K=3, and direct Tiles=4.
     for (const auto& nk : std::array<std::pair<std::int32_t, std::int32_t>, 2>{{{2048, 4096}, {4096, 2048}}}) {
         const std::int32_t N = nk.first;
         const std::int32_t K = nk.second;
@@ -1269,8 +1243,8 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
         auto wb = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, N, K, 0xF890ULL + N, 0.25F);
         const std::int32_t nan_row_a = 3;
         const std::int32_t nan_row_b = N - 5;
-        wb.host_bytes[static_cast<std::size_t>(nan_row_a) * K + 17]       = 0x7FU; // +NaN
-        wb.host_bytes[static_cast<std::size_t>(nan_row_b) * K + (K - 13)] = 0xFFU; // -NaN
+        wb.host_bytes[static_cast<std::size_t>(nan_row_a) * K + 17]       = 0x7FU;
+        wb.host_bytes[static_cast<std::size_t>(nan_row_b) * K + (K - 13)] = 0xFFU;
         h2d_sync(wb.dev_buf.data(), wb.host_bytes.data(), wb.host_bytes.size());
         prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
         dev.synchronize();
@@ -1310,7 +1284,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
             CHECK(nan_missing == 0);
             CHECK(nan_bleed == 0);
 
-            // Also verify NaN propagation through linear_split (Split-K reduce + direct Tiles=4).
             const std::int32_t half_n = N / 2;
             DeviceBuffer d_s0(dev.device_id(), static_cast<std::size_t>(half_n) * T * 2U);
             DeviceBuffer d_s1(dev.device_id(), static_cast<std::size_t>(half_n) * T * 2U);
@@ -1345,7 +1318,6 @@ TEST_CASE("v100 regression: prepared VoltaQpn FP8 linear and split at T=16,17,24
     }
 }
 
-// Regression #9: Fused V100 HC combine_mix HMMA path across M = 3..32 (plus boundary M = 33).
 TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA + fallbacks + exact workspace") {
     auto& dev         = v100_dev();
     const auto exec   = dev.compute_view();
@@ -1382,9 +1354,6 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
 
     const HcMixOptions opts{ActivationPolicy::AllowA8, false};
 
-    // 1. Normal inputs at M = 3, 4, 8, 12, 16, 17, 24, 32 (plus boundary M = 33): unit & weighted,
-    //    in-place & out-of-place, FP8 & BF16 inject & final (no inject), exact-capacity canary
-    //    workspace, and CUDA graph replay.
     for (const bool inj_fp8 : {true, false}) {
         const HcMixWeights w{wd.weight, wu.weight, inj_fp8 ? wi_fp8.weight : wi_bf16.weight};
         const HostWeightView& wi_host = inj_fp8 ? wi_fp8.host_view : wi_bf16.host_view;
@@ -1475,7 +1444,6 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
         }
     }
 
-    // 2. Final HC combine_mix (has_inject == false) + range workspace [1, 33] covering M = 3..33.
     {
         const HcFinalMixWeights fw{wd.weight, wu.weight};
         const std::size_t range_cap =
@@ -1515,17 +1483,10 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
         }
     }
 
-    // 3. Exact lossless fallback paths at M = 3, 4, 8, 12, 16, 17, 24, 32:
-    //    - Catastrophic cancellation (down_acc_may_corrupt_silu)
-    //    - BF16->FP16 conversion error (dn_err_bnd > 0) and FP16 overflow (|z_norm| > 1020 -> exact_z)
-    //    - Extreme u scale (u_fb = true -> u_bf_s fallback in up epilogue)
-    //    - Subnormal u conversion loss (u_el1 > 0 -> u_bf_s fallback in up epilogue)
-    //    - Isolated non-finite token without cross-token NaN bleed
     {
         auto wd_fb = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, R, D, 0xA101ULL, dn_scale);
         const std::size_t scale_off = align256(static_cast<std::size_t>(R) * D);
         auto* fb_scales             = reinterpret_cast<std::uint16_t*>(wd_fb.host_bytes.data() + scale_off);
-        // Row 0..3: exact +1 / -1 cancelling halves with large scale to force down_acc_may_corrupt_silu.
         const std::uint8_t fp8_pos = encode_fp8_e4m3(16.0F);
         const std::uint8_t fp8_neg = encode_fp8_e4m3(-16.0F);
         for (int r = 0; r < 4; ++r) {
@@ -1535,12 +1496,9 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
             for (int k = D / 2; k < D; ++k) {
                 wd_fb.host_bytes[static_cast<std::size_t>(r) * D + k] = fp8_neg;
             }
-            // Small perturbation at k = 0 so the true sum cancels to an O(1) value near SiLU knee.
             wd_fb.host_bytes[static_cast<std::size_t>(r) * D + 0] = encode_fp8_e4m3(15.0F);
             fb_scales[static_cast<std::size_t>(r)]                = float_to_bf16_bits_rn(1.0F);
         }
-        // Row 5: huge scale (2^108) to force u_fb = true; also test a second weight with
-        // moderate-large scale (2^20) + small scale (2^-20) to force !u_fb && u_el1 > 0 fallback.
         auto wd_el1 = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, R, D, 0xA111ULL, dn_scale);
         auto* el1_scales = reinterpret_cast<std::uint16_t*>(wd_el1.host_bytes.data() + scale_off);
         el1_scales[5]    = float_to_bf16_bits_rn(std::ldexp(1.0F, 20));
@@ -1584,7 +1542,6 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
                     hblk[static_cast<std::size_t>(tok) * H + k] = float_to_bf16_bits_rn(0.0F);
                 }
             }
-            // Token 1: inject tiny subnormal-after-norm entry to force dn_err_bnd > 0.
             hres[static_cast<std::size_t>(1) * D + 0] = float_to_bf16_bits_rn(std::ldexp(1.0F, -25));
             hblk[static_cast<std::size_t>(1) * H + 0] = float_to_bf16_bits_rn(0.0F);
 
@@ -1652,7 +1609,6 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
                 }
             }
 
-            // FP16 z_fp16 overflow (|z_norm| > 1020) forces exact_z reconstruction from residual/norm_weight/stream_inv.
             {
                 const HcMixWeights w_norm{wd.weight, wu.weight, wi_fp8.weight};
                 std::vector<std::uint16_t> ref_upd;
@@ -1673,11 +1629,10 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
                 CHECK(compare_bf16_vs_f64(got_x, ref_x).rel_l2 < 8.0e-3);
             }
 
-            // Isolated NaN on one token must not bleed into any other token.
             const int nan_tok = (M > 16) ? 16 : (M - 1);
             auto hres_nan = make_host_bf16(static_cast<std::size_t>(D) * M, 0xA500ULL + M, 0.8F);
             auto hblk_nan = make_host_bf16(static_cast<std::size_t>(H) * M, 0xA600ULL + M, 0.5F);
-            hres_nan[static_cast<std::size_t>(nan_tok) * D + 7] = 0x7FC0U; // qNaN
+            hres_nan[static_cast<std::size_t>(nan_tok) * D + 7] = 0x7FC0U;
             h2d_sync(d_res.data(), hres_nan.data(), hres_nan.size() * 2U);
             h2d_sync(d_blk.data(), hblk_nan.data(), hblk_nan.size() * 2U);
             test_poison::poison_u8_ff(scratch.span(), stream);
@@ -1707,17 +1662,12 @@ TEST_CASE("v100 regression: FP8 H=2048 R=256 hc_combine_mix M=3..32 fused HMMA +
     }
 }
 
-// Regression #12: Q8_G32_FP16 Linear, Split, and SwiGLU across T={8,16,17,24,32},
-// covering narrow-N Split-K (2048x4096, 2048x6144; 4096x2048), wide-N direct Tiles=4 W=4/W=2
-// (6144x2048, 8192x2048, 12288x2048 SwiGLU), prepacked VoltaQpn and raw weights,
-// x_fb overflow/subnormal fallback, tight-workspace fallback, and CUDA graph replay.
 TEST_CASE("v100 regression: Q8_G32_FP16 linear, split, and swiglu at T=8,16,17,24,32") {
     using namespace ninfer::test_poison;
     auto& dev         = v100_dev();
     const auto exec   = dev.compute_view();
     const auto stream = cuda_stream_of(exec);
 
-    // 1. Linear and Split across narrow-N and wide-N shapes (both prepacked VoltaQpn and raw).
     struct Shape {
         std::int32_t n;
         std::int32_t k;
@@ -1851,7 +1801,6 @@ TEST_CASE("v100 regression: Q8_G32_FP16 linear, split, and swiglu at T=8,16,17,2
                 }
                 CHECK(compare_bf16_vs_f64(h_split, ref_sp).rel_l2 < 0.015);
 
-                // Tight workspace (256B) exercises non-Split-K, unstaged fallback (grid.y=2 for T>16).
                 if ((s.n == 2048 && s.k == 4096) || s.n == 6144) {
                     if (T == 16 || T == 17 || T == 32) {
                         test_util::CanaryDeviceBuffer d_tiny(dev.device_id(), 256U);
@@ -1889,7 +1838,6 @@ TEST_CASE("v100 regression: Q8_G32_FP16 linear, split, and swiglu at T=8,16,17,2
             }
         }
 
-        // x_fb overflow (> FP16 max) & subnormal-risk (< 0x3d80) fallback across Linear and Split.
         for (const std::int32_t T : {8, 16, 17, 32}) {
             CAPTURE(T);
             auto h_x = make_host_bf16(static_cast<std::size_t>(s.k) * T, 0x8840ULL + s.n + T);
@@ -1982,8 +1930,6 @@ TEST_CASE("v100 regression: Q8_G32_FP16 linear, split, and swiglu at T=8,16,17,2
         }
     }
 
-    // 2. SwiGLU across N=4096 (W=4 at T>16) and N=12288 (W=2 at T>16, DFlash2 draft FFN),
-    //    both prepacked VoltaQpn and raw weights, tight workspace, and x_fb fallback.
     for (const std::int32_t N : {4096, 12288}) {
         constexpr std::int32_t K = 2048;
         const std::int32_t half_n = N / 2;
@@ -2054,7 +2000,6 @@ TEST_CASE("v100 regression: Q8_G32_FP16 linear, split, and swiglu at T=8,16,17,2
             }
         }
 
-        // SwiGLU x_fb overflow + subnormal-risk fallback at T={8, 16, 17, 32}.
         for (const std::int32_t T : {8, 16, 17, 32}) {
             CAPTURE(T);
             auto h_x = make_host_bf16(static_cast<std::size_t>(K) * T, 0x8940ULL + N + T);
@@ -2105,14 +2050,6 @@ TEST_CASE("v100 regression: Q8_G32_FP16 linear, split, and swiglu at T=8,16,17,2
     }
 }
 
-// Regression #13: NVFP4 Routed MoE V100 decode kernels (volta_w4a16.cu):
-// - Small-T direct vector_gate_small_t_h2048_kernel<SingleToken, RowsPerWarp> and
-//   vector_down_small_t_i512_k8_kernel<SingleToken, Steps> across T={1,2,3,4}.
-// - Grouped decode prepare_and_group_v100_kernel, grouped_gate_up_decode_v100,
-//   grouped_down_decode_v100<FullK128=true/false>, and grouped_down_fallback_v100 across T={8,16,32}.
-// - Covers NVFP4 & NVFP4_MUL, SwiGlu/ClampedSwiGlu/Relu2, I=512 & I=320 (I%128==64 tail),
-//   absent experts with poisoned 0xFF det_contrib, ExpertSubset, inactive tokens, hit_counter,
-//   bit-exact determinism (T<=16), overflow/subnormal/extreme-scale/NaN fallbacks, and CUDA graph replay.
 TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
     using namespace ninfer::test::moe_util;
     using namespace ninfer::test_poison;
@@ -2125,9 +2062,6 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
     constexpr std::int32_t E = 24;
     constexpr std::int32_t K = 8;
 
-    // 1. Flagship Qwen4 shape across T={1,2,3,4,8,16,32}, NVFP4 & NVFP4_MUL,
-    //    SwiGlu / ClampedSwiGlu / Relu2, Write & AddResidual, BF16 & FP32, CUDA graph replay,
-    //    and bit-exact determinism at T<=16 on poisoned 0xFF workspaces.
     for (const QType qt : {QType::NVFP4, QType::NVFP4_MUL}) {
         CAPTURE(static_cast<int>(qt));
         const std::uint64_t seed_base = (qt == QType::NVFP4) ? 0xD600ULL : 0xD700ULL;
@@ -2281,7 +2215,6 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
                     CHECK(m.cosine > 0.9995);
                     CHECK(m.rel_l2 < 0.015);
 
-                    // Bit-exact determinism check for T<=16 (including T=8,16 det_contrib).
                     if (ai == 0 && (T == 1 || T == 4 || T == 8 || T == 16)) {
                         init_buffers();
                         routed_moe(t_x, spec, experts, routes, {}, sh_term, ep, t_out, ws, exec);
@@ -2304,7 +2237,6 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
         }
     }
 
-    // 2. Non-128-multiple intermediate tail: I=320 (I%128==64) exercises grouped_down_decode_v100<false>.
     for (const QType qt : {QType::NVFP4, QType::NVFP4_MUL}) {
         constexpr std::int32_t I_tail = 320;
         constexpr std::int32_t E_tail = 16;
@@ -2399,8 +2331,6 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
         }
     }
 
-    // 3. Absent experts (with poisoned 0xFF det_contrib), ExpertSubset (MaskOnes & ReplicaGated),
-    //    inactive tokens (PrefixLen live < T), and exact hit_counter across T={1,4,8,16,32}.
     {
         constexpr std::int32_t phys_e = E - 4;
         auto gu_bank = DeviceSyntheticBank::create(
@@ -2466,7 +2396,6 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
                 std::vector<float> h_wts(static_cast<std::size_t>(T) * K);
                 for (std::int32_t t = 0; t < T; ++t) {
                     for (std::int32_t j = 0; j < K; ++j) {
-                        // Force absent experts (phys_e .. E-1) on j == 0 and j == 1.
                         h_ids[static_cast<std::size_t>(t) * K + j] =
                             (j < 2) ? (phys_e + ((t + j) % 4)) : ((t * 5 + j * 3) % E);
                         h_wts[static_cast<std::size_t>(t) * K + j] = 1.0F / static_cast<float>(K);
@@ -2525,7 +2454,6 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
                 std::vector<std::uint16_t> got(ref_out.size());
                 CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, out_bytes,
                                       cudaMemcpyDeviceToHost));
-                // Active tokens match FP64 reference.
                 std::vector<std::uint16_t> got_live(got.begin(),
                                                     got.begin() + static_cast<std::size_t>(live) * H);
                 std::vector<double> ref_live(ref_out.begin(),
@@ -2534,11 +2462,9 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
                 CHECK(m.nonfinite == 0);
                 CHECK(m.cosine > 0.9995);
                 CHECK(m.rel_l2 < 0.015);
-                // Inactive tail preserves residual verbatim.
                 for (std::size_t i = static_cast<std::size_t>(live) * H; i < got.size(); ++i) {
                     CHECK(got[i] == h_res[i]);
                 }
-                // Exact hit_counter check.
                 std::vector<std::uint32_t> got_hits(E);
                 CUDA_CHECK(
                     cudaMemcpy(got_hits.data(), d_hits.data(), d_hits.size(), cudaMemcpyDeviceToHost));
@@ -2547,7 +2473,6 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
         }
     }
 
-    // 4. Overflow, subnormal, extreme route_weight, and isolated-NaN fallback paths across T={1,4,8,16,32}.
     {
         auto gu_bank = DeviceSyntheticBank::create(
             dev, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, E, 2 * I, H, 0xDA01ULL, 0.25F);
@@ -2590,17 +2515,14 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
                     h_wts[static_cast<std::size_t>(t) * K + j] = 1.0F / static_cast<float>(K);
                 }
             }
-            // Token 0: tiny subnormal-risk activations (triggers quad_fb in Part A, prod_flags/x_fb in Part B).
             for (int h = 0; h < H; ++h) {
                 h_x[h] = float_to_bf16_bits_rn((h & 1) ? 1.0e-35F : -5.0e-36F);
             }
             if (T >= 4) {
-                // Token 1: large activation (triggers kProdFlagHard -> grouped_down_fallback_v100).
                 for (int h = 0; h < H; ++h) {
                     h_x[static_cast<std::size_t>(1) * H + h] =
                         float_to_bf16_bits_rn((h == 0) ? 4096.0F : 0.0F);
                 }
-                // Token 2: extreme tiny route_weight (triggers !try_hoist_dn_scale fallback).
                 h_wts[static_cast<std::size_t>(2) * K + 0] = std::ldexp(1.0F, -120);
             }
 
@@ -2651,10 +2573,9 @@ TEST_CASE("v100 regression: NVFP4 routed MoE decode kernels T=1..32") {
                 CHECK(m.rel_l2 < 0.015);
             }
 
-            // Isolated qNaN on token T-1 must not bleed into tokens 0..T-2.
             if (T >= 4) {
                 auto h_x_nan = h_x;
-                h_x_nan[static_cast<std::size_t>(T - 1) * H + 7] = 0x7FC0U; // qNaN
+                h_x_nan[static_cast<std::size_t>(T - 1) * H + 7] = 0x7FC0U;
                 h2d_sync(d_x.data(), h_x_nan.data(), d_x.size());
                 poison_u8_ff(d_ws.span(), stream);
                 poison_f32_qnan(d_out.span(), stream);
@@ -2710,9 +2631,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
         }
     };
 
-    // 1. VoltaQpn prepacked & raw weights across T={4,8,16,17,24,32}, Top1 & TopK (k=5,16,32),
-    //    single-group direct (rows=96,128), partial rows (rows=160,300), and Stage-2 >32 groups (rows=4608),
-    //    with and without bias, token_begin/domain masking, and row_to_global_ids.
     struct ShapeCfg {
         int rows;
         int k;
@@ -2721,11 +2639,11 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
         bool use_id_map;
     };
     const std::array<ShapeCfg, 5> shapes{{
-        {4608, 512, true, true, false},   // 36 groups (> 32 Stage-2 2-pass filter), VoltaQpn + bias
-        {4608, 512, false, false, true},  // 36 groups (> 32 Stage-2 2-pass filter), raw + id map
-        {544, 512, true, true, false},    // non-multiple of 128 (5 groups, partial CTA), VoltaQpn
-        {300, 128, false, true, true},    // non-multiple of 32 (3 groups, partial row), raw
-        {96, 128, false, false, false},   // single-group direct output (cp.groups == 1)
+        {4608, 512, true, true, false},
+        {4608, 512, false, false, true},
+        {544, 512, true, true, false},
+        {300, 128, false, true, true},
+        {96, 128, false, false, false},
     }};
 
     for (std::size_t si = 0; si < shapes.size(); ++si) {
@@ -2823,8 +2741,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
         }
     }
 
-    // 2. x_fb overflow (>= 0x4700), subnormal (< 0x3d80), all-zero, and isolated-NaN non-bleed
-    //    across T={4,8,16,17,24,32} for both VoltaQpn prepacked and raw weights.
     for (const bool prepack : {true, false}) {
         CAPTURE(prepack);
         constexpr int N = 512;
@@ -2840,18 +2756,14 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
         for (const int T : {4, 8, 16, 17, 24, 32}) {
             CAPTURE(T);
             auto h_x = make_host_bf16(static_cast<std::size_t>(K) * T, 0xE410ULL + T, 0.5F);
-            // Token 0: overflow risk (65536.0F -> BF16 0x4780 >= 0x4700 -> x_fb = 1).
             for (int c = 0; c < K; ++c) {
                 h_x[c] = float_to_bf16_bits_rn((c == 3) ? 65536.0F : ((c == 11) ? -32768.0F : 0.0F));
             }
-            // Token 1: subnormal risk (1.0e-35F -> BF16 < 0x3d80 -> x_fb = 1).
             for (int c = 0; c < K; ++c) {
                 h_x[static_cast<std::size_t>(1) * K + c] =
                     float_to_bf16_bits_rn((c & 1) ? 1.0e-35F : -5.0e-36F);
             }
-            // Token 2: all zeros (exact 512-way tie at 0.0F).
             for (int c = 0; c < K; ++c) { h_x[static_cast<std::size_t>(2) * K + c] = 0U; }
-            // Token T-1: isolated qNaN (must not bleed into tokens 0..T-2).
             h_x[static_cast<std::size_t>(T - 1) * K + 5] = 0x7FC0U;
 
             DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
@@ -2887,8 +2799,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
                 reference_linear_candidates_f64(wb.host_view, h_x.data(), T, nullptr, spec, nullptr,
                                                 h_ref);
 
-                // Tokens 0, 1, 2 (overflow, subnormal, all-zero tie) and 3..T-2 match reference;
-                // token T-1 (qNaN) returns 0 keys without bleeding into earlier tokens.
                 for (int r = 0; r < eff_k; ++r) {
                     CHECK(h_got[static_cast<std::size_t>(2) * eff_k + r] ==
                           h_ref[static_cast<std::size_t>(2) * eff_k + r]);
@@ -2899,7 +2809,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
         }
     }
 
-    // 3. Exact tie-breaking across 128-row CTA boundaries and Stage-2 >32 groups (rows=4608 -> 36 groups).
     for (const bool prepack : {true, false}) {
         CAPTURE(prepack);
         constexpr int N = 4608;
@@ -2912,7 +2821,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
             REQUIRE(wb.weight.prepared.storage_tag != 0U);
         }
 
-        // Zero activations + quantized step bias produces exact ties across every 128-row CTA.
         std::vector<std::uint16_t> h_bias(N);
         for (int r = 0; r < N; ++r) {
             const int bucket = r % 5;
@@ -2970,7 +2878,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
         }
     }
 
-    // 4. CUDA graph capture and multi-input replay at T={8,16,24,32} (VoltaQpn + bias + Stage-2 >32 groups).
     {
         constexpr int N = 4608;
         constexpr int K = 512;
@@ -2998,7 +2905,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=4,8,16,17,24,32 (
 
             auto h_x0 = make_host_bf16(static_cast<std::size_t>(K) * T, 0xE610ULL + T, 0.7F);
             auto h_x1 = make_host_bf16(static_cast<std::size_t>(K) * T, 0xE620ULL + T, 0.7F);
-            // Force x_fb fallback on token 1 during the second replay of the exact same graph.
             for (int c = 0; c < K; ++c) {
                 h_x1[static_cast<std::size_t>(1) * K + c] =
                     float_to_bf16_bits_rn((c == 7) ? 65536.0F : 0.0F);
@@ -3069,9 +2975,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
         }
     };
 
-    // 1. Prepacked VoltaQpn & raw across K={64, 128, 512, 2048, 4096}, single-group direct,
-    //    partial rows/CTAs, Stage-2 >32 groups, bias, token_begin/domain, row_to_global_ids,
-    //    and Top1 / TopK16 / TopK32.
     struct ShapeCfg {
         int rows;
         int k;
@@ -3080,13 +2983,13 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
         bool use_id_map;
     };
     const std::array<ShapeCfg, 7> shapes{{
-        {4608, 2048, true, true, false},   // 36 groups, Qwen4 K=2048, VoltaQpn + bias
-        {4608, 2048, false, false, true},  // 36 groups, K=2048, raw + id map
-        {512, 4096, true, true, true},     // multi-slab K=4096 (>2048), VoltaQpn + bias + id map
-        {512, 4096, false, true, false},   // multi-slab K=4096 (>2048), raw + bias
-        {544, 512, true, true, false},     // non-multiple of 128 (partial CTA), VoltaQpn
-        {300, 64, false, true, true},      // min K=64, non-multiple of 32 (partial row), raw
-        {96, 128, false, false, false},    // single-group direct output (cp.groups == 1)
+        {4608, 2048, true, true, false},
+        {4608, 2048, false, false, true},
+        {512, 4096, true, true, true},
+        {512, 4096, false, true, false},
+        {544, 512, true, true, false},
+        {300, 64, false, true, true},
+        {96, 128, false, false, false},
     }};
 
     for (std::size_t si = 0; si < shapes.size(); ++si) {
@@ -3180,8 +3083,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
         }
     }
 
-    // 2. Dynamic prescaling [128, 32768), x_fb overflow (>= 32768), subnormal (< 0.0625),
-    //    all-zero, and qNaN at T=1 across K={512, 4096} (multi-slab) for VoltaQpn & raw.
     for (const bool prepack : {true, false}) {
         for (const int K : {512, 4096}) {
             CAPTURE(prepack);
@@ -3196,29 +3097,51 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
                 REQUIRE(wb.weight.prepared.storage_tag != 0U);
             }
 
-            // Patterns: 0=prescale(2048.0), 1=overflow(65536.0), 2=subnormal(1e-35),
-            //           3=all-zero, 4=qNaN (in last slab), 5=slab0-normal + slab1-overflow.
-            for (int pat = 0; pat < 6; ++pat) {
-                if (pat == 5 && K <= 2048) { continue; }
-                CAPTURE(pat);
+            enum class FallbackInputPattern : int {
+                LargeFinite,
+                OverflowFp16,
+                Subnormal,
+                AllZero,
+                NonFiniteNan,
+                MultiSlabOverflow,
+            };
+            constexpr FallbackInputPattern kPatterns[] = {
+                FallbackInputPattern::LargeFinite,
+                FallbackInputPattern::OverflowFp16,
+                FallbackInputPattern::Subnormal,
+                FallbackInputPattern::AllZero,
+                FallbackInputPattern::NonFiniteNan,
+                FallbackInputPattern::MultiSlabOverflow,
+            };
+            for (const FallbackInputPattern pat : kPatterns) {
+                if (pat == FallbackInputPattern::MultiSlabOverflow && K <= 2048) { continue; }
+                CAPTURE(static_cast<int>(pat));
                 std::vector<std::uint16_t> h_x(static_cast<std::size_t>(K), 0U);
-                if (pat == 0) {
+                switch (pat) {
+                case FallbackInputPattern::LargeFinite:
                     h_x[3]     = float_to_bf16_bits_rn(2048.0F);
                     h_x[K - 5] = float_to_bf16_bits_rn(-512.0F);
-                } else if (pat == 1) {
+                    break;
+                case FallbackInputPattern::OverflowFp16:
                     h_x[3]     = float_to_bf16_bits_rn(65536.0F);
                     h_x[11]    = float_to_bf16_bits_rn(-32768.0F);
-                } else if (pat == 2) {
+                    break;
+                case FallbackInputPattern::Subnormal:
                     for (int c = 0; c < K; ++c) {
                         h_x[static_cast<std::size_t>(c)] =
                             float_to_bf16_bits_rn((c & 1) ? 1.0e-35F : -5.0e-36F);
                     }
-                } else if (pat == 4) {
+                    break;
+                case FallbackInputPattern::AllZero:
+                    break;
+                case FallbackInputPattern::NonFiniteNan:
                     h_x[0]     = float_to_bf16_bits_rn(1.0F);
                     h_x[K - 3] = 0x7FC0U;
-                } else if (pat == 5) {
+                    break;
+                case FallbackInputPattern::MultiSlabOverflow:
                     h_x[7]     = float_to_bf16_bits_rn(2.0F);
                     h_x[K - 7] = float_to_bf16_bits_rn(65536.0F);
+                    break;
                 }
 
                 DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
@@ -3256,15 +3179,14 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
                     std::vector<std::int64_t> h_ref;
                     reference_linear_candidates_f64(wb.host_view, h_x.data(), 1, nullptr, spec,
                                                     nullptr, h_ref);
-                    const bool exact = (pat == 3 || pat == 4);
+                    const bool exact = (pat == FallbackInputPattern::AllZero ||
+                                        pat == FallbackInputPattern::NonFiniteNan);
                     check_t1_keys(h_got, h_ref, eff_k, exact);
                 }
             }
         }
     }
 
-    // 3. Exact tie-breaking across >64 Stage-2 groups (rows=9216 -> 72 groups, hits n_surv > 64)
-    //    for both VoltaQpn & raw, with & without row_to_global_ids, Top1/TopK16/TopK32.
     for (const bool prepack : {true, false}) {
         CAPTURE(prepack);
         constexpr int N = 9216;
@@ -3335,7 +3257,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
         }
     }
 
-    // 4. CUDA graph capture & multi-input replay at T=1 (normal -> prescaled -> x_fb -> qNaN).
     {
         constexpr int N = 4608;
         constexpr int K = 2048;
@@ -3408,7 +3329,6 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
     }
 }
 
-// Regression: V100 MoE router fast path (H=2048, E=256, K=8, TopKSoftmax + HMMA Split-K + Rank-Sort TopK).
 TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge values, validity, and Graph") {
     using namespace ninfer::test::moe_util;
     using namespace ninfer::test_poison;
@@ -3420,8 +3340,6 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
     constexpr int E = 256;
     constexpr int K = 8;
 
-    // 1. Exact FP64 parity across T={1, 2, 4, 8, 16, 32, 64}, sh in {false, true}, renorm in {true, false},
-    //    both tight route_tokens workspace (SplitK=1/2/4) and large fused_moe workspace (SplitK=8).
     for (const bool has_sh : {true, false}) {
         const int ctrl_rows = E + (has_sh ? 1 : 0);
         auto d_ctrl         = DeviceSyntheticBank::create(dev, QType::BF16, QuantLayout::Contiguous,
@@ -3510,12 +3428,6 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
         }
     }
 
-    // 2. Adversarial cases at T={1, 4, 8, 16, 32} under CUDA Graph capture + multi-replay:
-    //    - exact ties (10-way and all-256-way hitting >32 fallback)
-    //    - large inputs (> 16384 triggering HMMA FP32 fallback)
-    //    - all-tiny/subnormal inputs (< 2^-14 triggering HMMA FP32 fallback)
-    //    - all-NaN tokens + NaN shared_gate + partial-NaN tokens (3 finite experts)
-    //    - DeviceValidity (valid_columns + active_limit + active_offset) with poisoned inactive rows
     for (const int T : {1, 4, 8, 16, 32}) {
         CAPTURE(T);
         constexpr int ctrl_rows = E + 1;
@@ -3537,7 +3449,7 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
         DeviceBuffer d_lim(dev.device_id(), 4U);
 
         std::vector<std::int32_t> h_cols(static_cast<std::size_t>(rows), stride);
-        if (T >= 4) { h_cols[0] = 3; } // token 3 inactive
+        if (T >= 4) { h_cols[0] = 3; }
         const std::uint32_t active_off = 5U;
         const std::int32_t active_lim =
             static_cast<std::int32_t>(active_off) + (T == 1 ? 1 : T - 1);
@@ -3572,7 +3484,6 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
             };
 
             if (rep == 0) {
-                // 256-way exact tie (hits >32 fallback) + shared_gate=0 -> 0.5f exact
                 for (int t = 0; t < T; ++t) {
                     if (is_active(t)) {
                         std::fill_n(h_x.data() + static_cast<std::size_t>(t) * H, H,
@@ -3580,7 +3491,6 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
                     }
                 }
             } else if (rep == 1) {
-                // Large (>16384), subnormal (1e-6), 10-way tie, and all-NaN active token
                 for (int e : {5, 19, 130, 200, 201, 202, 203, 204, 205, 206}) {
                     h_ctrl[static_cast<std::size_t>(e) * H + 0] = float_to_bf16_bits_rn(2.0F);
                 }
@@ -3602,8 +3512,6 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
                     }
                 }
             } else {
-                // Partial-NaN: only 3 finite experts (10, 42, 250), remaining 253 experts NaN,
-                // plus NaN shared_gate row -> must emit [42, 250, 10, -1, -1, -1, -1, -1] and sh=0.0f.
                 for (int e = 0; e < E; ++e) {
                     if (e != 10 && e != 42 && e != 250) {
                         h_ctrl[static_cast<std::size_t>(e) * H + (e & 1023)] = kBf16QuietNaN;
@@ -3692,7 +3600,6 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
         CUDA_CHECK(cudaGraphDestroy(graph));
     }
 
-    // 3. TopKSigmoid with correction_bias at T={1, 4, 8, 16, 32} (E=256, H=2048, K=8).
     {
         auto d_ctrl = DeviceSyntheticBank::create(dev, QType::BF16, QuantLayout::Contiguous, 1, E,
                                                   H, 0xF401ULL, 0.30F);

@@ -263,8 +263,6 @@ __device__ __forceinline__ float2 v100_fp8_u16_to_f32x2_x16384(std::uint16_t sc1
     return make_float2(f.x * 4194304.0f, f.y * 4194304.0f);
 }
 
-// Bit-exact 1-HMUL2 decode: returns exact (e2m1 * e4m3) * 2^-8 for all 4096 (E2M1, E4M3FN) pairs.
-// Restore exact factor (* 256.0f) in the outer FP32 accumulator epilogue.
 __device__ __forceinline__ void decode_nvfp4_k32_to_smem_x256inv(half* dst, uint4 w4,
                                                                  std::uint16_t sc16) noexcept {
     const half2 sc01 = v100_fp8_u16_to_half2_x64(sc16);
@@ -287,7 +285,6 @@ __device__ __forceinline__ void decode_nvfp4_k32_to_smem_x256inv(half* dst, uint
     dec_word(w4.w, sc1, dst + 24);
 }
 
-// Bank-conflict-free swizzled 1-HMUL2 decode into 16x uint4 row (zero padding -> 5 CTAs/SM).
 __device__ __forceinline__ void decode_nvfp4_k32_to_smem_x256inv_swiz(uint4* row_u4, int load_col,
                                                                       int row_key, uint4 w4,
                                                                       std::uint16_t sc16) noexcept {
@@ -426,11 +423,6 @@ __device__ __forceinline__ void store_prod_fp16_k8_and_max(
     if ((lane & 7) == 0 && flags != 0u) { atomicOr(prod_max + packed, flags); }
 }
 
-// ============================================================================
-// 1. Flagship Small-T (1 <= T <= 4) Direct Coalesced Vector Gate + Half-Warp Down
-//    Specialized for H == 2048, I == 512, top_k == 8 (Qwen4-35B-A3B).
-//    Quarter-aligned scale sectors + per-quad/lane dynamic-shift HFMA2 with lossless FP32 fallback.
-// ============================================================================
 template <bool SingleToken, int RowsPerWarp>
 __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gate_up_bank,
@@ -442,7 +434,7 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
     constexpr int K           = 8;
     constexpr int kRowsPerCta = 8 * RowsPerWarp;
     constexpr int kCtasPer128 = 128 / kRowsPerCta;
-    constexpr int x_vectors   = H / 8; // 256
+    constexpr int x_vectors   = H / 8;
 
     observe_route_tokens(ids, SingleToken ? 1 : tokens, K, validity, hit_counter);
     const int tok = SingleToken ? 0 : static_cast<int>(blockIdx.z);
@@ -489,9 +481,6 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
     uint4 uw_c              = __ldcs(reinterpret_cast<const uint4*>(u_code0));
     std::uint16_t us_c      = __ldg(reinterpret_cast<const std::uint16_t*>(u_sc0));
 
-    // Stage 2048 BF16 inputs into s_x[256] as per-32-elem dynamically-shifted K8-permuted FP16.
-    // 4-thread quad reduction computes exact max exponent in 2 cycles; __syncthreads_or detects
-    // any Inf/NaN/tiny quad with zero extra barriers!
     __shared__ uint4 s_x[x_vectors];
     __shared__ float s_inv[64];
     bool quad_fb = false;
@@ -539,10 +528,12 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
 
 #pragma unroll
         for (int ri = 0; ri < RowsPerWarp; ++ri) {
-            constexpr int kRowCodeStep  = 2 * (H / 2); // +2048 B between ri and ri+1
-            constexpr int kRowScaleStep = 32;          // +32 B within same 128-row scale block
-            constexpr int kHalfCodeOff  = 32 * 16;     // +512 B for g2_1 = 32 + lane
-            constexpr int kHalfScaleOff = 16 * 512;    // +8192 B for group + 64
+            constexpr int kRowCodeStep  = 2 * (H / 2);
+            constexpr int kRowScaleStep = static_cast<int>(
+                common::nvfp4_scale_byte_offset(2, 0, H) - common::nvfp4_scale_byte_offset(0, 0, H));
+            constexpr int kHalfCodeOff  = 32 * 16;
+            constexpr int kHalfScaleOff = static_cast<int>(
+                common::nvfp4_scale_byte_offset(0, 64, H) - common::nvfp4_scale_byte_offset(0, 0, H));
             const uint4 gw_n            = __ldcs(reinterpret_cast<const uint4*>(
                 g_code0 + ri * kRowCodeStep + kHalfCodeOff));
             const std::uint16_t gs_n    = __ldg(reinterpret_cast<const std::uint16_t*>(
@@ -596,7 +587,6 @@ __global__ __launch_bounds__(256, 4) void vector_gate_small_t_h2048_kernel(
             }
         }
     } else {
-        // Cold lossless BF16/FP32 fallback for Inf/NaN/tiny inputs or extreme matrix_scale.
         const uint4* x_vec =
             reinterpret_cast<const uint4*>(x + static_cast<std::int64_t>(tok) * H);
 #pragma unroll 1
@@ -729,7 +719,6 @@ __global__ __launch_bounds__(256, 3) void vector_down_small_t_i512_k8_kernel(
 
 #pragma unroll 1
                 for (int st = 0; st < Steps; ++st) {
-                    // Prefetch (st, q=2,3) while computing (st, q=0,1).
                     const uint4 w2 =
                         __ldcs(reinterpret_cast<const uint4*>(code_ptr + 64 * (I / 2)));
                     const std::uint16_t s2 =
@@ -773,7 +762,6 @@ __global__ __launch_bounds__(256, 3) void vector_down_small_t_i512_k8_kernel(
                     }
                 }
             } else {
-                // Cold lossless FP32 fallback for Inf/NaN/tiny activations or extreme scales.
 #pragma unroll 1
                 for (int r_idx = 0; r_idx < 4 * Steps; ++r_idx) {
                     const int st  = r_idx >> 2;
@@ -836,11 +824,6 @@ __global__ __launch_bounds__(256, 3) void vector_down_small_t_i512_k8_kernel(
     }
 }
 
-// ============================================================================
-// 2. Single-Pass K8-Permuted BF16 -> FP16 Activation Stager + Fused Group/Prep/Zero
-//    Permutes each 8-elem chunk as (0,4),(1,5),(2,6),(3,7) matching v100_nvfp4_word_to_half2x4!
-//    Only sets x_fallback on Inf/NaN (0% fallback on all finite real LLM activations).
-// ============================================================================
 __global__ __launch_bounds__(256, 2) void prepare_and_group_v100_kernel(
     const __nv_bfloat16* __restrict__ x, const std::int32_t* __restrict__ route_ids,
     const float* __restrict__ route_weights, std::int32_t hidden, std::int32_t tokens,
@@ -1155,16 +1138,13 @@ __global__ __launch_bounds__(128) void prepare_bf16_to_fp16_k8_kernel(
     }
 }
 
-// ============================================================================
-// 3. Grouped Decode (2 <= T <= 64): BM=64, BN=8, BK=128, 2M/warp + StageX/A
-// ============================================================================
 __global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
     const std::uint16_t* __restrict__ x_fp16, const float* __restrict__ x_scale,
     const std::uint8_t* __restrict__ x_fallback, ExpertMatrixDeviceView bank,
     GroupedRoutingBuffers grp, MoeActivationSpec act_spec, bool is_mul, int hidden,
     int intermediate, std::uint16_t* __restrict__ product_fp16, unsigned* __restrict__ prod_max) {
     constexpr int TileCols = 8;
-    constexpr int kBM      = 64; // 32 gate + 32 up
+    constexpr int kBM      = 64;
     constexpr int kBK      = 128;
     constexpr int kStride  = kBK + 8; // 136 halves
     const int row_tiles    = intermediate >> 5;
@@ -1179,15 +1159,15 @@ __global__ __launch_bounds__(128, 4) void grouped_gate_up_decode_v100(
     const int r        = (lane & 3) + ((lane >> 4) << 2);
     const int load_row = tid >> 2; // 0..31
     const int load_col = tid & 3;  // 0..3
-    const int xt       = tid >> 4; // 0..7
-    const int xk       = tid & 15; // 0..15
+    const int xt       = tid >> 4;
+    const int xk       = tid & 15;
 
     union alignas(16) {
         struct {
-            half w_s[kBM * kStride];      // 17,408 B
-            half x_s[TileCols * kStride]; //  2,176 B
-        } stg;                            // 19,584 B -> 5 CTAs/SM in 96 KiB
-        float partial[4][TileCols * kBM]; //  8,192 B
+            half w_s[kBM * kStride];
+            half x_s[TileCols * kStride];
+        } stg;
+        float partial[4][TileCols * kBM];
     } __shared__ smem;
     __shared__ int s_tokens[TileCols];
     __shared__ int s_packed[TileCols];
@@ -1364,8 +1344,8 @@ __global__ __launch_bounds__(128, 5) void grouped_down_decode_v100(
     constexpr int TileCols           = 8;
     constexpr int kBM                = 64;
     constexpr int kBK                = 128;
-    constexpr int kAStride           = kBK + 8;                // 136 halves
-    constexpr float kProdInvScale256 = kProdInvScale * 256.0f; // 32.0f
+    constexpr int kAStride           = kBK + 8;
+    constexpr float kProdInvScale256 = kProdInvScale * 256.0f;
     const int row_tiles              = hidden >> 6;
     const int k_tiles                = FullK128 ? (intermediate >> 7) : ((intermediate + 127) >> 7);
     const int a_stride               = intermediate >> 3;
@@ -1376,17 +1356,17 @@ __global__ __launch_bounds__(128, 5) void grouped_down_decode_v100(
     const int warp     = tid >> 5;
     const int qp       = (lane >> 2) & 3;
     const int r        = (lane & 3) + ((lane >> 4) << 2);
-    const int load_row = tid >> 2; // 0..31
-    const int load_col = tid & 3;  // 0..3
-    const int at       = tid >> 4; // 0..7
-    const int ak       = tid & 15; // 0..15
+    const int load_row = tid >> 2;
+    const int load_col = tid & 3;
+    const int at       = tid >> 4;
+    const int ak       = tid & 15;
 
     union alignas(16) {
         struct {
-            uint4 w_s[kBM][16];           // 16,384 B (bank-conflict-free swizzled, zero padding)
-            half a_s[TileCols * kAStride]; //  2,176 B
-        } stg;                            // 18,560 B -> guaranteed 5 CTAs/SM in 96 KiB
-        float partial[4][TileCols * kBM]; //  8,192 B
+            uint4 w_s[kBM][16];
+            half a_s[TileCols * kAStride];
+        } stg;
+        float partial[4][TileCols * kBM];
     } __shared__ smem;
     __shared__ int s_packed[TileCols];
     __shared__ int s_assign[TileCols];
@@ -1451,8 +1431,6 @@ __global__ __launch_bounds__(128, 5) void grouped_down_decode_v100(
         const int r0        = row_tile * kBM + load_row;
         const auto* w0_row  = mat.codes + static_cast<std::int64_t>(r0) * (intermediate >> 1);
         const std::int64_t w1_delta = static_cast<std::int64_t>(32) * (intermediate >> 1);
-        // r0 = row_tile*64 + load_row, r1 = r0 + 32 stay in the same 128-row scale block with
-        // (r0 & 31) == (r1 & 31) and ((r1 & 127) >> 5) == ((r0 & 127) >> 5) + 1 -> +4 bytes.
         const auto* s0_base =
             mat.scales + common::nvfp4_scale_byte_offset(r0, load_col * 2, intermediate);
         const uint4* a_stage = (at < count && !s_fb[at])
@@ -1461,24 +1439,30 @@ __global__ __launch_bounds__(128, 5) void grouped_down_decode_v100(
 
         auto load_step = [&](int kt, uint4& rw0, std::uint16_t& rs0, uint4& rw1, std::uint16_t& rs1,
                              uint4& ra) {
+            constexpr int kKtScaleStep = static_cast<int>(
+                common::nvfp4_scale_byte_offset(0, 8, 128) -
+                common::nvfp4_scale_byte_offset(0, 0, 128));
+            constexpr int kRow32ScaleOff = static_cast<int>(
+                common::nvfp4_scale_byte_offset(32, 0, 128) -
+                common::nvfp4_scale_byte_offset(0, 0, 128));
             const int g0 = kt * 8 + load_col * 2;
             if constexpr (FullK128) {
                 const int oc = g0 * 8;
-                const int os = kt * 1024;
+                const int os = kt * kKtScaleStep;
                 rw0          = __ldcs(reinterpret_cast<const uint4*>(w0_row + oc));
                 rs0          = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + os));
                 rw1          = __ldcs(reinterpret_cast<const uint4*>(w0_row + w1_delta + oc));
-                rs1          = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + os + 4));
+                rs1          = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + os + kRow32ScaleOff));
                 ra           = a_stage ? __ldg(a_stage + kt * 16 + ak) : uint4{};
             } else {
                 const bool w_ok = (g0 < (intermediate >> 4));
                 if (w_ok) {
                     const int oc = g0 * 8;
-                    const int os = kt * 1024;
+                    const int os = kt * kKtScaleStep;
                     rw0          = __ldcs(reinterpret_cast<const uint4*>(w0_row + oc));
                     rs0          = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + os));
                     rw1          = __ldcs(reinterpret_cast<const uint4*>(w0_row + w1_delta + oc));
-                    rs1          = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + os + 4));
+                    rs1          = __ldg(reinterpret_cast<const std::uint16_t*>(s0_base + os + kRow32ScaleOff));
                 } else {
                     rw0 = uint4{};
                     rs0 = 0u;
@@ -3006,7 +2990,6 @@ void launch_v100_nvfp4_w4a16(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     const bool is_mul_gu = (spec.ffn.gate_up_qtype == QType::NVFP4_MUL);
     const bool is_mul_dn = (spec.ffn.down_qtype == QType::NVFP4_MUL);
 
-    // Flagship direct small-T (1 <= T <= 4) path for H=2048, I=512, K=8 (Qwen4-35B-A3B).
     if (use_volta_w4a16_direct_small_t(tokens, H, I, K)) {
         if (tokens == 1) {
             vector_gate_small_t_h2048_kernel<true, 1><<<dim3(I / 8, K, 1), 256, 0, stream>>>(

@@ -919,7 +919,6 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
         return s;
     };
 
-    // B=1 stays uncapped at K=7.
     {
         std::vector<SchedulableSeq> active{make_seq(1, 7, 7)};
         const auto cmd = plan_for(active, policy);
@@ -927,7 +926,6 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
         CHECK(cmd.work[0].draft_budget == 7);
     }
 
-    // B=3 caps K to floor(16/3)-1 = 4 (T=15<=16) and promotes active row 1 while leaving paused row 2 at 0.
     {
         std::vector<SchedulableSeq> active{
             make_seq(1, 7, 7),
@@ -941,7 +939,6 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
         CHECK(cmd.work[2].draft_budget == 0);
     }
 
-    // B=4 caps K to floor(16/4)-1 = 3 (T=16), promotes active rows within their output cap, keeps paused rows at 0.
     {
         std::vector<SchedulableSeq> active{
             make_seq(1, 7, 7, 64),
@@ -957,7 +954,6 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
         CHECK(cmd.work[3].draft_budget == 0);
     }
 
-    // Disabled adaptive mode (max_accept_to_shrink < 0) keeps static K=7 at B=4.
     {
         SchedulerPolicy fixed = policy;
         fixed.speculative.max_accept_to_shrink = -1.0;
@@ -972,7 +968,6 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
         for (const auto& w : cmd.work) CHECK(w.draft_budget == 7);
     }
 
-    // Floor prevents K=0 fallback on moderate acceptance (0.20) while still falling to 0 when broken (<0.05).
     {
         SchedulerPolicy floored = policy;
         floored.speculative.ewma_alpha                = 1.0;

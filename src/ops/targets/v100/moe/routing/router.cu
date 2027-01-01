@@ -95,8 +95,6 @@ __device__ __forceinline__ void warp_reduce_sum_interleaved(float (&a)[N]) noexc
     }
 }
 
-// Lean BF16x8 -> FP16x8 conversion with a single max-magnitude tracker catching NaN, Inf,
-// overflow (> 16384 -> > 0x46800000u), and all-tiny/subnormal rows (< 2^-14 -> < 0x38800000u).
 __device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_lean(uint4 raw, unsigned& max_u) noexcept {
     const unsigned w0 = raw.x, w1 = raw.y, w2 = raw.z, w3 = raw.w;
     const unsigned l0 = w0 << 16, h0 = w0 & 0xffff0000U;
@@ -116,11 +114,13 @@ __device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_lean(uint4 raw, unsigned& ma
 }
 
 __device__ __forceinline__ bool fp16_row_needs_fallback(unsigned mw, unsigned mx) noexcept {
-    return (mw > 0x46800000U) || (mx > 0x46800000U) || (mw != 0U && mw < 0x38800000U) ||
-           (mx != 0U && mx < 0x38800000U);
+    constexpr std::uint32_t kFp32Bits16384        = 0x46800000U;
+    constexpr std::uint32_t kFp32BitsFp16MinNorm  = 0x38800000U;
+    return (mw > kFp32Bits16384) || (mx > kFp32Bits16384) ||
+           (mw != 0U && mw < kFp32BitsFp16MinNorm) ||
+           (mx != 0U && mx < kFp32BitsFp16MinNorm);
 }
 
-// Stage 1 Fast H=2048 Small-T (1 <= T <= 8): single K-tile, zero loop, interleaved warp reduction.
 template <int MaxT, class Mask>
 __global__ __launch_bounds__(256) void router_tile_h2048_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
@@ -210,7 +210,6 @@ __global__ __launch_bounds__(256) void router_tile_h2048_kernel(
     }
 }
 
-// Stage 1 Thin-T Coalesced Volta HMMA.884 (BM=16, BK=128, BN in {16, 32}, SplitK in {4, 8}).
 template <int BN, int SplitK, class Mask>
 __global__ __launch_bounds__(256, 4) void router_hmma_bm16_bk128_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
@@ -355,7 +354,6 @@ __global__ __launch_bounds__(256, 4) void router_hmma_bm16_bk128_kernel(
     }
 }
 
-// Stage 1 Thin-T Coalesced Volta HMMA.884 (BM=8, BK=256, BN=16, SplitK in {2, 4}) for tight scratch.
 template <int SplitK, class Mask>
 __global__ __launch_bounds__(256, 3) void router_hmma_bm8_bk256_bn16_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
@@ -488,7 +486,6 @@ __global__ __launch_bounds__(256, 3) void router_hmma_bm8_bk256_bn16_kernel(
     }
 }
 
-// Stage 1A: General T == 1 Router GEMV (1 CTA = 8 warps per control row, arbitrary hidden).
 template <class Mask>
 __global__ __launch_bounds__(256) void router_gemv_t1_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
@@ -515,7 +512,6 @@ __global__ __launch_bounds__(256) void router_gemv_t1_kernel(
     }
 }
 
-// Stage 1B: General Small-batch Token-Tile Router (reads each control row once across MaxT tokens).
 template <int MaxT, class Mask>
 __global__ __launch_bounds__(256, 3) void router_token_tile_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
@@ -610,7 +606,6 @@ __global__ __launch_bounds__(256, 3) void router_token_tile_kernel(
     }
 }
 
-// Stage 1C: Native Volta HMMA.884 Prefill Router GEMM (BM=64, BN=64, BK=64, 256 threads = 8 warps).
 __device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_fast(uint4 raw, bool& fb) noexcept {
     const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
     __align__(16) half2 h[4];
@@ -775,7 +770,6 @@ __global__ __launch_bounds__(256, 3) void router_hmma_kernel(
     write_tile(1, c1);
 }
 
-// Fast 5-step parallel warp argmax with exact tie-break by lower global expert ID.
 __device__ __forceinline__ void warp_argmax_tiebreak(float& val, int& id) noexcept {
     if (id == INT_MAX || isnan(val)) {
         val = -CUDART_INF_F;
@@ -792,7 +786,6 @@ __device__ __forceinline__ void warp_argmax_tiebreak(float& val, int& id) noexce
     }
 }
 
-// 14-shuffle 32-bit float network computing the exact 8th largest of 32 per-lane maxima.
 __device__ __forceinline__ float warp_top8_threshold_f32(float v, int lane) noexcept {
 #pragma unroll
     for (int span = 2; span <= 8; span <<= 1) {
@@ -821,7 +814,6 @@ __device__ __forceinline__ float warp_top8_threshold_f32(float v, int lane) noex
     return __shfl_sync(0xffffffffU, v, 0);
 }
 
-// Stage 2 Fast Path: Zero-Shuffle Rank-Sort TopKSoftmax for E=256, K=8 with SplitK in {1, 2, 4, 8}.
 template <int SplitK, int WarpsPerCta, bool HasSharedGate, bool Renorm, class Mask>
 __global__ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta == 1) ? 1 : 2) void
 topk_softmax_256_k8_ranksort_kernel(const float* __restrict__ scores,
@@ -1046,7 +1038,6 @@ topk_softmax_256_k8_ranksort_kernel(const float* __restrict__ scores,
     }
 }
 
-// Stage 2 General: Warp-per-token TopK selection covering all 4 policies, arbitrary E, K, and validity.
 template <MoeRoutingKind Kind, int RegCap, int WarpsPerCta, bool Mixed>
 __global__ __launch_bounds__(WarpsPerCta * 32, 2) void topk_select_warp_kernel(
     const float* __restrict__ scores, RoutingBias bias, float temperature,

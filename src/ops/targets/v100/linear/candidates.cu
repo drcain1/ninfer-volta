@@ -572,7 +572,6 @@ __global__ __launch_bounds__(256) void v100_candidates_stage2_kernel(
             }
         }
     } else {
-        // Pass 1: find the eff_k-th largest group-max (gp[0]), caching <= 8 per thread in regs.
         std::uint64_t gm0 = 0ULL, gm1 = 0ULL, gm2 = 0ULL, gm3 = 0ULL;
         std::uint64_t gm4 = 0ULL, gm5 = 0ULL, gm6 = 0ULL, gm7 = 0ULL;
         int iter = 0;
@@ -621,7 +620,6 @@ __global__ __launch_bounds__(256) void v100_candidates_stage2_kernel(
         __syncthreads();
         const std::uint64_t tau_0 = s_tau;
 
-        // Pass 2: merge groups with gmax >= tau_0.
         hi   = 0ULL;
         lo   = 0ULL;
         iter = 0;
@@ -687,9 +685,6 @@ __global__ __launch_bounds__(256) void v100_candidates_stage2_kernel(
     }
 }
 
-// Fast 1024-thread Stage-2 merge for T == 1 (Top1 and TopK with k <= 32).
-// Uses 32-warp parallel Pass-1 threshold discovery + survivor compaction so Pass 2 only merges
-// the surviving groups (typically <= 32) with minimal barrier depth.
 __global__ __launch_bounds__(1024) void v100_candidates_stage2_t1_kernel(
     CandParams cp, const std::int64_t* __restrict__ partials, std::int64_t* __restrict__ out_keys) {
     constexpr int kWarps   = 32;
@@ -1205,8 +1200,10 @@ __device__ __forceinline__ unsigned lop3_and_xor(unsigned a, unsigned b, unsigne
 }
 
 __device__ __forceinline__ void decode_q4_word_interleaved(unsigned w, unsigned (&bv)[4]) noexcept {
-    const half2 neg_bias_lo = __half2half2(__ushort_as_half(0xe408u)); // -1032.0h
-    const half2 neg_bias_hi = __half2half2(__ushort_as_half(0xd480u)); // -72.0h
+    constexpr std::uint16_t kFp16Neg1032Bits = 0xe408u;
+    constexpr std::uint16_t kFp16Neg72Bits   = 0xd480u;
+    const half2 neg_bias_lo = __half2half2(__ushort_as_half(kFp16Neg1032Bits));
+    const half2 neg_bias_hi = __half2half2(__ushort_as_half(kFp16Neg72Bits));
     const unsigned w_hi     = w >> 8;
     const unsigned u0       = lop3_and_xor(w, 0x000f000fu, 0x64086408u);
     const unsigned u1       = lop3_and_xor(w, 0x00f000f0u, 0x54805480u);
@@ -1222,10 +1219,6 @@ __device__ __forceinline__ void decode_q4_word_interleaved(unsigned w, unsigned 
     bv[3]                   = *reinterpret_cast<const unsigned*>(&h3);
 }
 
-// T == 1 Warp-per-RowTile VoltaQpn Q4_G64_FP16 Top1/TopK (128 rows/CTA, 4 KiB union SMEM).
-// 4 warps process 4 x 32 = 128 rows in parallel with 1-barrier nibble-pair permuted FP16 SMEM x,
-// 9-op LOP3+HADD2 Q4 decode + HFMA2 dot product, 2-stage pipelined __ldcs weight loads,
-// dynamic power-of-2 prescaling for [128, 32768), and lossless FP32 fallback on overflow/subnormal/NaN.
 template <bool Prepacked, bool IsTop1>
 __global__ __launch_bounds__(128, 10) void v100_q4_volta_qpn_topk_t1_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
@@ -1233,7 +1226,7 @@ __global__ __launch_bounds__(128, 10) void v100_q4_volta_qpn_topk_t1_kernel(
     std::int64_t* __restrict__ out_or_partials, int rows, int k, int padded_groups) {
     constexpr int kWarps   = 4;
     constexpr int kThreads = 128;
-    constexpr int kSlabGrp = 32; // 2048 elements = 256 uint4 = 4096 B
+    constexpr int kSlabGrp = 32;
 
     __shared__ union {
         uint4 x_fp16[kSlabGrp * 8];
@@ -1609,10 +1602,7 @@ __global__ __launch_bounds__(128) void v100_cand_stage_x_fp16_kernel(
     }
 }
 
-// Coalesced [K/8][padded_tiles][8] nibble-pair permuted FP16 staging for Q4_G64_FP16 HMMA.
-// Packs each 8-element K chunk as {(x0,x4),(x1,x5),(x2,x6),(x3,x7)} so Q4 decode uses 1 LOP3 +
-// 1 HADD2 per half2 and all 8 tokens of a tile sit in one 128B L1 cache line (zero set thrash).
-__global__ __launch_bounds__(128) void v100_cand_stage_x_fp16_q4_kernel(
+__global__ __launch_bounds__(128) void v100_cand_stage_x_fp16_q4_interleaved_kernel(
     const __nv_bfloat16* __restrict__ x, half* __restrict__ x_fp16,
     std::uint8_t* __restrict__ x_fb, int k, int tokens, int padded_tiles) {
     const int tok   = static_cast<int>(blockIdx.x);
@@ -1689,10 +1679,6 @@ __device__ __forceinline__ std::uint64_t cand_merge_unsorted_top32(
     return warp_bitonic_merge_32<false>(hi_bit, lane);
 }
 
-// Multi-token (2 <= T <= 32) Volta HMMA.884 Q4_G64_FP16 Top1/TopK (128 rows/CTA).
-// 4-warp Warp-per-RowTile architecture: 4 warps process 4 x 32 = 128 rows in lockstep across all
-// K groups with zero K-loop barriers, 4x L1 sharing of the active 4 KiB x_fp16 slice, 9-instr
-// LOP3+HADD2 Q4 decode, and single-buffer 4 KiB SMEM score transpose (112 KiB L1 carveout).
 template <int Tiles, bool Prepacked, bool IsTop1>
 __global__ __launch_bounds__(
     128,
@@ -1705,7 +1691,7 @@ void v100_q4_volta_qpn_topk_hmma_kernel(
     int total_tokens) {
     constexpr int kWarps = 4;
 
-    __shared__ float s_tile[kWarps][8 * 32]; // 4 KiB (bank-free 8-token scores for 128 rows)
+    __shared__ float s_tile[kWarps][8 * 32];
 
     const int tid    = static_cast<int>(threadIdx.x);
     const int lane   = tid & 31;
@@ -2392,7 +2378,7 @@ void launch_v100_linear_candidates(const Tensor& x, const Weight& w, Tensor& out
                     : nullptr;
             if (tokens > 1) {
                 if (is_q4_fast) {
-                    v100_cand_stage_x_fp16_q4_kernel<<<static_cast<unsigned>(padded_tiles * 8), 128,
+                    v100_cand_stage_x_fp16_q4_interleaved_kernel<<<static_cast<unsigned>(padded_tiles * 8), 128,
                                                        0, stream>>>(x_ptr, x_fp16, x_fb, w.k,
                                                                     tokens, padded_tiles);
                 } else {

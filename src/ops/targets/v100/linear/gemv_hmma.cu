@@ -951,11 +951,6 @@ __global__ __launch_bounds__(128, 4) void volta_qpn_fp8_gemv_t1_splitk_reduce(
     out.store(row, 0, v);
 }
 
-// ============================================================================
-// 2. Pipelined Volta Direct QPN FP8 HMMA.884 (2 <= T <= 32, Linear/Split/SwiGlu)
-// Zero barriers inside K-loop; 2x software-pipelined uint4 __ldcs loads;
-// zero-bank-conflict partial reduction; exact SWAR NaN + per-token FP32 fallback.
-// ============================================================================
 template <int Tiles, int Warps, bool Prepacked, bool UseStagedX, OutKind Kind, class OutDev>
 __global__ __launch_bounds__(Warps * 32,
                              (Tiles == 1 && Warps == 4)
@@ -1204,11 +1199,6 @@ volta_direct_qpn_fp8_kernel(const __nv_bfloat16* __restrict__ x_all,
     }
 }
 
-// ============================================================================
-// 3. Split-K VoltaQpn FP8 HMMA for narrow-N, wide-K (2 <= T <= 32, Linear/Split)
-// SplitK=5 for N<=2048, K>=4096 (320 CTAs = 4 CTAs/SM);
-// SplitK=3 for 2048<N<=4096, K>=2048 (384 CTAs = 4.8 CTAs/SM); consumes staged FP16 x.
-// ============================================================================
 template <int Tiles, int Warps, int SplitK>
 __global__ __launch_bounds__(Warps * 32,
                              (Tiles == 1) ? ((32 / Warps) > 0 ? (32 / Warps) : 1)
@@ -1359,14 +1349,10 @@ __global__ __launch_bounds__(128, 4) void volta_direct_qpn_fp8_splitk_reduce(
     out.store(row, tok, val);
 }
 
-// ============================================================================
-// 5. Native Volta Q8_G32_FP16 HMMA.884 (2 <= T <= 32, Prepacked & Raw, Staged FP16 x)
-// Barrier-free software-pipelined HMMA with coalesced [K/16][Tiles][2][8] FP16 staging
-// for 9 <= T <= 32, plus Split-K for narrow-N wide-K DFlash2 projections (Linear & Split).
-// ============================================================================
 __device__ __forceinline__ void decode_q8_u_pair(unsigned w0_raw, unsigned w1_raw,
                                                  unsigned (&bv)[4]) noexcept {
-    const half2 hbias = __half2half2(__ushort_as_half(0x6480)); // 1152.0f
+    constexpr std::uint16_t kFp16Bias1152Bits = 0x6480u;
+    const half2 hbias = __half2half2(__ushort_as_half(kFp16Bias1152Bits));
     const unsigned w0 = w0_raw ^ 0x80808080u;
     const unsigned w1 = w1_raw ^ 0x80808080u;
 #pragma unroll
@@ -2000,9 +1986,6 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
 
     if (tokens < 2) { return false; }
 
-    // Stage BF16 activations once into L2-hot FP16 + per-token fb flags:
-    //   T <= 8: contiguous [T, K] FP16 (unchanged baseline path).
-    //   9 <= T <= 32: coalesced [K/16][Tiles][2][8] FP16 (1 cache line per LDG.128, zero L1 set conflicts).
     const int padded_tiles = (tokens <= 8) ? 1 : ((tokens <= 16) ? 2 : 4);
     const std::size_t x_fp16_bytes = common::align_up<256>(
         static_cast<std::size_t>(tokens <= 8 ? tokens : (padded_tiles * 8)) *
@@ -2020,10 +2003,6 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
         CUDA_CHECK(cudaGetLastError());
     };
 
-    // Narrow-N, wide-K Split-K across 2 <= T <= 32 for Linear and Split:
-    //   N <= 2048, K >= 4096 -> SplitK=5 (64*5 = 320 CTAs = 4 CTAs/SM, single wave) for 2 <= T <= 32.
-    //   2048 < N <= 4096, K >= 2048 -> SplitK=3 (128*3 = 384 CTAs = 4.8 CTAs/SM at 5/SM) for 9..16;
-    //     for 17..32, single-pass direct<4,4> (128 CTAs, 1 wave, 0 reduce overhead) is faster.
     if constexpr (!kPaired) {
         if (prepacked && tokens <= 32 && ws != nullptr) {
             auto try_launch_splitk = [&]<int kSplitK>() -> bool {
@@ -2072,7 +2051,6 @@ bool try_launch_fp8_hmma_common(const Tensor& x, const Weight& w, OutDev out, in
         }
     }
 
-    // Barrier-free single-pass 17 <= T <= 32 on VoltaQpn matrices (Tiles=4, Warps=4).
     if constexpr (!kPaired) {
         if (prepacked && tokens > 16 && tokens <= 32) {
             const dim3 grid(static_cast<unsigned>(w.n / 32), 1u);
@@ -2166,9 +2144,6 @@ bool try_launch_q8_hmma_common(const Tensor& x, const Weight& w, OutDev out, int
         CUDA_CHECK(cudaGetLastError());
     };
 
-    // Narrow-N, wide-K Split-K across 2 <= T <= 32 for Linear and Split:
-    //   N <= 2048, K >= 4096 -> SplitK=5 (T<=16, 320 CTAs) / SplitK=6 W=2 (17..32, 384 CTAs = 1 wave).
-    //   2048 < N <= 4096, K >= 2048 -> SplitK=3 (9..16, 384 CTAs = 1 wave).
     if constexpr (!kPaired) {
         if (prepacked && ws != nullptr) {
             auto try_launch_splitk = [&]<int kSplitK>() -> bool {
@@ -2239,8 +2214,6 @@ bool try_launch_q8_hmma_common(const Tensor& x, const Weight& w, OutDev out, int
             volta_q8_hmma_kernel<2, 4, Pre, Staged, Kind><<<dim3(gx, 1u), 128, 0, stream>>>(
                 xp, xh, xfb, codes, scales, out, w.n, w.k, pad_k, tokens, padded_tiles);
         } else if constexpr (Pre && Staged) {
-            // Barrier-free single-pass Tiles=4: W=4 (3 CTAs/SM = 240/wave) for N<=7680,
-            // W=2 (6 CTAs/SM = 480/wave) for N>7680 (e.g. 8192 Split, 12288 SwiGLU).
             if (w.n <= 7680) {
                 volta_q8_hmma_kernel<4, 4, true, true, Kind><<<dim3(gx, 1u), 128, 0, stream>>>(
                     xp, xh, xfb, codes, scales, out, w.n, w.k, pad_k, tokens, 4);

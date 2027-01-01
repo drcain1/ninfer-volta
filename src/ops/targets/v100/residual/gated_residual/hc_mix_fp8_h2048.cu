@@ -28,8 +28,8 @@ constexpr int kRank                 = 256;
 constexpr int kPartStride           = kRank + kStreams;  // 260 (256 down + 4 inject rows)
 constexpr int kFusedGemvMaxM        = 2;
 constexpr int kFusedHmmaMaxM        = 16;
-constexpr int kFusedHmmaBatchedMaxM = 32;   // fused HMMA for decode/spec (M <= 32)
-constexpr int kCublasPrefillMinM    = 1025; // HMMA prefill beats cuBLAS for 33 <= M <= 1024
+constexpr int kFusedHmmaBatchedMaxM = 32;
+constexpr int kCublasPrefillMinM    = 1025;
 constexpr int kChunk                = 512;
 constexpr int kPrefillChunk         = 4096;
 constexpr int kDownSplitSmall       = 32;
@@ -269,7 +269,6 @@ __global__ __launch_bounds__(256) void hc_inject_v100_kernel(
     }
 }
 
-// ---------- Combine-Norm + FP16 Prep + Inject (3 <= M <= 32): 4*M CTAs x 256 threads ----------
 template <bool Unit, bool HasInject, bool InjectFp8>
 __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kernel(
     HcCombineArgs o, half* __restrict__ z_fp16_dst, float* __restrict__ stream_inv_dst,
@@ -297,7 +296,6 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kerne
     const uint4 y_bits = __ldg(
         reinterpret_cast<const uint4*>(o.block + static_cast<std::int64_t>(tok) * kWidth + elem));
 
-    // Prefetch injection weight vectors before the RMS reduction barrier.
     uint4 inj_w0_bf{}, inj_w1_bf{};
     uint2 inj_w0_fp8{}, inj_w1_fp8{}, inj_w2_fp8{}, inj_w3_fp8{};
     if constexpr (HasInject) {
@@ -430,7 +428,6 @@ __global__ __launch_bounds__(256, 4) void hc_combine_norm_inject_fp16_v100_kerne
     }
 }
 
-// ---------- Down 3 <= M <= 32: Coalesced 64B Split-K Volta HMMA.884 ----------
 template <int Tiles, bool PreFp16 = false, int SplitK = kDownSplitSmall>
 __global__ __launch_bounds__(128, 4) void hc_down_hmma_small_v100_kernel(
     const void* __restrict__ z_ptr, const std::uint8_t* __restrict__ codes,
@@ -1949,7 +1946,6 @@ __device__ __noinline__ float hc_up_epilogue_u_err_fix(
     return fast_sum;
 }
 
-// ---------- Fused Reduce + Up + Mix (3 <= M <= 32): Unified Single-Wave HMMA.884 ----------
 template <int kF, int kBN, int kThreads, int kBK, int MinBlocks, bool Prefetch2>
 __global__ __launch_bounds__(kThreads, MinBlocks) void hc_up_hmma_fused_v100_kernel(
     const float* __restrict__ down_sum, const float* __restrict__ down_abs_sum,
@@ -2755,7 +2751,6 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
     }
 }
 
-// ---------- Capture-safe SMEM carveout hint (all kernels use <= 43 KiB static SMEM) ----------
 std::atomic<std::uint64_t>& hc_smem_carveout_mask() {
     static std::atomic<std::uint64_t> mask{0u};
     return mask;
@@ -3384,7 +3379,6 @@ void launch_hc_fp8_h2048(bool combine, const Tensor& input_or_res, const Tensor*
         return;
     }
 
-    // Legacy combine_norm + HMMA path (33 <= M <= 1024, or M >= 1025 during graph capture).
     constexpr int kMaxLegacy = kCublasPrefillMinM - 1;
     for (int off = 0; off < m; off += kMaxLegacy) {
         const int n      = std::min(kMaxLegacy, m - off);
