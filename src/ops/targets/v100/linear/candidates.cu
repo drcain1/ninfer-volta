@@ -1219,17 +1219,36 @@ __device__ __forceinline__ void decode_q4_word_interleaved(unsigned w, unsigned 
     bv[3]                   = *reinterpret_cast<const unsigned*>(&h3);
 }
 
+__device__ __forceinline__ void accum_q4_word_f32_interleaved(unsigned w, const float4* xp,
+                                                              float& g0, float& g1) noexcept {
+    unsigned bv[4];
+    decode_q4_word_interleaved(w, bv);
+    const float4 xa = xp[0];
+    const float2 q0 = __half22float2(*reinterpret_cast<const half2*>(&bv[0]));
+    const float2 q1 = __half22float2(*reinterpret_cast<const half2*>(&bv[1]));
+    g0              = fmaf(q0.x, xa.x, g0);
+    g1              = fmaf(q0.y, xa.y, g1);
+    g0              = fmaf(q1.x, xa.z, g0);
+    g1              = fmaf(q1.y, xa.w, g1);
+    const float4 xb = xp[1];
+    const float2 q2 = __half22float2(*reinterpret_cast<const half2*>(&bv[2]));
+    const float2 q3 = __half22float2(*reinterpret_cast<const half2*>(&bv[3]));
+    g0              = fmaf(q2.x, xb.x, g0);
+    g1              = fmaf(q2.y, xb.y, g1);
+    g0              = fmaf(q3.x, xb.z, g0);
+    g1              = fmaf(q3.y, xb.w, g1);
+}
+
 template <bool Prepacked, bool IsTop1>
 __global__ __launch_bounds__(128, 10) void v100_q4_volta_qpn_topk_t1_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint16_t* __restrict__ scales, CandParams cp,
     std::int64_t* __restrict__ out_or_partials, int rows, int k, int padded_groups) {
     constexpr int kWarps   = 4;
-    constexpr int kThreads = 128;
-    constexpr int kSlabGrp = 32;
+    constexpr int kSlabGrp = 16;
 
     __shared__ union {
-        uint4 x_fp16[kSlabGrp * 8];
+        float4 x_f32[kSlabGrp * 16];
         std::uint64_t top[kWarps][IsTop1 ? 1 : 32];
     } smem;
 
@@ -1246,153 +1265,70 @@ __global__ __launch_bounds__(128, 10) void v100_q4_volta_qpn_topk_t1_kernel(
     const bool good    = Prepacked ? tile_ok : (wrow < rows);
     const auto* x_u4   = reinterpret_cast<const uint4*>(x);
 
-    const auto* codes_pre = reinterpret_cast<const uint4*>(codes) +
-                            static_cast<std::int64_t>(tile_idx) * padded_groups * 64 + lane;
-    const std::uint16_t* scales_pre =
-        scales + static_cast<std::int64_t>(tile_idx) * padded_groups * 32 + lane;
-    const auto* c_row = reinterpret_cast<const uint4*>(
-        codes + static_cast<std::int64_t>(good ? wrow : 0) * padded_groups * 32);
-    const auto* s_row = scales + static_cast<std::int64_t>(good ? wrow : 0) * padded_groups;
+    const uint4* cp_cur =
+        Prepacked
+            ? (reinterpret_cast<const uint4*>(codes) +
+               static_cast<std::int64_t>(tile_idx) * padded_groups * 64 + lane)
+            : reinterpret_cast<const uint4*>(
+                  codes + static_cast<std::int64_t>(good ? wrow : 0) * padded_groups * 32);
+    const std::uint16_t* sp_cur =
+        Prepacked ? (scales + static_cast<std::int64_t>(tile_idx) * padded_groups * 32 + lane)
+                  : (scales + static_cast<std::int64_t>(good ? wrow : 0) * padded_groups);
+
+    uint4 cw0{}, cw1{};
+    std::uint16_t sc0 = 0u;
+    if (good && k_grps > 0) {
+        cw0 = __ldcs(cp_cur);
+        cw1 = __ldcs(cp_cur + (Prepacked ? 32 : 1));
+        sc0 = Prepacked ? __ldcs(sp_cur) : __ldg(sp_cur);
+        cp_cur += Prepacked ? 64 : 2;
+        sp_cur += Prepacked ? 32 : 1;
+    }
 
     float acc = 0.0f;
     for (int g_slab = 0; g_slab < k_grps; g_slab += kSlabGrp) {
         const int g_cnt = min(kSlabGrp, k_grps - g_slab);
         const int cnt8  = g_cnt * 8;
 
-        unsigned mx = 0u;
-        for (int idx = tid; idx < cnt8; idx += kThreads) {
-            const uint4 raw = __ldg(x_u4 + g_slab * 8 + idx);
-            mx              = max(mx, max(raw.x & 0x7fffu, (raw.x >> 16) & 0x7fffu));
-            mx              = max(mx, max(raw.y & 0x7fffu, (raw.y >> 16) & 0x7fffu));
-            mx              = max(mx, max(raw.z & 0x7fffu, (raw.z >> 16) & 0x7fffu));
-            mx              = max(mx, max(raw.w & 0x7fffu, (raw.w >> 16) & 0x7fffu));
-            const float2 f0 = common::bf16x2_bits_to_float2(raw.x);
-            const float2 f1 = common::bf16x2_bits_to_float2(raw.y);
-            const float2 f2 = common::bf16x2_bits_to_float2(raw.z);
-            const float2 f3 = common::bf16x2_bits_to_float2(raw.w);
-            __align__(16) half2 h[4];
-            h[0]             = __floats2half2_rn(f0.x, f2.x);
-            h[1]             = __floats2half2_rn(f0.y, f2.y);
-            h[2]             = __floats2half2_rn(f1.x, f3.x);
-            h[3]             = __floats2half2_rn(f1.y, f3.y);
-            smem.x_fp16[idx] = *reinterpret_cast<const uint4*>(h);
+        if (tid < cnt8) {
+            const uint4 raw         = __ldg(x_u4 + g_slab * 8 + tid);
+            const float2 f0         = common::bf16x2_bits_to_float2(raw.x);
+            const float2 f1         = common::bf16x2_bits_to_float2(raw.y);
+            const float2 f2         = common::bf16x2_bits_to_float2(raw.z);
+            const float2 f3         = common::bf16x2_bits_to_float2(raw.w);
+            smem.x_f32[tid * 2]     = make_float4(f0.x, f2.x, f0.y, f2.y);
+            smem.x_f32[tid * 2 + 1] = make_float4(f1.x, f3.x, f1.y, f3.y);
         }
-#pragma unroll
-        for (int d = 16; d > 0; d >>= 1) { mx = max(mx, __shfl_xor_sync(0xffffffffu, mx, d)); }
-
-        const bool need_slow = (mx >= 0x4300u) || (mx != 0u && mx < 0x3d80u);
-        float unscale_x      = 1.0f;
-
-        if (__builtin_expect(__syncthreads_or(need_slow), false)) {
-            unsigned all_mx = 0u;
-#pragma unroll 1
-            for (int idx = lane; idx < cnt8; idx += 32) {
-                const uint4 raw = __ldg(x_u4 + g_slab * 8 + idx);
-                all_mx          = max(all_mx, max(raw.x & 0x7fffu, (raw.x >> 16) & 0x7fffu));
-                all_mx          = max(all_mx, max(raw.y & 0x7fffu, (raw.y >> 16) & 0x7fffu));
-                all_mx          = max(all_mx, max(raw.z & 0x7fffu, (raw.z >> 16) & 0x7fffu));
-                all_mx          = max(all_mx, max(raw.w & 0x7fffu, (raw.w >> 16) & 0x7fffu));
-            }
-#pragma unroll
-            for (int d = 16; d > 0; d >>= 1) {
-                all_mx = max(all_mx, __shfl_xor_sync(0xffffffffu, all_mx, d));
-            }
-            if ((all_mx >= 0x4700u) || (all_mx != 0u && all_mx < 0x3d80u)) {
-                acc = 0.0f;
-                if (good) {
-#pragma unroll 1
-                    for (int col_i = 0; col_i < k; ++col_i) {
-                        const int g    = col_i >> 6;
-                        const int j    = col_i & 63;
-                        const float sf = Prepacked
-                                             ? __half2float(__ushort_as_half(
-                                                   scales[volta_qpn_q4_scale_index(wrow, g,
-                                                                                   padded_groups)]))
-                                             : __half2float(__ushort_as_half(
-                                                   scales[static_cast<std::int64_t>(wrow) *
-                                                              padded_groups +
-                                                          g]));
-                        const std::uint8_t byte =
-                            Prepacked
-                                ? codes[volta_qpn_q4_code_byte_offset(wrow, col_i, padded_groups)]
-                                : codes[(static_cast<std::int64_t>(wrow) * padded_groups + g) * 32 +
-                                        (j >> 1)];
-                        const unsigned nib = (j & 1) ? (byte >> 4) : (byte & 0x0fu);
-                        const int q        = static_cast<int>(nib ^ 0x08u) - 8;
-                        acc = fmaf(__bfloat162float(x[col_i]), static_cast<float>(q) * sf, acc);
-                    }
-                }
-                break;
-            } else if (all_mx >= 0x4300u) {
-                const int shift  = 3 - (static_cast<int>(all_mx >> 7) - 127);
-                const float sc_x = __uint_as_float(static_cast<unsigned>(shift + 127) << 23);
-                unscale_x        = __uint_as_float(static_cast<unsigned>(-shift + 127) << 23);
-#pragma unroll 1
-                for (int idx = tid; idx < cnt8; idx += kThreads) {
-                    const uint4 raw = __ldg(x_u4 + g_slab * 8 + idx);
-                    const float2 f0 = common::bf16x2_bits_to_float2(raw.x);
-                    const float2 f1 = common::bf16x2_bits_to_float2(raw.y);
-                    const float2 f2 = common::bf16x2_bits_to_float2(raw.z);
-                    const float2 f3 = common::bf16x2_bits_to_float2(raw.w);
-                    __align__(16) half2 h[4];
-                    h[0]             = __floats2half2_rn(f0.x * sc_x, f2.x * sc_x);
-                    h[1]             = __floats2half2_rn(f0.y * sc_x, f2.y * sc_x);
-                    h[2]             = __floats2half2_rn(f1.x * sc_x, f3.x * sc_x);
-                    h[3]             = __floats2half2_rn(f1.y * sc_x, f3.y * sc_x);
-                    smem.x_fp16[idx] = *reinterpret_cast<const uint4*>(h);
-                }
-                __syncthreads();
-            }
-        }
+        __syncthreads();
 
         if (good && g_cnt > 0) {
-            const uint4* cp_cur        = Prepacked ? (codes_pre + static_cast<std::int64_t>(g_slab) * 64)
-                                                   : (c_row + static_cast<std::int64_t>(g_slab) * 2);
-            const std::uint16_t* sp_cur = Prepacked ? (scales_pre + static_cast<std::int64_t>(g_slab) * 32)
-                                                    : (s_row + g_slab);
-
-            uint4 cw0         = __ldcs(cp_cur);
-            uint4 cw1         = __ldcs(cp_cur + (Prepacked ? 32 : 1));
-            std::uint16_t sc0 = Prepacked ? __ldcs(sp_cur) : __ldg(sp_cur);
-            cp_cur += Prepacked ? 64 : 2;
-            sp_cur += Prepacked ? 32 : 1;
-
-            float slab_acc = 0.0f;
             for (int lg = 0; lg < g_cnt; ++lg) {
-                uint4 n_cw0{}, n_cw1{};
-                std::uint16_t n_sc0 = 0u;
-                if (lg + 1 < g_cnt) {
-                    n_cw0 = __ldcs(cp_cur);
-                    n_cw1 = __ldcs(cp_cur + (Prepacked ? 32 : 1));
-                    n_sc0 = Prepacked ? __ldcs(sp_cur) : __ldg(sp_cur);
+                const bool has_next        = (g_slab + lg + 1 < k_grps);
+                const float4* xp_g         = smem.x_f32 + lg * 16;
+                const std::uint16_t cur_sc = sc0;
+                const unsigned w0_0 = cw0.x, w0_1 = cw0.y, w0_2 = cw0.z, w0_3 = cw0.w;
+                const unsigned w1_0 = cw1.x, w1_1 = cw1.y, w1_2 = cw1.z, w1_3 = cw1.w;
+                float g0 = 0.0f;
+                float g1 = 0.0f;
+                accum_q4_word_f32_interleaved(w0_0, xp_g + 0, g0, g1);
+                accum_q4_word_f32_interleaved(w0_1, xp_g + 2, g0, g1);
+                accum_q4_word_f32_interleaved(w0_2, xp_g + 4, g0, g1);
+                if (has_next) {
+                    cw0 = __ldcs(cp_cur);
+                    sc0 = Prepacked ? __ldcs(sp_cur) : __ldg(sp_cur);
+                }
+                accum_q4_word_f32_interleaved(w0_3, xp_g + 6, g0, g1);
+                accum_q4_word_f32_interleaved(w1_0, xp_g + 8, g0, g1);
+                accum_q4_word_f32_interleaved(w1_1, xp_g + 10, g0, g1);
+                accum_q4_word_f32_interleaved(w1_2, xp_g + 12, g0, g1);
+                if (has_next) {
+                    cw1 = __ldcs(cp_cur + (Prepacked ? 32 : 1));
                     cp_cur += Prepacked ? 64 : 2;
                     sp_cur += Prepacked ? 32 : 1;
                 }
-                const unsigned words[8]{cw0.x, cw0.y, cw0.z, cw0.w, cw1.x, cw1.y, cw1.z, cw1.w};
-                const uint4* xp_g = smem.x_fp16 + lg * 8;
-                half2 acc0        = __float2half2_rn(0.0f);
-                half2 acc1        = __float2half2_rn(0.0f);
-#pragma unroll
-                for (int wi = 0; wi < 8; ++wi) {
-                    const uint4 xv = xp_g[wi];
-                    unsigned bv[4];
-                    decode_q4_word_interleaved(words[wi], bv);
-                    acc0 = __hfma2(*reinterpret_cast<const half2*>(&bv[0]),
-                                   *reinterpret_cast<const half2*>(&xv.x), acc0);
-                    acc1 = __hfma2(*reinterpret_cast<const half2*>(&bv[1]),
-                                   *reinterpret_cast<const half2*>(&xv.y), acc1);
-                    acc0 = __hfma2(*reinterpret_cast<const half2*>(&bv[2]),
-                                   *reinterpret_cast<const half2*>(&xv.z), acc0);
-                    acc1 = __hfma2(*reinterpret_cast<const half2*>(&bv[3]),
-                                   *reinterpret_cast<const half2*>(&xv.w), acc1);
-                }
-                const float2 sf = __half22float2(__hadd2(acc0, acc1));
-                slab_acc        = fmaf(sf.x + sf.y, __half2float(__ushort_as_half(sc0)), slab_acc);
-                cw0             = n_cw0;
-                cw1             = n_cw1;
-                sc0             = n_sc0;
+                accum_q4_word_f32_interleaved(w1_3, xp_g + 14, g0, g1);
+                acc = fmaf(g0 + g1, __half2float(__ushort_as_half(cur_sc)), acc);
             }
-            acc = fmaf(slab_acc, unscale_x, acc);
         }
         if (g_slab + kSlabGrp < k_grps) { __syncthreads(); }
     }

@@ -3327,6 +3327,85 @@ TEST_CASE("v100 regression: Q4_G64_FP16 linear_candidates at T=1 (Top1/TopK16/To
             CUDA_CHECK(cudaGraphDestroy(graph));
         }
     }
+
+    for (const bool prepack : {true, false}) {
+        CAPTURE(prepack);
+        constexpr int N          = 512;
+        constexpr int K          = 512;
+        constexpr int kRowA      = 37;
+        constexpr int kRowB      = 5;
+        auto wb                  = make_test_weight(dev, QType::Q4_G64_FP16, N, K, 0xD701ULL + prepack, 0.25F);
+        const std::uint64_t sh[]{static_cast<std::uint64_t>(N), static_cast<std::uint64_t>(K)};
+        const auto geom          = weight_geometry(QType::Q4_G64_FP16, wb.weight.layout, sh);
+        std::fill(wb.host_bytes.begin(), wb.host_bytes.end(), std::uint8_t{0});
+        const std::size_t groups = geom.padded_columns / 64U;
+        const std::size_t row_b  = geom.padded_columns / 2U;
+        auto* codes              = wb.host_bytes.data();
+        auto* scales =
+            reinterpret_cast<std::uint16_t*>(wb.host_bytes.data() + geom.scale_offset);
+        const std::uint16_t sc1 = test_util::detail::float_to_fp16_bits_rn(1.0F);
+        for (int r = 0; r < N; ++r) {
+            for (std::size_t g = 0; g < groups; ++g) {
+                scales[static_cast<std::size_t>(r) * groups + g] = sc1;
+            }
+        }
+        codes[static_cast<std::size_t>(kRowA) * row_b + 0] = 0x07U;
+        codes[static_cast<std::size_t>(kRowA) * row_b + 1] = 0x03U;
+        codes[static_cast<std::size_t>(kRowA) * row_b + 4] = 0x07U;
+        codes[static_cast<std::size_t>(kRowB) * row_b + 1] = 0x01U;
+        h2d_sync(wb.dev_buf.data(), wb.host_bytes.data(), wb.host_bytes.size());
+        if (prepack) {
+            prepare_test_weight(wb, exec, WeightUsage::LinearMatrix, 0U);
+            dev.synchronize();
+            REQUIRE(wb.weight.prepared.storage_tag != 0U);
+        }
+
+        std::vector<std::uint16_t> h_x(static_cast<std::size_t>(K), 0U);
+        h_x[0] = float_to_bf16_bits_rn(64.0F);
+        h_x[2] = float_to_bf16_bits_rn(1.0F / 32.0F);
+        h_x[8] = float_to_bf16_bits_rn(-64.0F);
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+        h2d_sync(d_x.data(), h_x.data(), d_x.size());
+        Tensor t_x(d_x.span(), DType::BF16, {K, 1});
+
+        for (const CandidateSpec spec : {
+                 CandidateSpec{.kind = CandidateKind::Top1, .k = 1},
+                 CandidateSpec{.kind = CandidateKind::TopK, .k = 16},
+                 CandidateSpec{.kind = CandidateKind::TopK, .k = 32},
+             }) {
+            const int eff_k        = (spec.kind == CandidateKind::TopK) ? spec.k : 1;
+            const std::size_t ws_b = std::max<std::size_t>(
+                256U, linear_candidates_workspace_capacity_bytes(
+                          QType::Q4_G64_FP16, wb.weight.layout, N, K, spec,
+                          ActivationPolicy::A16Only, 1, 1, false));
+            CanaryDeviceBuffer d_ws(dev.device_id(), ws_b);
+            WorkspaceArena ws(d_ws.span());
+            poison_u8_ff(d_ws.span(), stream);
+            CanaryDeviceBuffer d_out(dev.device_id(),
+                                     static_cast<std::size_t>(eff_k) * sizeof(std::int64_t));
+            poison_u8_ff(d_out.span(), stream);
+            Tensor t_out(d_out.span(), DType::I64, {eff_k, 1});
+
+            linear_candidates(t_x, wb.weight, t_out, spec, ActivationPolicy::A16Only, ws, exec);
+            dev.synchronize();
+            CHECK(d_ws.verify_guards());
+            CHECK(d_out.verify_guards());
+
+            std::vector<std::int64_t> h_got(static_cast<std::size_t>(eff_k));
+            CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.span().data,
+                                  h_got.size() * sizeof(std::int64_t), cudaMemcpyDeviceToHost));
+            std::vector<std::int64_t> h_ref;
+            reference_linear_candidates_f64(wb.host_view, h_x.data(), 1, nullptr, spec, nullptr,
+                                            h_ref);
+            check_t1_keys(h_got, h_ref, eff_k, true);
+            REQUIRE(unpack_candidate_id(static_cast<std::uint64_t>(h_got[0])) == kRowA);
+            REQUIRE(unpack_candidate_score(static_cast<std::uint64_t>(h_got[0])) == 0.09375F);
+            if (eff_k > 1) {
+                REQUIRE(unpack_candidate_id(static_cast<std::uint64_t>(h_got[1])) == kRowB);
+                REQUIRE(unpack_candidate_score(static_cast<std::uint64_t>(h_got[1])) == 0.03125F);
+            }
+        }
+    }
 }
 
 TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge values, validity, and Graph") {
@@ -3657,6 +3736,110 @@ TEST_CASE("v100 regression: MoE router E=256 H=2048 K=8 accuracy, ties, edge val
             }
         }
     }
+
+    {
+        constexpr int ctrl_rows = E + 1;
+        constexpr int kWinW     = 17;
+        constexpr int kWinX     = 99;
+        std::vector<std::uint16_t> h_ctrl(static_cast<std::size_t>(ctrl_rows) * H, 0U);
+        const std::uint16_t bf16_one  = float_to_bf16_bits_rn(1.0F);
+        const std::uint16_t bf16_tiny = float_to_bf16_bits_rn(std::ldexp(1.0F, -26));
+        const std::uint16_t bf16_64   = float_to_bf16_bits_rn(64.0F);
+        const std::uint16_t bf16_1024 = float_to_bf16_bits_rn(1024.0F);
+        const std::uint16_t bf16_8192 = float_to_bf16_bits_rn(8192.0F);
+        h_ctrl[static_cast<std::size_t>(kWinW) * H + 0] = bf16_one;
+        for (int c = 1; c < 256; ++c) {
+            h_ctrl[static_cast<std::size_t>(kWinW) * H + c] = bf16_tiny;
+        }
+        for (int c = 256; c < 511; ++c) {
+            h_ctrl[static_cast<std::size_t>(kWinX) * H + c] = bf16_64;
+        }
+        DeviceBuffer d_ctrl_buf(dev.device_id(), h_ctrl.size() * 2U);
+        h2d_sync(d_ctrl_buf.data(), h_ctrl.data(), d_ctrl_buf.size());
+        Weight ctrl_w{};
+        ctrl_w.qtype         = QType::BF16;
+        ctrl_w.layout        = QuantLayout::Contiguous;
+        ctrl_w.n             = ctrl_rows;
+        ctrl_w.k             = H;
+        ctrl_w.memory_kind   = MemoryKind::Device;
+        ctrl_w.device_id     = dev.device_id();
+        ctrl_w.qdata         = d_ctrl_buf.data();
+        ctrl_w.payload       = d_ctrl_buf.data();
+        ctrl_w.payload_bytes = d_ctrl_buf.size();
+
+        MoeRoutingSpec spec{H, E, K, MoeRoutingKind::TopKSoftmax, true, true, 1.0F, 1e-20F, 1, 1};
+        for (const int T : {1, 4, 8, 16, 32, 64, 128}) {
+            for (const bool large_ws : {false, true}) {
+                if (large_ws && T != 16 && T != 32 && T != 64) { continue; }
+                CAPTURE(T);
+                CAPTURE(large_ws);
+                std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H, 0U);
+                for (int t = 0; t < T; ++t) {
+                    auto* xr = h_x.data() + static_cast<std::size_t>(t) * H;
+                    if (t == 1) {
+                        for (int c = 1; c < 256; ++c) { xr[c] = bf16_1024; }
+                    } else if (t == 2) {
+                        xr[512] = bf16_one;
+                        for (int c = 256; c < 511; ++c) { xr[c] = bf16_tiny; }
+                    } else {
+                        for (int c = 1; c < 256; ++c) { xr[c] = bf16_8192; }
+                    }
+                }
+                DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+                h2d_sync(d_x.data(), h_x.data(), d_x.size());
+                CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+                CanaryDeviceBuffer d_wts(dev.device_id(), static_cast<std::size_t>(T) * K * 4U);
+                CanaryDeviceBuffer d_sh(dev.device_id(), static_cast<std::size_t>(T) * 4U);
+                const std::size_t tight_ws = route_tokens_workspace_capacity_bytes(spec, 1, T);
+                const std::size_t ws_bytes =
+                    large_ws ? std::max<std::size_t>(tight_ws, 1U << 20) : tight_ws;
+                CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
+                poison_u8_ff(d_ws.span(), stream);
+                poison_f32_qnan(d_ids.span(), stream);
+                poison_f32_qnan(d_wts.span(), stream);
+                poison_f32_qnan(d_sh.span(), stream);
+
+                WorkspaceArena ws(d_ws.span());
+                Tensor t_x(d_x.span(), DType::BF16, {H, T});
+                ExpertRoutes routes{Tensor(d_ids.span(), DType::I32, {K, T}),
+                                    Tensor(d_wts.span(), DType::FP32, {K, T})};
+                Tensor t_sh(d_sh.span(), DType::FP32, {T});
+                MoeRoutingInputs inputs{ctrl_w, {}};
+
+                route_tokens(t_x, spec, inputs, routes, &t_sh, ws, exec);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CHECK(d_ws.verify_guards());
+                CHECK(d_ids.verify_guards());
+                CHECK(d_wts.verify_guards());
+                CHECK(d_sh.verify_guards());
+
+                std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * K);
+                std::vector<float> got_wts(static_cast<std::size_t>(T) * K);
+                std::vector<float> got_sh(static_cast<std::size_t>(T));
+                CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(got_wts.data(), d_wts.span().data, got_wts.size() * 4U,
+                                      cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(got_sh.data(), d_sh.span().data, got_sh.size() * 4U,
+                                      cudaMemcpyDeviceToHost));
+
+                std::vector<std::int32_t> ref_ids;
+                std::vector<float> ref_wts, ref_sh;
+                reference_route_tokens_f64(h_x.data(), T, spec, h_ctrl.data(), nullptr, nullptr, 1,
+                                           static_cast<std::uint32_t>(T), ref_ids, ref_wts,
+                                           &ref_sh);
+                for (int t = 0; t < T; ++t) {
+                    const int expected_top = (t == 2) ? kWinX : kWinW;
+                    REQUIRE(got_ids[static_cast<std::size_t>(t) * K + 0] == expected_top);
+                    REQUIRE(std::fabs(static_cast<double>(got_sh[t]) - ref_sh[t]) < 1e-4);
+                }
+                for (std::size_t i = 0; i < ref_ids.size(); ++i) {
+                    REQUIRE(got_ids[i] == ref_ids[i]);
+                    REQUIRE(std::fabs(static_cast<double>(got_wts[i]) - ref_wts[i]) < 1e-4);
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("v100 regression: qsa_prepare handles non-8-byte-aligned before tail offsets") {
@@ -3849,4 +4032,69 @@ TEST_CASE("v100 regression: qsa_prepare handles non-8-byte-aligned before tail o
         if (v != 0.0F) { any_nonzero = true; }
     }
     REQUIRE(any_nonzero);
+
+    const std::size_t rec_k_bytes = static_cast<std::size_t>(B) * T * 128U * 2U;
+    std::vector<std::uint8_t> h_tail_aligned(static_cast<std::size_t>(B) * 1024U, 0U);
+    std::vector<std::int64_t> h_offs_aligned(B);
+    for (int b = 0; b < B; ++b) {
+        const std::size_t base = static_cast<std::size_t>(b) * 1024U;
+        h_offs_aligned[b]      = static_cast<std::int64_t>(base);
+        std::memcpy(h_tail_aligned.data() + base,
+                    h_before_raw.data() + static_cast<std::size_t>(b) * 3U * 128U, 768U);
+        std::memcpy(h_tail_aligned.data() + base + 768U, h_before_rope[b].data(), 12U);
+    }
+    DeviceBuffer d_tail_al(dev.device_id(), h_tail_aligned.size());
+    DeviceBuffer d_offs_al(dev.device_id(), static_cast<std::size_t>(B) * 8U);
+    h2d_sync(d_tail_al.data(), h_tail_aligned.data(), d_tail_al.size());
+    h2d_sync(d_offs_al.data(), h_offs_aligned.data(), d_offs_al.size());
+
+    QsaTailStateView before_al{};
+    before_al.state.arena_base  = d_tail_al.span();
+    before_al.state.src_offsets = Tensor(d_offs_al.span(), DType::I64, {B});
+    before_al.state.dst_offsets = Tensor(d_offs_al.span(), DType::I64, {B});
+    before_al.state.image_bytes = 1024U;
+    before_al.state.num_seqs    = B;
+    before_al.raw_keys_field    = StateFieldSlice{0U, 768U, 768U, DType::BF16, 1U};
+    before_al.first_rope_field  = StateFieldSlice{768U, 12U, 12U, DType::I32, 1U};
+    before_al.layer_idx         = 0U;
+
+    auto run_rec_dst_offset = [&](std::size_t dst_byte_off) -> std::vector<std::uint16_t> {
+        constexpr std::size_t kPadBytes = 16U;
+        constexpr std::uint8_t kPadFill = 0xA5U;
+        CanaryDeviceBuffer d_rk_buf(dev.device_id(), rec_k_bytes + kPadBytes);
+        CanaryDeviceBuffer d_rr_buf(dev.device_id(), static_cast<std::size_t>(B) * T * 3U * 4U);
+        CUDA_CHECK(cudaMemsetAsync(d_rk_buf.span().data, kPadFill, d_rk_buf.span().bytes, stream));
+        test_poison::poison_bf16_qnan(index_arena, stream);
+
+        MemorySpan rk_slice = d_rk_buf.span().subspan(dst_byte_off, rec_k_bytes);
+        QsaRawRecordWriteView rec_unaligned{Tensor(rk_slice, DType::BF16, {128, T, B}),
+                                            Tensor(d_rr_buf.span(), DType::I32, {3, T, B}),
+                                            Tensor(d_rec_o.span(), DType::I32, {B})};
+        qsa_prepare(proj, params, Tensor(d_pos.span(), DType::I32, {T, B}),
+                    Tensor(d_val.span(), DType::I32, {B}), Tensor(d_trow.span(), DType::I32, {B}),
+                    Tensor(d_rope.span(), DType::I32, {T, 3, B}), before_al, main_track,
+                    index_track, 0U, rec_unaligned, t_oq, t_oiq, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_rk_buf.verify_guards());
+        CHECK(d_rr_buf.verify_guards());
+
+        std::vector<std::uint8_t> h_raw(rec_k_bytes + kPadBytes);
+        CUDA_CHECK(
+            cudaMemcpy(h_raw.data(), d_rk_buf.span().data, h_raw.size(), cudaMemcpyDeviceToHost));
+        for (std::size_t i = 0; i < dst_byte_off; ++i) { REQUIRE(h_raw[i] == kPadFill); }
+        for (std::size_t i = dst_byte_off + rec_k_bytes; i < h_raw.size(); ++i) {
+            REQUIRE(h_raw[i] == kPadFill);
+        }
+        std::vector<std::uint16_t> out(rec_k_bytes / 2U);
+        std::memcpy(out.data(), h_raw.data() + dst_byte_off, rec_k_bytes);
+        return out;
+    };
+
+    const auto ref_rec_k = run_rec_dst_offset(0U);
+    REQUIRE(ref_rec_k == h_pik);
+    for (const std::size_t off : {std::size_t{2U}, std::size_t{6U}, std::size_t{8U}}) {
+        CAPTURE(off);
+        const auto got_rec_k = run_rec_dst_offset(off);
+        REQUIRE(got_rec_k == ref_rec_k);
+    }
 }

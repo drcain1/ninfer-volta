@@ -95,30 +95,33 @@ __device__ __forceinline__ void warp_reduce_sum_interleaved(float (&a)[N]) noexc
     }
 }
 
-__device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_lean(uint4 raw, unsigned& max_u) noexcept {
-    const unsigned w0 = raw.x, w1 = raw.y, w2 = raw.z, w3 = raw.w;
-    const unsigned l0 = w0 << 16, h0 = w0 & 0xffff0000U;
-    const unsigned l1 = w1 << 16, h1 = w1 & 0xffff0000U;
-    const unsigned l2 = w2 << 16, h2 = w2 & 0xffff0000U;
-    const unsigned l3 = w3 << 16, h3 = w3 & 0xffff0000U;
-    max_u             = max(max_u, max(l0 & 0x7fff0000U, h0 & 0x7fff0000U));
-    max_u             = max(max_u, max(l1 & 0x7fff0000U, h1 & 0x7fff0000U));
-    max_u             = max(max_u, max(l2 & 0x7fff0000U, h2 & 0x7fff0000U));
-    max_u             = max(max_u, max(l3 & 0x7fff0000U, h3 & 0x7fff0000U));
-    __align__(16) half2 h[4];
-    h[0] = __floats2half2_rn(__uint_as_float(l0), __uint_as_float(h0));
-    h[1] = __floats2half2_rn(__uint_as_float(l1), __uint_as_float(h1));
-    h[2] = __floats2half2_rn(__uint_as_float(l2), __uint_as_float(h2));
-    h[3] = __floats2half2_rn(__uint_as_float(l3), __uint_as_float(h3));
-    return *reinterpret_cast<const uint4*>(h);
+inline constexpr int kRouterHmmaWScaleExp        = 8;
+inline constexpr int kRouterHmmaXScaleExp        = 4;
+inline constexpr float kRouterHmmaInvCombinedSc  = 1.0F / static_cast<float>(1 << (kRouterHmmaWScaleExp + kRouterHmmaXScaleExp));
+
+template <int ScaleExp>
+__device__ __forceinline__ unsigned bf16_f32bits_needs_fb(unsigned f32_bits) noexcept {
+    constexpr std::uint32_t kScaleOffset       = static_cast<std::uint32_t>(ScaleExp) << 23;
+    constexpr std::uint32_t kMinExactUnscaled  = 0x37000000U - kScaleOffset;
+    constexpr std::uint32_t kMaxSafeUnscaled   = 0x46800000U - kScaleOffset;
+    const unsigned a                           = f32_bits & 0x7fff0000U;
+    return static_cast<unsigned>(
+        a != 0U && (a - kMinExactUnscaled) > (kMaxSafeUnscaled - kMinExactUnscaled));
 }
 
-__device__ __forceinline__ bool fp16_row_needs_fallback(unsigned mw, unsigned mx) noexcept {
-    constexpr std::uint32_t kFp32Bits16384        = 0x46800000U;
-    constexpr std::uint32_t kFp32BitsFp16MinNorm  = 0x38800000U;
-    return (mw > kFp32Bits16384) || (mx > kFp32Bits16384) ||
-           (mw != 0U && mw < kFp32BitsFp16MinNorm) ||
-           (mx != 0U && mx < kFp32BitsFp16MinNorm);
+template <int ScaleExp>
+__device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_checked(uint4 raw, unsigned& fb) noexcept {
+    constexpr float kScale  = static_cast<float>(1 << ScaleExp);
+    const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
+    __align__(16) half2 h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned lo = words[j] << 16;
+        const unsigned hi = words[j] & 0xffff0000U;
+        fb |= bf16_f32bits_needs_fb<ScaleExp>(lo) | bf16_f32bits_needs_fb<ScaleExp>(hi);
+        h[j] = __floats2half2_rn(__uint_as_float(lo) * kScale, __uint_as_float(hi) * kScale);
+    }
+    return *reinterpret_cast<const uint4*>(h);
 }
 
 template <int MaxT, class Mask>
@@ -234,8 +237,8 @@ __global__ __launch_bounds__(256, 4) void router_hmma_bm16_bk128_kernel(
         float s_acc[kSlices][BN][kBM + 1];
     };
     __shared__ SharedBuf smem;
-    __shared__ unsigned s_max_w[kBM];
-    __shared__ unsigned s_max_x[BN];
+    __shared__ unsigned s_fb_w[kBM];
+    __shared__ unsigned s_fb_x[BN];
     __shared__ std::uint8_t s_x_live[BN];
 
     const int tid    = static_cast<int>(threadIdx.x);
@@ -275,7 +278,7 @@ __global__ __launch_bounds__(256, 4) void router_hmma_bm16_bk128_kernel(
     const __nv_bfloat16* xptr1 =
         x_live1 ? (x + static_cast<std::int64_t>(tok0 + 16 + ld_r) * hidden + ld_k8 * 8) : nullptr;
 
-    unsigned w_max = 0U, x_max0 = 0U, x_max1 = 0U;
+    unsigned w_fb = 0U, x_fb0 = 0U, x_fb1 = 0U;
     const int smem_k0 = warp_k * (kSliceU4 * 8);
     const int w_r     = qp_m * 8 + r;
     const int x_r     = warp_n * 16 + qp_n * 8 + r;
@@ -283,17 +286,24 @@ __global__ __launch_bounds__(256, 4) void router_hmma_bm16_bk128_kernel(
 
     for (int k0 = k_begin; k0 < k_end; k0 += kBK) {
         uint4 hw = make_uint4(0U, 0U, 0U, 0U);
-        if (w_live) { hw = bf16_u4_to_fp16_u4_lean(common::load_vec<uint4>(wptr + k0), w_max); }
+        if (w_live) {
+            hw = bf16_u4_to_fp16_u4_checked<kRouterHmmaWScaleExp>(
+                common::load_vec<uint4>(wptr + k0), w_fb);
+        }
         *reinterpret_cast<uint4*>(&smem.tiles.sW[ld_r][ld_k8 * 8]) = hw;
 
         uint4 hx0 = make_uint4(0U, 0U, 0U, 0U);
-        if (x_live0) { hx0 = bf16_u4_to_fp16_u4_lean(common::load_vec<uint4>(xptr0 + k0), x_max0); }
+        if (x_live0) {
+            hx0 = bf16_u4_to_fp16_u4_checked<kRouterHmmaXScaleExp>(
+                common::load_vec<uint4>(xptr0 + k0), x_fb0);
+        }
         *reinterpret_cast<uint4*>(&smem.tiles.sX[ld_r][ld_k8 * 8]) = hx0;
 
         if constexpr (BN == 32) {
             uint4 hx1 = make_uint4(0U, 0U, 0U, 0U);
             if (x_live1) {
-                hx1 = bf16_u4_to_fp16_u4_lean(common::load_vec<uint4>(xptr1 + k0), x_max1);
+                hx1 = bf16_u4_to_fp16_u4_checked<kRouterHmmaXScaleExp>(
+                    common::load_vec<uint4>(xptr1 + k0), x_fb1);
             }
             *reinterpret_cast<uint4*>(&smem.tiles.sX[16 + ld_r][ld_k8 * 8]) = hx1;
         }
@@ -309,18 +319,16 @@ __global__ __launch_bounds__(256, 4) void router_hmma_bm16_bk128_kernel(
         __syncthreads();
     }
 
-#pragma unroll
-    for (int off = 8; off > 0; off >>= 1) {
-        w_max  = max(w_max, __shfl_xor_sync(0xffffffffU, w_max, off, 16));
-        x_max0 = max(x_max0, __shfl_xor_sync(0xffffffffU, x_max0, off, 16));
-        if constexpr (BN == 32) {
-            x_max1 = max(x_max1, __shfl_xor_sync(0xffffffffU, x_max1, off, 16));
-        }
-    }
+    const unsigned w_ballot  = __ballot_sync(0xffffffffU, w_fb != 0U);
+    const unsigned x0_ballot = __ballot_sync(0xffffffffU, x_fb0 != 0U);
+    const unsigned x1_ballot = (BN == 32) ? __ballot_sync(0xffffffffU, x_fb1 != 0U) : 0U;
     if (ld_k8 == 0) {
-        s_max_w[ld_r] = w_max;
-        s_max_x[ld_r] = x_max0;
-        if constexpr (BN == 32) { s_max_x[16 + ld_r] = x_max1; }
+        const unsigned half_mask = (lane < 16) ? 0x0000ffffU : 0xffff0000U;
+        s_fb_w[ld_r]             = static_cast<unsigned>((w_ballot & half_mask) != 0U);
+        s_fb_x[ld_r]             = static_cast<unsigned>((x0_ballot & half_mask) != 0U);
+        if constexpr (BN == 32) {
+            s_fb_x[16 + ld_r] = static_cast<unsigned>((x1_ballot & half_mask) != 0U);
+        }
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -340,13 +348,14 @@ __global__ __launch_bounds__(256, 4) void router_hmma_bm16_bk128_kernel(
         if (gt < tokens && gr < ctrl_rows) {
             float val = 0.0F;
             if (s_x_live[tl] != 0U) {
-                if (__builtin_expect(fp16_row_needs_fallback(s_max_w[rl], s_max_x[tl]), false)) {
+                if (__builtin_expect((s_fb_w[rl] | s_fb_x[tl]) != 0U, false)) {
                     const auto* wr = control + static_cast<std::int64_t>(gr) * hidden;
                     const auto* xr = x + static_cast<std::int64_t>(gt) * hidden;
                     for (int k = k_begin; k < k_end; k += 8) { val += dot8_bf16(wr + k, xr + k); }
                 } else {
 #pragma unroll
                     for (int s = 0; s < kSlices; ++s) { val += smem.s_acc[s][tl][rl]; }
+                    val *= kRouterHmmaInvCombinedSc;
                 }
             }
             dst_base[static_cast<std::int64_t>(gt) * padded_rows + gr] = val;
@@ -377,8 +386,8 @@ __global__ __launch_bounds__(256, 3) void router_hmma_bm8_bk256_bn16_kernel(
         float s_acc[kSlices][kBN][kBM + 1];
     };
     __shared__ SharedBuf smem;
-    __shared__ unsigned s_max_w[kBM];
-    __shared__ unsigned s_max_x[kBN];
+    __shared__ unsigned s_fb_w[kBM];
+    __shared__ unsigned s_fb_x[kBN];
     __shared__ std::uint8_t s_x_live[kBN];
 
     const int tid  = static_cast<int>(threadIdx.x);
@@ -416,7 +425,7 @@ __global__ __launch_bounds__(256, 3) void router_hmma_bm8_bk256_bn16_kernel(
     const __nv_bfloat16* xptr1 =
         x_live1 ? (x + static_cast<std::int64_t>(tok0 + 8 + ld_r) * hidden + ld_k8 * 8) : nullptr;
 
-    unsigned w_max = 0U, x_max0 = 0U, x_max1 = 0U;
+    unsigned w_fb = 0U, x_fb0 = 0U, x_fb1 = 0U;
     const int slice   = warp * kQpK + qp_k;
     const int smem_k0 = slice * (kSliceU4 * 8);
     const int x_r     = qp_n * 8 + r;
@@ -424,15 +433,24 @@ __global__ __launch_bounds__(256, 3) void router_hmma_bm8_bk256_bn16_kernel(
 
     for (int k0 = k_begin; k0 < k_end; k0 += kBK) {
         uint4 hw = make_uint4(0U, 0U, 0U, 0U);
-        if (w_live) { hw = bf16_u4_to_fp16_u4_lean(common::load_vec<uint4>(wptr + k0), w_max); }
+        if (w_live) {
+            hw = bf16_u4_to_fp16_u4_checked<kRouterHmmaWScaleExp>(
+                common::load_vec<uint4>(wptr + k0), w_fb);
+        }
         *reinterpret_cast<uint4*>(&smem.tiles.sW[ld_r][ld_k8 * 8]) = hw;
 
         uint4 hx0 = make_uint4(0U, 0U, 0U, 0U);
-        if (x_live0) { hx0 = bf16_u4_to_fp16_u4_lean(common::load_vec<uint4>(xptr0 + k0), x_max0); }
+        if (x_live0) {
+            hx0 = bf16_u4_to_fp16_u4_checked<kRouterHmmaXScaleExp>(
+                common::load_vec<uint4>(xptr0 + k0), x_fb0);
+        }
         *reinterpret_cast<uint4*>(&smem.tiles.sX[ld_r][ld_k8 * 8]) = hx0;
 
         uint4 hx1 = make_uint4(0U, 0U, 0U, 0U);
-        if (x_live1) { hx1 = bf16_u4_to_fp16_u4_lean(common::load_vec<uint4>(xptr1 + k0), x_max1); }
+        if (x_live1) {
+            hx1 = bf16_u4_to_fp16_u4_checked<kRouterHmmaXScaleExp>(
+                common::load_vec<uint4>(xptr1 + k0), x_fb1);
+        }
         *reinterpret_cast<uint4*>(&smem.tiles.sX[8 + ld_r][ld_k8 * 8]) = hx1;
         __syncthreads();
 #pragma unroll
@@ -446,13 +464,13 @@ __global__ __launch_bounds__(256, 3) void router_hmma_bm8_bk256_bn16_kernel(
         __syncthreads();
     }
 
-    w_max  = common::warp_reduce_max_u32(w_max);
-    x_max0 = common::warp_reduce_max_u32(x_max0);
-    x_max1 = common::warp_reduce_max_u32(x_max1);
+    const unsigned w_any  = static_cast<unsigned>(__any_sync(0xffffffffU, w_fb != 0U));
+    const unsigned x0_any = static_cast<unsigned>(__any_sync(0xffffffffU, x_fb0 != 0U));
+    const unsigned x1_any = static_cast<unsigned>(__any_sync(0xffffffffU, x_fb1 != 0U));
     if (lane == 0) {
-        s_max_w[ld_r]     = w_max;
-        s_max_x[ld_r]     = x_max0;
-        s_max_x[8 + ld_r] = x_max1;
+        s_fb_w[ld_r]     = w_any;
+        s_fb_x[ld_r]     = x0_any;
+        s_fb_x[8 + ld_r] = x1_any;
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -472,13 +490,14 @@ __global__ __launch_bounds__(256, 3) void router_hmma_bm8_bk256_bn16_kernel(
         if (gt < tokens && gr < ctrl_rows) {
             float val = 0.0F;
             if (s_x_live[tl] != 0U) {
-                if (__builtin_expect(fp16_row_needs_fallback(s_max_w[rl], s_max_x[tl]), false)) {
+                if (__builtin_expect((s_fb_w[rl] | s_fb_x[tl]) != 0U, false)) {
                     const auto* wr = control + static_cast<std::int64_t>(gr) * hidden;
                     const auto* xr = x + static_cast<std::int64_t>(gt) * hidden;
                     for (int k = k_begin; k < k_end; k += 8) { val += dot8_bf16(wr + k, xr + k); }
                 } else {
 #pragma unroll
                     for (int s = 0; s < kSlices; ++s) { val += smem.s_acc[s][tl][rl]; }
+                    val *= kRouterHmmaInvCombinedSc;
                 }
             }
             dst_base[static_cast<std::int64_t>(gt) * padded_rows + gr] = val;
@@ -606,19 +625,6 @@ __global__ __launch_bounds__(256, 3) void router_token_tile_kernel(
     }
 }
 
-__device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_fast(uint4 raw, bool& fb) noexcept {
-    const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
-    __align__(16) half2 h[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const unsigned lo = words[j] & 0xffffu;
-        const unsigned hi = words[j] >> 16;
-        if ((lo & 0x7fffu) > 0x4680u || (hi & 0x7fffu) > 0x4680u) { fb = true; }
-        h[j] = __floats2half2_rn(__uint_as_float(lo << 16), __uint_as_float(hi << 16));
-    }
-    return *reinterpret_cast<const uint4*>(h);
-}
-
 template <class Mask>
 __global__ __launch_bounds__(256, 3) void router_hmma_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ control,
@@ -687,36 +693,32 @@ __global__ __launch_bounds__(256, 3) void router_hmma_kernel(
         {
             uint4 hv0 = make_uint4(0u, 0u, 0u, 0u);
             if (w_live0) {
-                bool fb = false;
-                hv0     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(w_ptr0 + k0), fb);
-                w_fb0 |= static_cast<unsigned>(fb);
+                hv0 = bf16_u4_to_fp16_u4_checked<kRouterHmmaWScaleExp>(
+                    common::load_vec<uint4>(w_ptr0 + k0), w_fb0);
             }
             *reinterpret_cast<uint4*>(&sW[row_a][k8_c * 8]) = hv0;
         }
         {
             uint4 hv1 = make_uint4(0u, 0u, 0u, 0u);
             if (w_live1) {
-                bool fb = false;
-                hv1     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(w_ptr1 + k0), fb);
-                w_fb1 |= static_cast<unsigned>(fb);
+                hv1 = bf16_u4_to_fp16_u4_checked<kRouterHmmaWScaleExp>(
+                    common::load_vec<uint4>(w_ptr1 + k0), w_fb1);
             }
             *reinterpret_cast<uint4*>(&sW[row_b][k8_c * 8]) = hv1;
         }
         {
             uint4 hx0 = make_uint4(0u, 0u, 0u, 0u);
             if (x_live0) {
-                bool fb = false;
-                hx0     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(x_ptr0 + k0), fb);
-                x_fb0 |= static_cast<unsigned>(fb);
+                hx0 = bf16_u4_to_fp16_u4_checked<kRouterHmmaXScaleExp>(
+                    common::load_vec<uint4>(x_ptr0 + k0), x_fb0);
             }
             *reinterpret_cast<uint4*>(&sX[row_a][k8_c * 8]) = hx0;
         }
         {
             uint4 hx1 = make_uint4(0u, 0u, 0u, 0u);
             if (x_live1) {
-                bool fb = false;
-                hx1     = bf16_u4_to_fp16_u4_fast(common::load_vec<uint4>(x_ptr1 + k0), fb);
-                x_fb1 |= static_cast<unsigned>(fb);
+                hx1 = bf16_u4_to_fp16_u4_checked<kRouterHmmaXScaleExp>(
+                    common::load_vec<uint4>(x_ptr1 + k0), x_fb1);
             }
             *reinterpret_cast<uint4*>(&sX[row_b][k8_c * 8]) = hx1;
         }
@@ -750,7 +752,7 @@ __global__ __launch_bounds__(256, 3) void router_hmma_kernel(
             const int tok       = token0 + tok_local;
             const int row       = row0 + row_local;
             if (tok < tokens && row < ctrl_rows) {
-                float val = c[i];
+                float val = c[i] * kRouterHmmaInvCombinedSc;
                 if (__builtin_expect((s_w_fb[row_local] | s_x_fb[tok_local]) != 0u, false)) {
                     if (s_x_live[tok_local] != 0u) {
                         const auto* wrow = control + static_cast<std::int64_t>(row) * hidden;

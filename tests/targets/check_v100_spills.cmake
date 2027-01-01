@@ -32,6 +32,7 @@ list(LENGTH v100_objects num_objects)
 
 set(zero_stack_objects
   "moe/nvfp4/volta_w4a16.cu.o"
+  "moe/routing/router.cu.o"
   "moe/shared/shared_expert.cu.o"
   "attention/qsa/sparse_gqa.cu.o"
   "attention/indexer/indexer.cu.o"
