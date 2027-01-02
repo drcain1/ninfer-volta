@@ -1121,6 +1121,25 @@ TEST_CASE("AdaptiveSpecState snaps draft budgets to captured verify widths") {
         st.observe(3U, 0U, p, dflash_widths);
         CHECK(st.current_budget == 3U);
 
+        SpeculativePolicy streak_p = p;
+        streak_p.ewma_alpha        = 1.0;
+        AdaptiveSpecState streak_st{};
+        streak_st.reset(7U);
+        streak_st.observe(7U, 1U, streak_p, dflash_widths);
+        REQUIRE(streak_st.current_budget == 3U);
+        streak_st.observe(3U, 0U, streak_p, dflash_widths);
+        CHECK(streak_st.current_budget == 3U);
+        streak_st.observe(3U, 0U, streak_p, dflash_widths);
+        CHECK(streak_st.current_budget == 3U);
+        streak_st.observe(3U, 1U, streak_p, dflash_widths);
+        CHECK(streak_st.current_budget == 3U);
+        streak_st.observe(3U, 0U, streak_p, dflash_widths);
+        CHECK(streak_st.current_budget == 3U);
+        streak_st.observe(3U, 0U, streak_p, dflash_widths);
+        CHECK(streak_st.current_budget == 3U);
+        streak_st.observe(3U, 0U, streak_p, dflash_widths);
+        CHECK(streak_st.current_budget == 0U);
+
         st.reset(7U);
         for (int i = 0; i < 16 && st.current_budget == 7U; ++i) {
             st.observe(7U, 1U, p, dflash_widths);

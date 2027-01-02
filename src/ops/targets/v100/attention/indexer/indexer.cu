@@ -970,7 +970,7 @@ __device__ __forceinline__ void v100_idx_bf16x8_to_f16x8(uint4 raw, std::uint32_
                                               __uint_as_float(w & 0xffff0000U) * scale);
         const unsigned hu = *reinterpret_cast<const unsigned*>(&h);
         const unsigned hm = hu & 0x7fff7fffU;
-        bad |= (hm + 0x04000400U) | (((w & 0x7fff7fffU) + 0x7fff7fffU) & ~(hm + 0x7f807f80U));
+        bad |= (hm + 0x04000400U) | (((w & 0x7fff7fffU) + 0x7fff7fffU) & ~(hm + 0x7f7f7f7fU));
         out[j] = hu;
     }
     sts128(dst_addr, make_uint4(out[0], out[1], out[2], out[3]));

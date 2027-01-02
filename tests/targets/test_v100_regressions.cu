@@ -7373,6 +7373,8 @@ TEST_CASE("v100 regression: prefill32 QSA indexer preserves mixed-scale BF16 ord
     run_case("q2m23_k2048_sym", 1.25F * p23, 1.0F, -2048.0F, 1.0F, 2048.0F, 0.9296875F, 1);
     run_case("q2p60_k2p60_high_exp", p60, 0.0F, p60, 0.0F, 1.5F * p60, 0.0F, 1);
     run_case("q2m40_k2m40_low_exp", p40, 0.0F, p40, 0.0F, 1.5F * p40, 0.0F, 1);
+    run_case("subnormal_boundary_rounding", 1.0F, 0.0F, std::ldexp(255.0F, -39), 1.0F,
+             std::ldexp(1.0F, -31), 1.0F, 1);
 
     auto run_weighted_case = [&](const char* tag, float w0, float k0_val, float k1_val,
                                  int expected_id) {
