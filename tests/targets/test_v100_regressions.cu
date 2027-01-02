@@ -6591,3 +6591,506 @@ TEST_CASE("v100 regression: VoltaQpn Q8_G32_FP16 row-sliced context_kv_materiali
         }
     }
 }
+
+TEST_CASE("v100 regression: prefill32 QSA indexer N=128 unified scan, splits, ragged, weighted, and fallback") {
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    const int sms     = dev.multiprocessor_count();
+
+    constexpr int kD          = 128;
+    constexpr int kHI         = 4;
+    constexpr int kBlockToks  = 4;
+    constexpr int kTopK       = 512;
+    constexpr int kBpp        = 16;
+    constexpr int kPageTokens = 64;
+
+    struct OwnedTrack {
+        DeviceBuffer arena;
+        DeviceBuffer pt_buf;
+        PagedKvTrackView track{};
+        std::size_t page_bytes = 0;
+        std::vector<std::uint64_t> phys_offs;
+    };
+
+    auto make_track = [&](int num_rows, int max_pages) {
+        const std::size_t page_bytes = align256(static_cast<std::size_t>(kBpp) * kD * 2U);
+        const int total_pages        = num_rows * max_pages;
+        DeviceBuffer arena(dev.device_id(), static_cast<std::size_t>(total_pages) * page_bytes);
+        test_poison::poison_bf16_qnan(arena, stream);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<int> perm(total_pages);
+        std::iota(perm.begin(), perm.end(), 0);
+        for (int i = 0; i < total_pages; ++i) {
+            const int j = (i * 37 + 13) % total_pages;
+            std::swap(perm[i], perm[j]);
+        }
+        std::vector<std::int32_t> h_pt(total_pages);
+        std::vector<std::uint64_t> phys_offs(total_pages);
+        for (int i = 0; i < total_pages; ++i) {
+            const std::uint64_t off = static_cast<std::uint64_t>(perm[i]) * page_bytes;
+            phys_offs[i]            = off;
+            h_pt[i]                 = static_cast<std::int32_t>(off >> 8);
+        }
+        DeviceBuffer pt_buf(dev.device_id(), h_pt.size() * sizeof(std::int32_t));
+        h2d_sync(pt_buf.data(), h_pt.data(), pt_buf.size());
+
+        PagedKvTrackView tr{};
+        tr.arena_base        = arena.span();
+        tr.page_table        = Tensor(pt_buf.span(), DType::I32, {max_pages, num_rows});
+        tr.block_tokens      = kPageTokens;
+        tr.max_pages_per_seq = static_cast<std::uint32_t>(max_pages);
+        tr.residency         = context::TrackResidency::DeviceResident;
+        tr.num_planes        = 1;
+        tr.planes[0] = PagedPlaneView{0, 0, DType::BF16, context::KvQuantFormat::None, kD, 1, 1, 1};
+        return OwnedTrack{std::move(arena), std::move(pt_buf), tr, page_bytes, std::move(phys_offs)};
+    };
+
+    auto upload_keys = [&](OwnedTrack& tr, int row, const std::vector<std::uint16_t>& keys_bf16) {
+        const std::size_t n_blocks = keys_bf16.size() / kD;
+        const std::size_t n_pages  = (n_blocks + kBpp - 1U) / kBpp;
+        std::vector<std::uint16_t> page_buf(static_cast<std::size_t>(kBpp) * kD, 0U);
+        for (std::size_t p = 0; p < n_pages; ++p) {
+            std::fill(page_buf.begin(), page_buf.end(), 0U);
+            const std::size_t cnt = std::min<std::size_t>(kBpp, n_blocks - p * kBpp);
+            std::copy_n(keys_bf16.data() + p * kBpp * kD, cnt * kD, page_buf.data());
+            const std::uint64_t off =
+                tr.phys_offs[static_cast<std::size_t>(row) * tr.track.max_pages_per_seq + p];
+            h2d_sync(reinterpret_cast<std::uint8_t*>(tr.arena.data()) + off, page_buf.data(),
+                     page_buf.size() * 2U);
+        }
+    };
+
+    auto to_f64 = [](const std::vector<std::uint16_t>& bf16) {
+        std::vector<double> out(bf16.size());
+        for (std::size_t i = 0; i < bf16.size(); ++i) { out[i] = bf16_bits_to_float(bf16[i]); }
+        return out;
+    };
+
+    auto verify_query = [&](const char* tag, int q_idx, const std::vector<std::int32_t>& got_ids,
+                            int got_cnt, std::span<const std::uint16_t> q_bf16,
+                            std::span<const double> w_f64, std::span<const double> k_f64,
+                            int pos, SparseBlockIndexerGeometry geom, bool exact_set = false) {
+        CAPTURE(tag);
+        CAPTURE(q_idx);
+        CAPTURE(pos);
+        std::vector<std::int32_t> ref_ids;
+        std::int32_t ref_cnt = 0;
+        reference_sparse_block_indexer_f64(q_bf16, w_f64, k_f64, pos, geom, ref_ids, ref_cnt);
+        REQUIRE(got_cnt == ref_cnt);
+        const int vis = (pos >= 0) ? ((pos + 1) / geom.block_tokens) : 0;
+        if (vis <= geom.top_k) {
+            for (int i = 0; i < ref_cnt; ++i) { CHECK(got_ids[i] == i); }
+            return;
+        }
+        std::set<std::int32_t> sg(got_ids.begin(), got_ids.begin() + got_cnt);
+        std::set<std::int32_t> sr(ref_ids.begin(), ref_ids.begin() + ref_cnt);
+        REQUIRE(static_cast<int>(sg.size()) == got_cnt);
+        for (auto id : sg) { CHECK((id >= 0 && id < vis)); }
+        int overlap = 0;
+        for (auto id : sg) {
+            if (sr.count(id)) { ++overlap; }
+        }
+        CHECK(overlap >= ref_cnt - (exact_set ? 0 : 2));
+    };
+
+    const SparseBlockIndexerGeometry geom_u{
+        .head_dim = kD, .index_heads = kHI, .block_tokens = kBlockToks, .top_k = kTopK, .weighted = false};
+
+    // 1. Short visibility (<= 896), splits == 1, unaligned Q=37, B=2, valid_cols, mixed Regime-1/2
+    {
+        constexpr int B = 2, T = 37, C = 840;
+        auto tr       = make_track(B, (C + kBpp - 1) / kBpp);
+        auto h_k0     = make_host_bf16(static_cast<std::size_t>(C) * kD, 0xD101ULL, 0.5F);
+        auto h_k1     = make_host_bf16(static_cast<std::size_t>(C) * kD, 0xD102ULL, 0.5F);
+        auto k0_f64   = to_f64(h_k0);
+        auto k1_f64   = to_f64(h_k1);
+        upload_keys(tr, 0, h_k0);
+        upload_keys(tr, 1, h_k1);
+
+        auto h_q = make_host_bf16(static_cast<std::size_t>(B) * T * kHI * kD, 0xD103ULL, 0.5F);
+        std::vector<std::int32_t> h_pos(B * T);
+        for (int t = 0; t < T; ++t) {
+            h_pos[0 * T + t] = (496 + t * 8) * kBlockToks - 1; // crosses Regime-1 (<=512) -> 784
+            h_pos[1 * T + t] = (600 + t * 6) * kBlockToks - 1; // 600..816
+        }
+        const std::vector<std::int32_t> h_vcols{35, 33};
+        const std::vector<std::int32_t> h_trow{0, 1};
+
+        DeviceBuffer d_q(dev.device_id(), h_q.size() * 2U);
+        DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+        DeviceBuffer d_vc(dev.device_id(), h_vcols.size() * 4U);
+        DeviceBuffer d_tr(dev.device_id(), h_trow.size() * 4U);
+        h2d_sync(d_q.data(), h_q.data(), d_q.size());
+        h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+        h2d_sync(d_vc.data(), h_vcols.data(), d_vc.size());
+        h2d_sync(d_tr.data(), h_trow.data(), d_tr.size());
+
+        CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(B) * T * kTopK * 4U);
+        CanaryDeviceBuffer d_cnt(dev.device_id(), static_cast<std::size_t>(B) * T * 4U);
+        const std::size_t ws_b = sparse_block_indexer_workspace_capacity_bytes(geom_u, B, 1, T, sms);
+        CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+        test_poison::poison_u8_ff(d_ws.span(), stream);
+
+        SparseBlockSelection sel{Tensor(d_ids.span(), DType::I32, {kTopK, T, B}),
+                                 Tensor(d_cnt.span(), DType::I32, {T, B})};
+        WorkspaceArena ws(d_ws.span());
+        sparse_block_indexer(Tensor(d_q.span(), DType::BF16, {kD, kHI, T, B}), Tensor{}, tr.track, 0,
+                             Tensor(d_pos.span(), DType::I32, {T, B}),
+                             Tensor(d_vc.span(), DType::I32, {B}),
+                             Tensor(d_tr.span(), DType::I32, {B}), geom_u, ws, sel, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_ws.verify_guards());
+        CHECK(d_ids.verify_guards());
+        CHECK(d_cnt.verify_guards());
+
+        std::vector<std::int32_t> got_ids(static_cast<std::size_t>(B) * T * kTopK);
+        std::vector<std::int32_t> got_cnt(B * T);
+        CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_cnt.data(), d_cnt.span().data, got_cnt.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        for (int b = 0; b < B; ++b) {
+            const auto& kf = (b == 0) ? k0_f64 : k1_f64;
+            for (int t = 0; t < T; ++t) {
+                const int q   = b * T + t;
+                const int pos = (t < h_vcols[b]) ? h_pos[q] : -1;
+                std::vector<std::int32_t> row(got_ids.begin() + static_cast<std::size_t>(q) * kTopK,
+                                              got_ids.begin() + static_cast<std::size_t>(q + 1) * kTopK);
+                verify_query("sub1_short", q, row, got_cnt[q],
+                             std::span<const std::uint16_t>(h_q).subspan(
+                                 static_cast<std::size_t>(q) * kHI * kD, kHI * kD),
+                             {}, kf, pos, geom_u);
+            }
+        }
+    }
+
+    // 2. Long visibility (> 960, multi-page 200 pages), unaligned Q=73 -> splits > 1 (pack_soa_to_aos + merge),
+    //    including mixed Regime-1 (filled=0) and Regime-2 inside the same 32-query tile
+    {
+        constexpr int T = 73, C = 3200;
+        auto tr     = make_track(1, C / kBpp);
+        auto h_k    = make_host_bf16(static_cast<std::size_t>(C) * kD, 0xD201ULL, 0.5F);
+        auto k_f64  = to_f64(h_k);
+        upload_keys(tr, 0, h_k);
+
+        auto h_q = make_host_bf16(static_cast<std::size_t>(T) * kHI * kD, 0xD202ULL, 0.5F);
+        std::vector<std::int32_t> h_pos(T);
+        for (int t = 0; t < T; ++t) {
+            const int vis = (t < 10) ? (100 + t * 10) : (2600 + t * 8);
+            h_pos[t]      = vis * kBlockToks - 1;
+        }
+        const std::int32_t h_trow = 0;
+
+        DeviceBuffer d_q(dev.device_id(), h_q.size() * 2U);
+        DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+        DeviceBuffer d_tr(dev.device_id(), 4U);
+        h2d_sync(d_q.data(), h_q.data(), d_q.size());
+        h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+        h2d_sync(d_tr.data(), &h_trow, 4U);
+
+        CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * kTopK * 4U);
+        CanaryDeviceBuffer d_cnt(dev.device_id(), static_cast<std::size_t>(T) * 4U);
+        const std::size_t ws_b = sparse_block_indexer_workspace_capacity_bytes(geom_u, 1, 1, T, sms);
+        CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+        test_poison::poison_u8_ff(d_ws.span(), stream);
+
+        SparseBlockSelection sel{Tensor(d_ids.span(), DType::I32, {kTopK, T, 1}),
+                                 Tensor(d_cnt.span(), DType::I32, {T, 1})};
+        WorkspaceArena ws(d_ws.span());
+        sparse_block_indexer(Tensor(d_q.span(), DType::BF16, {kD, kHI, T, 1}), Tensor{}, tr.track, 0,
+                             Tensor(d_pos.span(), DType::I32, {T, 1}), Tensor{},
+                             Tensor(d_tr.span(), DType::I32, {1}), geom_u, ws, sel, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_ws.verify_guards());
+        CHECK(d_ids.verify_guards());
+        CHECK(d_cnt.verify_guards());
+
+        std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * kTopK);
+        std::vector<std::int32_t> got_cnt(T);
+        CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_cnt.data(), d_cnt.span().data, got_cnt.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            std::vector<std::int32_t> row(got_ids.begin() + static_cast<std::size_t>(t) * kTopK,
+                                          got_ids.begin() + static_cast<std::size_t>(t + 1) * kTopK);
+            verify_query("sub2_long_splits", t, row, got_cnt[t],
+                         std::span<const std::uint16_t>(h_q).subspan(
+                             static_cast<std::size_t>(t) * kHI * kD, kHI * kD),
+                         {}, k_f64, h_pos[t], geom_u);
+        }
+    }
+
+    // 3. Long visibility (> 960), unaligned Q=5157 (162 tiles >= pool=160 -> splits == 1 direct writeout)
+    {
+        constexpr int T = 5157, C = 2688;
+        auto tr    = make_track(1, C / kBpp);
+        auto h_k   = make_host_bf16(static_cast<std::size_t>(C) * kD, 0xD301ULL, 0.5F);
+        auto k_f64 = to_f64(h_k);
+        upload_keys(tr, 0, h_k);
+
+        auto h_q = make_host_bf16(static_cast<std::size_t>(T) * kHI * kD, 0xD302ULL, 0.5F);
+        std::vector<std::int32_t> h_pos(T);
+        for (int t = 0; t < T; ++t) { h_pos[t] = (1280 + (t / 4)) * kBlockToks - 1; }
+        const std::int32_t h_trow = 0;
+
+        DeviceBuffer d_q(dev.device_id(), h_q.size() * 2U);
+        DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+        DeviceBuffer d_tr(dev.device_id(), 4U);
+        h2d_sync(d_q.data(), h_q.data(), d_q.size());
+        h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+        h2d_sync(d_tr.data(), &h_trow, 4U);
+
+        CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * kTopK * 4U);
+        CanaryDeviceBuffer d_cnt(dev.device_id(), static_cast<std::size_t>(T) * 4U);
+        const std::size_t ws_b = sparse_block_indexer_workspace_capacity_bytes(geom_u, 1, 1, T, sms);
+        CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+        test_poison::poison_u8_ff(d_ws.span(), stream);
+
+        SparseBlockSelection sel{Tensor(d_ids.span(), DType::I32, {kTopK, T, 1}),
+                                 Tensor(d_cnt.span(), DType::I32, {T, 1})};
+        WorkspaceArena ws(d_ws.span());
+        sparse_block_indexer(Tensor(d_q.span(), DType::BF16, {kD, kHI, T, 1}), Tensor{}, tr.track, 0,
+                             Tensor(d_pos.span(), DType::I32, {T, 1}), Tensor{},
+                             Tensor(d_tr.span(), DType::I32, {1}), geom_u, ws, sel, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_ws.verify_guards());
+        CHECK(d_ids.verify_guards());
+        CHECK(d_cnt.verify_guards());
+
+        std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * kTopK);
+        std::vector<std::int32_t> got_cnt(T);
+        CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_cnt.data(), d_cnt.span().data, got_cnt.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        for (int s = 0; s < 16; ++s) {
+            const int t = (s * (T - 1)) / 15;
+            std::vector<std::int32_t> row(got_ids.begin() + static_cast<std::size_t>(t) * kTopK,
+                                          got_ids.begin() + static_cast<std::size_t>(t + 1) * kTopK);
+            verify_query("sub3_long_s1", t, row, got_cnt[t],
+                         std::span<const std::uint16_t>(h_q).subspan(
+                             static_cast<std::size_t>(t) * kHI * kD, kHI * kD),
+                         {}, k_f64, h_pos[t], geom_u);
+        }
+    }
+
+    // 4. Ragged unaligned multi-sequence batch (3 sequences, cu_seqlens={0, 35, 72, 109})
+    {
+        constexpr int S = 3, Q = 109, C = 1600;
+        const std::vector<std::int32_t> h_cu{0, 35, 72, Q};
+        const std::vector<std::int32_t> h_trow{0, 1, 2};
+        auto tr = make_track(S, C / kBpp);
+        std::vector<std::vector<double>> ks_f64(S);
+        for (int s = 0; s < S; ++s) {
+            auto hk   = make_host_bf16(static_cast<std::size_t>(C) * kD, 0xD400ULL + s, 0.5F);
+            ks_f64[s] = to_f64(hk);
+            upload_keys(tr, s, hk);
+        }
+        auto h_q = make_host_bf16(static_cast<std::size_t>(Q) * kHI * kD, 0xD410ULL, 0.5F);
+        std::vector<std::int32_t> h_pos(Q);
+        for (int s = 0; s < S; ++s) {
+            for (int q = h_cu[s]; q < h_cu[s + 1]; ++q) {
+                const int off = q - h_cu[s];
+                const int vis = (s == 0) ? (640 + off * 4)
+                                         : (s == 1 ? (1400 + off * 4) : (480 + off * 20));
+                h_pos[q]      = vis * kBlockToks - 1;
+            }
+        }
+
+        DeviceBuffer d_q(dev.device_id(), h_q.size() * 2U);
+        DeviceBuffer d_cu(dev.device_id(), h_cu.size() * 4U);
+        DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+        DeviceBuffer d_tr(dev.device_id(), h_trow.size() * 4U);
+        h2d_sync(d_q.data(), h_q.data(), d_q.size());
+        h2d_sync(d_cu.data(), h_cu.data(), d_cu.size());
+        h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+        h2d_sync(d_tr.data(), h_trow.data(), d_tr.size());
+
+        RaggedBatchView rb{Tensor(d_cu.span(), DType::I32, {S + 1}),
+                           Tensor(d_tr.span(), DType::I32, {S}),
+                           Tensor(d_pos.span(), DType::I32, {Q}), S, Q, 37};
+        CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(Q) * kTopK * 4U);
+        CanaryDeviceBuffer d_cnt(dev.device_id(), static_cast<std::size_t>(Q) * 4U);
+        const std::size_t ws_b = sparse_block_indexer_workspace_capacity_bytes(geom_u, S, 1, 37, sms);
+        CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+        test_poison::poison_u8_ff(d_ws.span(), stream);
+
+        SparseBlockSelection sel{Tensor(d_ids.span(), DType::I32, {kTopK, Q}),
+                                 Tensor(d_cnt.span(), DType::I32, {Q})};
+        WorkspaceArena ws(d_ws.span());
+        sparse_block_indexer(Tensor(d_q.span(), DType::BF16, {kD, kHI, Q}), Tensor{}, tr.track, 0,
+                             rb, geom_u, ws, sel, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_ws.verify_guards());
+
+        std::vector<std::int32_t> got_ids(static_cast<std::size_t>(Q) * kTopK);
+        std::vector<std::int32_t> got_cnt(Q);
+        CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_cnt.data(), d_cnt.span().data, got_cnt.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        for (int s = 0; s < S; ++s) {
+            for (int q = h_cu[s]; q < h_cu[s + 1]; q += 5) {
+                std::vector<std::int32_t> row(got_ids.begin() + static_cast<std::size_t>(q) * kTopK,
+                                              got_ids.begin() + static_cast<std::size_t>(q + 1) * kTopK);
+                verify_query("sub4_ragged", q, row, got_cnt[q],
+                             std::span<const std::uint16_t>(h_q).subspan(
+                                 static_cast<std::size_t>(q) * kHI * kD, kHI * kD),
+                             {}, ks_f64[s], h_pos[q], geom_u);
+            }
+        }
+    }
+
+    // 5. Weighted (BF16 & FP32, including negative weights) + extreme BF16 fallback (overflow & subnormal)
+    //    + exact tie-breaking across 1200 identical keys
+    for (const bool weighted : {false, true}) {
+        for (const bool fp32_w : {false, true}) {
+            if (!weighted && fp32_w) { continue; }
+            CAPTURE(weighted);
+            CAPTURE(fp32_w);
+            SparseBlockIndexerGeometry geom = geom_u;
+            geom.weighted                   = weighted;
+
+            constexpr int T = 37, C = 1600;
+            auto tr  = make_track(1, C / kBpp);
+            auto h_k = make_host_bf16(static_cast<std::size_t>(C) * kD, 0xD501ULL, 0.5F);
+            // Block 600 triggers per-K-tile overflow fallback (>= 65536 = 0x4780)
+            h_k[static_cast<std::size_t>(600) * kD + 3] = float_to_bf16_bits_rn(65536.0F);
+            // Block 750 triggers per-K-tile all-tiny underflow fallback (< 2^-14 = 0x3880)
+            for (int d = 0; d < kD; ++d) {
+                h_k[static_cast<std::size_t>(750) * kD + d] =
+                    float_to_bf16_bits_rn((d & 1) ? 1.0e-5F : -1.0e-5F);
+            }
+            auto k_f64 = to_f64(h_k);
+            upload_keys(tr, 0, h_k);
+
+            auto h_q = make_host_bf16(static_cast<std::size_t>(T) * kHI * kD, 0xD502ULL, 0.5F);
+            // Query 1 triggers Q overflow fallback (>= 65536)
+            h_q[static_cast<std::size_t>(1) * kHI * kD + 5] = float_to_bf16_bits_rn(131072.0F);
+            // Query 33 (in second 32-query tile) has all-tiny nonzero row (< 2^-14)
+            for (int i = 0; i < kHI * kD; ++i) {
+                h_q[static_cast<std::size_t>(33) * kHI * kD + i] =
+                    float_to_bf16_bits_rn((i & 1) ? 2.0e-5F : 1.0e-5F);
+            }
+
+            std::vector<float> h_wf32(static_cast<std::size_t>(T) * kHI);
+            std::vector<std::uint16_t> h_wbf16(static_cast<std::size_t>(T) * kHI);
+            std::vector<double> h_wf64(static_cast<std::size_t>(T) * kHI);
+            for (int t = 0; t < T; ++t) {
+                for (int h = 0; h < kHI; ++h) {
+                    const float w = ((t + h) % 3 == 0) ? -0.75F : (0.5F + 0.25F * h);
+                    h_wf32[static_cast<std::size_t>(t) * kHI + h]  = w;
+                    h_wbf16[static_cast<std::size_t>(t) * kHI + h] = float_to_bf16_bits_rn(w);
+                    h_wf64[static_cast<std::size_t>(t) * kHI + h] =
+                        fp32_w ? static_cast<double>(w)
+                               : static_cast<double>(bf16_bits_to_float(
+                                     h_wbf16[static_cast<std::size_t>(t) * kHI + h]));
+                }
+            }
+
+            std::vector<std::int32_t> h_pos(T, C * kBlockToks - 1);
+            const std::int32_t h_trow = 0;
+
+            DeviceBuffer d_q(dev.device_id(), h_q.size() * 2U);
+            DeviceBuffer d_w(dev.device_id(), fp32_w ? h_wf32.size() * 4U : h_wbf16.size() * 2U);
+            DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+            DeviceBuffer d_tr(dev.device_id(), 4U);
+            h2d_sync(d_q.data(), h_q.data(), d_q.size());
+            if (fp32_w) { h2d_sync(d_w.data(), h_wf32.data(), d_w.size()); }
+            else { h2d_sync(d_w.data(), h_wbf16.data(), d_w.size()); }
+            h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+            h2d_sync(d_tr.data(), &h_trow, 4U);
+
+            Tensor w_t = weighted ? Tensor(d_w.span(), fp32_w ? DType::FP32 : DType::BF16,
+                                           {kHI, T, 1})
+                                  : Tensor{};
+            CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * kTopK * 4U);
+            CanaryDeviceBuffer d_cnt(dev.device_id(), static_cast<std::size_t>(T) * 4U);
+            const std::size_t ws_b =
+                sparse_block_indexer_workspace_capacity_bytes(geom, 1, 1, T, sms);
+            CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+            test_poison::poison_u8_ff(d_ws.span(), stream);
+
+            SparseBlockSelection sel{Tensor(d_ids.span(), DType::I32, {kTopK, T, 1}),
+                                     Tensor(d_cnt.span(), DType::I32, {T, 1})};
+            WorkspaceArena ws(d_ws.span());
+            sparse_block_indexer(Tensor(d_q.span(), DType::BF16, {kD, kHI, T, 1}), w_t, tr.track, 0,
+                                 Tensor(d_pos.span(), DType::I32, {T, 1}), Tensor{},
+                                 Tensor(d_tr.span(), DType::I32, {1}), geom, ws, sel, exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(d_ws.verify_guards());
+
+            std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * kTopK);
+            std::vector<std::int32_t> got_cnt(T);
+            CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_cnt.data(), d_cnt.span().data, got_cnt.size() * 4U,
+                                  cudaMemcpyDeviceToHost));
+            for (const int t : {0, 1, 15, 31, 32, 33, 36}) {
+                std::vector<std::int32_t> row(got_ids.begin() + static_cast<std::size_t>(t) * kTopK,
+                                              got_ids.begin() + static_cast<std::size_t>(t + 1) * kTopK);
+                const auto w_span =
+                    weighted ? std::span<const double>(h_wf64).subspan(
+                                   static_cast<std::size_t>(t) * kHI, kHI)
+                             : std::span<const double>{};
+                verify_query("sub5_wgt_fb", t, row, got_cnt[t],
+                             std::span<const std::uint16_t>(h_q).subspan(
+                                 static_cast<std::size_t>(t) * kHI * kD, kHI * kD),
+                             w_span, k_f64, h_pos[t], geom, (t == 1 || t == 33));
+            }
+        }
+    }
+
+    // 6. All-equal ties across 1200 blocks (verifies tie_mode exact smallest-block-ID selection)
+    {
+        constexpr int T = 37, C = 1200;
+        auto tr = make_track(1, (C + kBpp - 1) / kBpp);
+        std::vector<std::uint16_t> h_k(static_cast<std::size_t>(C) * kD,
+                                       float_to_bf16_bits_rn(0.25F));
+        upload_keys(tr, 0, h_k);
+        std::vector<std::uint16_t> h_q(static_cast<std::size_t>(T) * kHI * kD,
+                                       float_to_bf16_bits_rn(0.5F));
+        std::vector<std::int32_t> h_pos(T, C * kBlockToks - 1);
+        const std::int32_t h_trow = 0;
+
+        DeviceBuffer d_q(dev.device_id(), h_q.size() * 2U);
+        DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+        DeviceBuffer d_tr(dev.device_id(), 4U);
+        h2d_sync(d_q.data(), h_q.data(), d_q.size());
+        h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+        h2d_sync(d_tr.data(), &h_trow, 4U);
+
+        CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T) * kTopK * 4U);
+        CanaryDeviceBuffer d_cnt(dev.device_id(), static_cast<std::size_t>(T) * 4U);
+        const std::size_t ws_b = sparse_block_indexer_workspace_capacity_bytes(geom_u, 1, 1, T, sms);
+        CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+        test_poison::poison_u8_ff(d_ws.span(), stream);
+
+        SparseBlockSelection sel{Tensor(d_ids.span(), DType::I32, {kTopK, T, 1}),
+                                 Tensor(d_cnt.span(), DType::I32, {T, 1})};
+        WorkspaceArena ws(d_ws.span());
+        sparse_block_indexer(Tensor(d_q.span(), DType::BF16, {kD, kHI, T, 1}), Tensor{}, tr.track, 0,
+                             Tensor(d_pos.span(), DType::I32, {T, 1}), Tensor{},
+                             Tensor(d_tr.span(), DType::I32, {1}), geom_u, ws, sel, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_ws.verify_guards());
+
+        std::vector<std::int32_t> got_ids(static_cast<std::size_t>(T) * kTopK);
+        std::vector<std::int32_t> got_cnt(T);
+        CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_cnt.data(), d_cnt.span().data, got_cnt.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        for (const int t : {0, 17, 36}) {
+            REQUIRE(got_cnt[t] == kTopK);
+            std::set<std::int32_t> sg(got_ids.begin() + static_cast<std::size_t>(t) * kTopK,
+                                      got_ids.begin() + static_cast<std::size_t>(t + 1) * kTopK);
+            REQUIRE(static_cast<int>(sg.size()) == kTopK);
+            CHECK(*sg.begin() == 0);
+            CHECK(*sg.rbegin() == kTopK - 1);
+        }
+    }
+}
