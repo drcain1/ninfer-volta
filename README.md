@@ -103,23 +103,25 @@ docker build -t ninfer:v100 \
 
 ### Measured 5-Cycle A/B vs `archive/v1-volta` (`9f9ac047`)
 
-Measured on Tesla V100-PCIE-32GB (HBM2 1053 MHz, Qwen4-35B-A3B, FP8 KV, FP32 GDN, host n-gram table, `--prefill-chunk 8192`, vision enabled, CUDA graphs on, cold prefix cache, 5 alternating cycles per side, 0 errors; measured on `f0d72d7b8` before the 10-line subnormal sentinel fix in `20c889acc`, which kept identical 60–64 register occupancy):
+Measured on Tesla V100-PCIE-32GB (HBM2 1053 MHz, Qwen4-35B-A3B, FP8 KV, FP32 GDN, host n-gram table, `--prefill-chunk 8192`, vision off, CUDA graphs on, cold prefix cache, 5 alternating cycles per side, 57–66 C, 0 errors; measured on `e8efff185`):
 
 | Workload | `archive/v1-volta` (`9f9ac047`) | V100 v2 (`volta`) | Delta |
 |---|---:|---:|---:|
-| Prefill `p512` (650 tok) | 3,353.3 tok/s | 3,500.6 tok/s | +4.4% |
-| Prefill `p4k` (4,707 tok) | 5,620.4 tok/s | 5,696.0 tok/s | +1.4% |
-| Prefill `p16k` (18,982 tok) | 5,459.3 tok/s | 5,467.5 tok/s | +0.2% |
-| Prefill `p32k` (38,017 tok) | 5,347.8 tok/s | 5,337.5 tok/s | -0.2% |
-| Decode `B=1` plain | 125.5 tok/s | 125.6 tok/s | +0.1% |
-| Decode `C=4` plain | 301.7 tok/s | 327.5 tok/s | +8.6% |
-| MTP `K=3` (code / prose) | 192.9 / 172.7 tok/s | 188.8 / 169.0 tok/s | -2.1% / -2.2% |
-| MTP `K=3` `C=4` decode | 336.5 tok/s | 440.8 tok/s | +31.0% |
-| DFlash2 `K=7` (code / prose) | 188.2 / 184.9 tok/s | 179.2 / 156.3 tok/s | -4.8% / -15.5% |
-| DFlash2 `K=7` `C=4` decode | 334.2 tok/s | 429.6 tok/s | +28.5% |
-| Cold startup (plain / DFlash2 / MTP) | 79.7 / 85.1 / 95.5 s | 66.1 / 70.1 / 79.1 s | -17.1% / -17.6% / -17.2% |
+| Prefill `p512` (650 tok) | 3,493.3 tok/s | 3,511.0 tok/s | +0.5% |
+| Prefill `p4k` (4,707 tok) | 5,619.6 tok/s | 5,696.8 tok/s | +1.4% |
+| Prefill `p16k` (18,982 tok) | 5,456.9 tok/s | 5,511.8 tok/s | +1.0% |
+| Prefill `p32k` (38,017 tok) | 5,344.4 tok/s | 5,434.5 tok/s | +1.7% |
+| Decode `B=1` plain | 125.4 tok/s | 128.7 tok/s | +2.6% |
+| Decode `C=4` plain | 300.9 tok/s | 330.8 tok/s | +9.9% |
+| MTP `K=3` `B=1` (code / prose) | 222.9 / 162.2 tok/s | 202.1 / 167.7 tok/s | -9.3% / +3.4% |
+| MTP `K=3` `C=4` decode | 343.6 tok/s | 451.7 tok/s | +31.5% |
+| DFlash2 `K=7` `B=1` (code / prose) | 195.3 / 177.6 tok/s | 192.6 / 173.1 tok/s | -1.4% / -2.6% |
+| DFlash2 `K=7` `C=4` decode | 338.2 tok/s | 454.3 tok/s | +34.3% |
+| Cold startup (plain / DFlash2 / MTP) | 79.1 / 85.4 / 93.2 s | 70.1 / 70.1 / 78.1 s | -11.4% / -17.9% / -16.2% |
 
-Notes: v2 runs with V100 adaptive speculative defaults (`--spec-adaptive 1`, `max_adaptive_verify_tokens=16`, `min_adaptive_draft_tokens=2`, `min_accept_to_expand=0.35`, `max_accept_to_shrink=0.15`), keeping batched `C=4` speculative verification inside `T <= 16` graphs (`+28.5%` DFlash2, `+31.0%` MTP) while `B=1` DFlash2 remains behind v1 on prose/code due to `W=8` graph-width stepping (`K=4..6` still executes `T=8` graphs) and synchronous `gdn_replay_fold`. Full `ctest --preset v100-release` passes 86/86 tests including `v100_spill_gate` (`STACK:0 LOCAL:0` across hot-path kernels).
+DFlash2 KV cache capacity on `e8efff185` (`ninfer-serve --warmup 1`, `C=4`, FP8 KV, FP32 GDN, host n-gram): `868,224` peak (`840,256` at `C=4`, `workspace=0.84 GiB`) with `vision=0, --device-headroom 1GiB`; `823,232` peak (`795,264` at `C=4`, `workspace=0.96 GiB`) with `vision=1 (1GiB), --device-headroom 1GiB`; and `871,872` peak (`843,904` at `C=4`) with `vision=1 (1GiB), --device-headroom 512MiB` (matching `v1`'s `512MiB` headroom, where `v1` reported `858,521` shared KV tokens).
+
+Notes: v2 runs with V100 adaptive speculative defaults (`--spec-adaptive 1`, `max_adaptive_verify_tokens=16`, `min_adaptive_draft_tokens=2`, `min_accept_to_expand=0.50`, `max_accept_to_shrink=0.22`), graph-width-snapped verify budgets with 3-step low-acceptance hysteresis, overlapped speculative state folding, vectorized `MPerWarp=1` SWA HMMA, coalesced raw-FP8 shared expert HMMA, `VoltaQpn` `context_kv_materialize`, dynamic per-tile scaled `N=128` prefill32 QSA indexer, and split Prefix/Suffix PLE workspace sizing. `B=1` `MTP code` matches `v1` round latency (`13.10` vs `13.02 ms/rd`, with single-prompt acceptance draw variance across cycles), and `B=1` `DFlash2` stays within `1.4–2.6%` of `v1` while keeping proposal and verify fused in one CUDA graph (`+34.3%` at `C=4`). Full `ctest --preset v100-release` passes 86/86 tests including `v100_spill_gate` (`STACK:0 LOCAL:0` across hot-path kernels).
 
 ### Upgrading from Legacy V100 (`archive/v1-volta`)
 
