@@ -5284,3 +5284,350 @@ TEST_CASE("v100 regression: context_swa MPerWarp=1 handles all warp configs, cau
         CHECK(err.rel_l2 < 4e-3);
     }
 }
+
+TEST_CASE("v100 regression: coalesced row-major FP8 shared expert T=2..64 parity, tails, fallback, and validity") {
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    auto run_shape_parity = [&](std::int32_t H, std::int32_t I, std::initializer_list<std::int32_t> ts,
+                                MoeActivationKind act_kind, std::uint64_t seed_base) {
+        auto gu = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, 2 * I, H, seed_base + 1U, 0.25F);
+        auto dn = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, H, I, seed_base + 2U, 0.25F);
+        REQUIRE(gu.weight.prepared.storage_tag == 0U);
+        REQUIRE(dn.weight.prepared.storage_tag == 0U);
+
+        RoutedMoeSpec mspec{};
+        mspec.ffn.hidden         = H;
+        mspec.ffn.intermediate   = I;
+        mspec.ffn.gate_up_qtype  = QType::BF16;
+        mspec.ffn.down_qtype     = QType::BF16;
+        mspec.ffn.gate_up_layout = QuantLayout::Contiguous;
+        mspec.ffn.down_layout    = QuantLayout::Contiguous;
+        mspec.ffn.activation     = {act_kind, 0.0F, 0.0F, 0.0F};
+        mspec.experts            = 1;
+        mspec.top_k              = 1;
+
+        SharedExpertSpec sspec{};
+        sspec.kind               = SharedExpertKind::Unscaled;
+        sspec.ffn.hidden         = H;
+        sspec.ffn.intermediate   = I;
+        sspec.ffn.gate_up_qtype  = QType::FP8_E4M3FN_ROW_BF16;
+        sspec.ffn.down_qtype     = QType::FP8_E4M3FN_ROW_BF16;
+        sspec.ffn.gate_up_layout = QuantLayout::RowScale;
+        sspec.ffn.down_layout    = QuantLayout::RowScale;
+        sspec.ffn.activation     = mspec.ffn.activation;
+
+        SharedExpertTerm sterm{};
+        sterm.kind            = SharedExpertKind::Unscaled;
+        sterm.weights.gate_up = gu.weight;
+        sterm.weights.down    = dn.weight;
+
+        MoeExpertsView empty_experts{};
+        ExpertRoutes empty_routes{};
+        ExpertSubset empty_subset{};
+        empty_subset.kind = ExpertSubsetKind::None;
+
+        const auto gu_rows = iota_rows(I);
+        const auto dn_rows = iota_rows(H);
+
+        for (const std::int32_t T : ts) {
+            CAPTURE(H);
+            CAPTURE(I);
+            CAPTURE(T);
+            auto h_x = make_host_bf16(static_cast<std::size_t>(H) * T, seed_base + 100U + T);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(H) * T * 2U);
+            h2d_sync(d_x.data(), h_x.data(), h_x.size() * 2U);
+            test_poison::poison_bf16_qnan(d_out.span(), stream);
+
+            Tensor t_x(d_x.span(), DType::BF16, {H, T});
+            Tensor t_out(d_out.span(), DType::BF16, {H, T});
+
+            const std::size_t ws_bytes = routed_moe_workspace_capacity_bytes(
+                mspec, sspec, ExpertSubsetKind::None, DType::BF16, MoeEpilogue::Write, T, T);
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
+            WorkspaceArena ws(d_ws.span());
+
+            routed_moe(t_x, mspec, empty_experts, empty_routes, empty_subset, sterm,
+                       MoeEpilogue::Write, t_out, ws, exec);
+            dev.synchronize();
+            CHECK(d_out.verify_guards());
+
+            std::vector<std::uint16_t> h_out(static_cast<std::size_t>(H) * T);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.span().data, h_out.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+
+            std::vector<double> ref_mid;
+            if (act_kind == MoeActivationKind::SwiGlu) {
+                reference_linear_swiglu_f64(gu.host_view, h_x.data(), T, nullptr, 0.0F, gu_rows,
+                                            ref_mid);
+            } else {
+                const auto all_gu = iota_rows(2 * I);
+                std::vector<double> raw_gu;
+                reference_linear_f64(gu.host_view, h_x.data(), T, nullptr, nullptr, all_gu, raw_gu);
+                ref_mid.resize(static_cast<std::size_t>(I) * T);
+                for (std::int32_t t = 0; t < T; ++t) {
+                    for (std::int32_t r = 0; r < I; ++r) {
+                        const double g = raw_gu[static_cast<std::size_t>(t) * (2 * I) + r];
+                        const double u = raw_gu[static_cast<std::size_t>(t) * (2 * I) + I + r];
+                        const double p = g > 0.0 ? g : 0.0;
+                        ref_mid[static_cast<std::size_t>(t) * I + r] = (p * p) * u;
+                    }
+                }
+            }
+            std::vector<std::uint16_t> mid_bf16(ref_mid.size());
+            for (std::size_t i = 0; i < ref_mid.size(); ++i) {
+                mid_bf16[i] = float_to_bf16_bits_rn(static_cast<float>(ref_mid[i]));
+            }
+            std::vector<double> ref_out;
+            reference_linear_f64(dn.host_view, mid_bf16.data(), T, nullptr, nullptr, dn_rows,
+                                 ref_out);
+
+            const auto m = compare_bf16_vs_f64(h_out, ref_out);
+            CHECK(m.rel_l2 < 0.015);
+        }
+    };
+
+    // 1. Qwen4 production shape (H=2048, I=512) across T=2..64 + Relu2 activation
+    run_shape_parity(2048, 512, {2, 4, 8, 16, 32, 64}, MoeActivationKind::SwiGlu, 0xE100ULL);
+    run_shape_parity(2048, 512, {4, 12}, MoeActivationKind::Relu2, 0xE200ULL);
+
+    // 2. Non-512-aligned K/I tails and multi-chunk I > 512
+    run_shape_parity(320, 192, {4, 12}, MoeActivationKind::SwiGlu, 0xE300ULL);
+    run_shape_parity(576, 1024, {4, 10}, MoeActivationKind::SwiGlu, 0xE400ULL);
+
+    // 3. Extreme / subnormal / NaN activation fallback without cross-token contamination
+    {
+        constexpr std::int32_t H = 2048;
+        constexpr std::int32_t I = 512;
+        auto gu = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, 2 * I, H, 0xE501ULL, 0.25F);
+        auto dn = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, H, I, 0xE502ULL, 0.25F);
+
+        const std::uint64_t gu_shape[]{static_cast<std::uint64_t>(2 * I), static_cast<std::uint64_t>(H)};
+        const std::uint64_t dn_shape[]{static_cast<std::uint64_t>(H), static_cast<std::uint64_t>(I)};
+        const auto gu_geom = weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, gu_shape);
+        const auto dn_geom = weight_geometry(QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, dn_shape);
+
+        std::fill(gu.host_bytes.begin(), gu.host_bytes.end(), std::uint8_t{0});
+        std::fill(dn.host_bytes.begin(), dn.host_bytes.end(), std::uint8_t{0});
+
+        const std::uint8_t fp8_one = encode_fp8_e4m3(1.0F);
+        auto* gu_sc = reinterpret_cast<std::uint16_t*>(gu.host_bytes.data() + gu_geom.scale_offset);
+        auto* dn_sc = reinterpret_cast<std::uint16_t*>(dn.host_bytes.data() + dn_geom.scale_offset);
+        // Gate row 0 and Up row 0 read col 0 with weight 1.0, scale 1.0
+        gu.host_bytes[0U * H + 0U] = fp8_one;
+        gu.host_bytes[static_cast<std::size_t>(I) * H + 0U] = fp8_one;
+        for (int r = 0; r < 2 * I; ++r) { gu_sc[r] = float_to_bf16_bits_rn(1.0F); }
+        // Down row r reads mid[0] with weight 1.0 and scale 2^-16 (even rows) or 1.0 (odd rows)
+        for (int r = 0; r < H; ++r) {
+            dn.host_bytes[static_cast<std::size_t>(r) * I + 0U] = fp8_one;
+            dn_sc[r] = float_to_bf16_bits_rn((r & 1) ? 1.0F : 0x1p-16F);
+        }
+        h2d_sync(gu.dev_buf.data(), gu.host_bytes.data(), gu.host_bytes.size());
+        h2d_sync(dn.dev_buf.data(), dn.host_bytes.data(), dn.host_bytes.size());
+
+        RoutedMoeSpec mspec{};
+        mspec.ffn.hidden         = H;
+        mspec.ffn.intermediate   = I;
+        mspec.ffn.gate_up_qtype  = QType::BF16;
+        mspec.ffn.down_qtype     = QType::BF16;
+        mspec.ffn.gate_up_layout = QuantLayout::Contiguous;
+        mspec.ffn.down_layout    = QuantLayout::Contiguous;
+        mspec.ffn.activation     = {MoeActivationKind::SwiGlu, 0.0F, 0.0F, 0.0F};
+        mspec.experts            = 1;
+        mspec.top_k              = 1;
+
+        SharedExpertSpec sspec{};
+        sspec.kind               = SharedExpertKind::Unscaled;
+        sspec.ffn.hidden         = H;
+        sspec.ffn.intermediate   = I;
+        sspec.ffn.gate_up_qtype  = QType::FP8_E4M3FN_ROW_BF16;
+        sspec.ffn.down_qtype     = QType::FP8_E4M3FN_ROW_BF16;
+        sspec.ffn.gate_up_layout = QuantLayout::RowScale;
+        sspec.ffn.down_layout    = QuantLayout::RowScale;
+        sspec.ffn.activation     = mspec.ffn.activation;
+
+        SharedExpertTerm sterm{};
+        sterm.kind            = SharedExpertKind::Unscaled;
+        sterm.weights.gate_up = gu.weight;
+        sterm.weights.down    = dn.weight;
+
+        MoeExpertsView empty_experts{};
+        ExpertRoutes empty_routes{};
+        ExpertSubset empty_subset{};
+        empty_subset.kind = ExpertSubsetKind::None;
+
+        for (const std::int32_t T : {4, 12}) {
+            CAPTURE(T);
+            std::vector<std::uint16_t> h_x(static_cast<std::size_t>(H) * T, 0U);
+            // tok 0: normal (2.0); tok 1: huge (20480.0 > 16384 -> FP16 fallback);
+            // tok 2: tiny (2^-16 -> subnormal/underflow fallback); tok 3: qNaN (isolated!)
+            h_x[0U * H + 0U] = float_to_bf16_bits_rn(2.0F);
+            h_x[1U * H + 0U] = float_to_bf16_bits_rn(20480.0F);
+            h_x[2U * H + 0U] = float_to_bf16_bits_rn(0x1p-16F);
+            h_x[3U * H + 0U] = 0x7FC0U;
+            for (std::int32_t t = 4; t < T; ++t) {
+                h_x[static_cast<std::size_t>(t) * H + 0U] = float_to_bf16_bits_rn(1.5F);
+            }
+
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(H) * T * 2U);
+            h2d_sync(d_x.data(), h_x.data(), h_x.size() * 2U);
+            test_poison::poison_bf16_qnan(d_out.span(), stream);
+
+            Tensor t_x(d_x.span(), DType::BF16, {H, T});
+            Tensor t_out(d_out.span(), DType::BF16, {H, T});
+
+            const std::size_t ws_bytes = routed_moe_workspace_capacity_bytes(
+                mspec, sspec, ExpertSubsetKind::None, DType::BF16, MoeEpilogue::Write, T, T);
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
+            WorkspaceArena ws(d_ws.span());
+
+            routed_moe(t_x, mspec, empty_experts, empty_routes, empty_subset, sterm,
+                       MoeEpilogue::Write, t_out, ws, exec);
+            dev.synchronize();
+            CHECK(d_out.verify_guards());
+
+            std::vector<std::uint16_t> h_out(static_cast<std::size_t>(H) * T);
+            CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.span().data, h_out.size() * 2U,
+                                  cudaMemcpyDeviceToHost));
+
+            auto silu_sq = [](double v) { return (v / (1.0 + std::exp(-v))) * v; };
+            const double exp0_odd  = silu_sq(2.0);
+            const double exp1_even = silu_sq(20480.0) * static_cast<double>(0x1p-16F);
+            const double exp2_odd  = silu_sq(static_cast<double>(0x1p-16F));
+
+            const float got0 = bf16_bits_to_float(h_out[0U * H + 1U]);
+            const float got1 = bf16_bits_to_float(h_out[1U * H + 0U]);
+            const float got2 = bf16_bits_to_float(h_out[2U * H + 1U]);
+            const float got3 = bf16_bits_to_float(h_out[3U * H + 0U]);
+            CHECK(std::isfinite(got0));
+            CHECK(std::fabs(got0 - exp0_odd) < 0.05);
+            CHECK(std::isfinite(got1));
+            CHECK(std::fabs(got1 - exp1_even) / exp1_even < 0.02);
+            CHECK(std::isfinite(got2));
+            CHECK(got2 > 0.0F);
+            CHECK(std::fabs(got2 - exp2_odd) / exp2_odd < 0.02);
+            CHECK(std::isnan(got3));
+        }
+    }
+
+    // 4. Validity masking (partial valid_columns + full-tile inactive active_limit with qNaN poison)
+    {
+        constexpr std::int32_t H = 2048;
+        constexpr std::int32_t I = 512;
+        constexpr std::int32_t T = 16;
+
+        auto gu = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, 2 * I, H, 0xE601ULL, 0.25F);
+        auto dn = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, H, I, 0xE602ULL, 0.25F);
+
+        auto h_x = make_host_bf16(static_cast<std::size_t>(H) * T, 0xE610ULL);
+        // Valid tokens: {0, 1, 4, 5, 6}; Invalid in tile 0: {2, 3, 7}; All invalid in tile 1: {8..15}
+        const std::vector<std::int32_t> h_vcols{2, 3, 0, 0};
+        const std::int32_t h_alimit = 8;
+        auto is_tok_valid           = [&](int t) { return t < h_alimit && (t % 4) < h_vcols[t / 4]; };
+        for (int t = 0; t < T; ++t) {
+            if (!is_tok_valid(t)) {
+                std::fill(h_x.begin() + static_cast<std::size_t>(t) * H,
+                          h_x.begin() + static_cast<std::size_t>(t + 1) * H,
+                          std::uint16_t{0x7FC0U});
+            }
+        }
+
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+        DeviceBuffer d_vcols(dev.device_id(), h_vcols.size() * 4U);
+        DeviceBuffer d_alimit(dev.device_id(), 4U);
+        CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(H) * T * 2U);
+        h2d_sync(d_x.data(), h_x.data(), d_x.size());
+        h2d_sync(d_vcols.data(), h_vcols.data(), d_vcols.size());
+        h2d_sync(d_alimit.data(), &h_alimit, 4U);
+        test_poison::poison_bf16_qnan(d_out.span(), stream);
+
+        RoutedMoeSpec mspec{};
+        mspec.ffn.hidden         = H;
+        mspec.ffn.intermediate   = I;
+        mspec.ffn.gate_up_qtype  = QType::BF16;
+        mspec.ffn.down_qtype     = QType::BF16;
+        mspec.ffn.gate_up_layout = QuantLayout::Contiguous;
+        mspec.ffn.down_layout    = QuantLayout::Contiguous;
+        mspec.ffn.activation     = {MoeActivationKind::SwiGlu, 0.0F, 0.0F, 0.0F};
+        mspec.experts            = 1;
+        mspec.top_k              = 1;
+
+        SharedExpertSpec sspec{};
+        sspec.kind               = SharedExpertKind::Unscaled;
+        sspec.ffn.hidden         = H;
+        sspec.ffn.intermediate   = I;
+        sspec.ffn.gate_up_qtype  = QType::FP8_E4M3FN_ROW_BF16;
+        sspec.ffn.down_qtype     = QType::FP8_E4M3FN_ROW_BF16;
+        sspec.ffn.gate_up_layout = QuantLayout::RowScale;
+        sspec.ffn.down_layout    = QuantLayout::RowScale;
+        sspec.ffn.activation     = mspec.ffn.activation;
+
+        SharedExpertTerm sterm{};
+        sterm.kind            = SharedExpertKind::Unscaled;
+        sterm.weights.gate_up = gu.weight;
+        sterm.weights.down    = dn.weight;
+
+        MoeExpertsView empty_experts{};
+        ExpertRoutes empty_routes{};
+        ExpertSubset empty_subset{};
+        empty_subset.kind = ExpertSubsetKind::None;
+
+        MoeExecOptions opts{};
+        opts.validity.valid_columns  = Tensor(d_vcols.span(), DType::I32, {4});
+        opts.validity.stride_per_row = 4;
+        opts.validity.active_limit   = Tensor(d_alimit.span(), DType::I32, {1});
+
+        Tensor t_x(d_x.span(), DType::BF16, {H, T});
+        Tensor t_out(d_out.span(), DType::BF16, {H, T});
+        const std::size_t ws_bytes = routed_moe_workspace_capacity_bytes(
+            mspec, sspec, ExpertSubsetKind::None, DType::BF16, MoeEpilogue::Write, T, T);
+        DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_bytes, 256U));
+        WorkspaceArena ws(d_ws.span());
+
+        routed_moe(t_x, mspec, empty_experts, empty_routes, empty_subset, sterm, MoeEpilogue::Write,
+                   t_out, ws, exec, opts);
+        dev.synchronize();
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> h_out(static_cast<std::size_t>(H) * T);
+        CUDA_CHECK(
+            cudaMemcpy(h_out.data(), d_out.span().data, h_out.size() * 2U, cudaMemcpyDeviceToHost));
+
+        // Verify valid tokens against reference and invalid tokens are exact zero
+        std::vector<std::uint16_t> h_x_clean = h_x;
+        for (int t = 0; t < T; ++t) {
+            if (!is_tok_valid(t)) {
+                std::fill(h_x_clean.begin() + static_cast<std::size_t>(t) * H,
+                          h_x_clean.begin() + static_cast<std::size_t>(t + 1) * H,
+                          std::uint16_t{0U});
+            }
+        }
+        std::vector<double> ref_mid;
+        reference_linear_swiglu_f64(gu.host_view, h_x_clean.data(), T, nullptr, 0.0F, iota_rows(I),
+                                    ref_mid);
+        std::vector<std::uint16_t> mid_bf16(ref_mid.size());
+        for (std::size_t i = 0; i < ref_mid.size(); ++i) {
+            mid_bf16[i] = float_to_bf16_bits_rn(static_cast<float>(ref_mid[i]));
+        }
+        std::vector<double> ref_out;
+        reference_linear_f64(dn.host_view, mid_bf16.data(), T, nullptr, nullptr, iota_rows(H),
+                             ref_out);
+
+        for (int t = 0; t < T; ++t) {
+            const std::size_t off = static_cast<std::size_t>(t) * H;
+            if (!is_tok_valid(t)) {
+                for (int r = 0; r < H; ++r) {
+                    REQUIRE(h_out[off + r] == 0U);
+                }
+            } else {
+                std::vector<std::uint16_t> got_t(h_out.begin() + off, h_out.begin() + off + H);
+                std::vector<double> ref_t(ref_out.begin() + off, ref_out.begin() + off + H);
+                const auto m = compare_bf16_vs_f64(got_t, ref_t);
+                CHECK(m.rel_l2 < 0.015);
+            }
+        }
+    }
+}
