@@ -21,10 +21,8 @@ namespace ninfer::models::qwen4 {
 namespace {
 
 template <class Arena>
-ResidualContinuation allocate_frame(Arena& a, int h, int m) {
-    constexpr int s = ops::kHcStreams;
-    return {a.alloc_tensor(DType::BF16, {h, s, m}), a.alloc_tensor(DType::BF16, {h, m}),
-            a.alloc_tensor(DType::FP32, {s, m}), a.alloc_tensor(DType::BF16, {h, s, m})};
+ResidualContinuation allocate_residual(Arena& a, int h, int m) {
+    return {a.alloc_tensor(DType::BF16, {h, ops::kHcStreams, m})};
 }
 
 ops::QsaTailStateView qsa_tail(const Qwen4ContextLayout& ctx, const ops::StateImageBatchView& state,
@@ -135,12 +133,12 @@ struct HcPartition {
 
 std::size_t ResidualContinuation::bytes(int hidden, int tokens) {
     SizingArena a;
-    (void)allocate_frame(a, hidden, tokens);
+    (void)allocate_residual(a, hidden, tokens);
     return a.peak_bytes();
 }
 
 ResidualContinuation ResidualContinuation::allocate(WorkspaceArena& a, int hidden, int tokens) {
-    return allocate_frame(a, hidden, tokens);
+    return allocate_residual(a, hidden, tokens);
 }
 
 Qwen4ReplayLayout plan_qwen4_replay_records(const TextConfig& c, const Qwen4ContextLayout& ctx,
@@ -253,53 +251,102 @@ Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextL
     }
 }
 
-std::size_t Qwen4TextExecutor::workspace_bytes(int m, int batch) const {
+std::size_t Qwen4TextExecutor::workspace_bytes(int m, int batch,
+                                               int max_inline_residual_tokens) const {
     const auto& c = cfg_.text;
     const int h   = int(c.hidden_size);
-    SizingArena a;
-    // Batched offsets, default row lengths, length scalar and first logical positions.
-    (void)a.alloc_tensor(DType::I32, {batch});
-    (void)a.alloc_tensor(DType::I32, {batch});
-    (void)a.alloc_tensor(DType::I32, {1});
-    (void)a.alloc_tensor(DType::I32, {batch});
-    (void)allocate_frame(a, h, m);
-    (void)a.alloc_tensor(DType::BF16, {h, m});
-    (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m});
-    std::size_t peak = 0, hc = 0;
-    if (w_.owns_ple_layer) peak = ple_workspace_bytes(c, w_.ple, m, batch);
+    const int inline_res =
+        max_inline_residual_tokens < 0 ? m : std::min(m, std::max(0, max_inline_residual_tokens));
+    const int n = int(std::max(rank_.sp.size, rank_.pcp.size));
+
+    std::size_t ple_ws = 0, subblock_peak = 0, max_ffn = 0, fresh_hc = 0, combine_hc = 0;
+    if (w_.owns_ple_layer) ple_ws = ple_workspace_bytes(c, w_.ple, m, batch);
     for (std::size_t i = 0; i < w_.layers.size(); ++i) {
         const auto& l    = w_.layers[i];
         const auto& att  = l.attention_hc;
         const auto& ff   = l.ffn_hc;
         const bool fresh = i == 0 || (w_.owns_ple_layer && l.global_layer_idx == c.ple->layer);
-        hc               = std::max(
-            {hc,
-             fresh ? ops::hc_mix_workspace_capacity_bytes(att.mix, h, 1, m, {att.policy})
-                                 : ops::hc_combine_mix_workspace_capacity_bytes(att.mix, h, 1, m, {att.policy}),
-                           ops::hc_combine_mix_workspace_capacity_bytes(ff.mix, h, 1, m, {ff.policy})});
-        peak = std::max({peak,
-                         l.kind == MixerKind::Gdn
-                             ? gdn_workspace_bytes(c, ctx_, l.gdn, m, batch)
-                             : qsa_workspace_bytes(c, l.qsa, ctx_.main_kv_format, m, batch),
-                         ffn_workspace_bytes(c, l.dense, l.moe, rank_, m, moe_workspace_[i])});
+        if (fresh) {
+            fresh_hc = std::max(
+                fresh_hc, ops::hc_mix_workspace_capacity_bytes(att.mix, h, 1, m, {att.policy}));
+        } else {
+            combine_hc = std::max(combine_hc, ops::hc_combine_mix_workspace_capacity_bytes(
+                                                  att.mix, h, 1, m, {att.policy}));
+        }
+        combine_hc = std::max(
+            combine_hc, ops::hc_combine_mix_workspace_capacity_bytes(ff.mix, h, 1, m, {ff.policy}));
+        const std::size_t mixer_ws =
+            l.kind == MixerKind::Gdn
+                ? gdn_workspace_bytes(c, ctx_, l.gdn, m, batch)
+                : qsa_workspace_bytes(c, l.qsa, ctx_.main_kv_format, m, batch);
+        const std::size_t ffn_ws =
+            ffn_workspace_bytes(c, l.dense, l.moe, rank_, m, moe_workspace_[i]);
+        max_ffn       = std::max(max_ffn, ffn_ws);
+        subblock_peak = std::max({subblock_peak, mixer_ws, ffn_ws});
     }
     if (w_.owns_lm_head) {
-        hc = std::max(hc, ops::hc_combine_mix_workspace_capacity_bytes(w_.final_hc.mix, h, 1, m,
-                                                                       {w_.final_hc.policy}));
+        combine_hc = std::max(combine_hc, ops::hc_combine_mix_workspace_capacity_bytes(
+                                              w_.final_hc.mix, h, 1, m, {w_.final_hc.policy}));
     }
+
+    auto gather_ws = [&](int rows, std::size_t inner_ws) -> std::size_t {
+        if (n <= 1) return inner_ws;
+        const int seg = m > 0 ? 1 + (m - 1) / n : 0;
+        const int pad = seg * n;
+        SizingArena g;
+        (void)g.alloc_tensor(DType::BF16, {rows, seg});
+        if (inner_ws > 0) {
+            auto tmp = g.scope();
+            (void)g.alloc_bytes(inner_ws);
+        }
+        (void)g.alloc_tensor(DType::BF16, {rows, pad});
+        return g.peak_bytes();
+    };
+
+    SizingArena a;
+    // Zero-source path allocates zero [H, slot] + out [H, slot] + FFN workspace.
     {
-        auto scope = a.scope();
-        (void)a.alloc_bytes(peak);
+        auto zsc = a.scope();
+        (void)a.alloc_tensor(DType::BF16, {h, m});
+        (void)a.alloc_tensor(DType::BF16, {h, m});
+        (void)a.alloc_bytes(max_ffn);
     }
-    const int n = int(std::max(rank_.sp.size, rank_.pcp.size));
-    if (n > 1) {
+    // Normal path: persistent per-step tensors plus mutually disjoint sub-scopes.
+    {
+        auto nsc = a.scope();
+        // Batched offsets, default row lengths, length scalar and first logical positions.
+        (void)a.alloc_tensor(DType::I32, {batch});
+        (void)a.alloc_tensor(DType::I32, {batch});
+        (void)a.alloc_tensor(DType::I32, {1});
+        (void)a.alloc_tensor(DType::I32, {batch});
+        if (inline_res > 0) (void)a.alloc_tensor(DType::BF16, {h, ops::kHcStreams, inline_res});
+        (void)a.alloc_tensor(DType::BF16, {h, m});               // prev_out
+        (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m}); // prev_inj
+        (void)a.alloc_tensor(DType::BF16, {h, m});               // x
+        (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m}); // att_inj
+        // Init / PLE fresh-mix scope: next_norm_in only lives through run_ple and fresh hc_mix.
+        {
+            auto scope = a.scope();
+            (void)a.alloc_tensor(DType::BF16, {h, ops::kHcStreams, m});
+            (void)a.alloc_bytes(
+                std::max(w_.owns_ple_layer ? ple_ws : 0U, gather_ws(h, fresh_hc)));
+        }
+        // Layer mixer / FFN sub-blocks run without next_norm_in.
+        {
+            auto scope = a.scope();
+            (void)a.alloc_bytes(subblock_peak);
+        }
+        // Subsequent attention_hc / ffn_hc / final_hc combine-mix runs without next_norm_in.
+        {
+            auto scope = a.scope();
+            (void)a.alloc_bytes(gather_ws(h, combine_hc));
+        }
         // At most one partial segment per rank. The widest gather is the PP or MTP residual.
-        auto scope = a.scope();
-        (void)a.alloc_tensor(DType::BF16, {int(c.residual_width()), m});
-        (void)a.alloc_tensor(DType::BF16, {int(c.residual_width()), m + n - 1});
+        if (n > 1) {
+            auto scope = a.scope();
+            (void)a.alloc_bytes(gather_ws(int(c.residual_width()), 0U));
+        }
     }
-    if (n > 1) (void)a.alloc_tensor(DType::BF16, {h, m});
-    (void)a.alloc_bytes(hc);
     return a.peak_bytes();
 }
 
@@ -359,13 +406,37 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
     const int m = step.tokens();
     if (m <= 0 || (in.slot_tokens && in.slot_tokens < m))
         throw std::invalid_argument("Qwen4 invalid token count or collective slot");
-    auto frame       = saved ? *saved : ResidualContinuation::allocate(ws, h, m);
+    auto residual    = saved ? saved->residual : ws.alloc_tensor(DType::BF16, {h, s, m});
+    auto prev_out    = ws.alloc_tensor(DType::BF16, {h, m});
+    auto prev_inj    = ws.alloc_tensor(DType::FP32, {s, m});
     auto x           = ws.alloc_tensor(DType::BF16, {h, m});
     auto att_inj     = ws.alloc_tensor(DType::FP32, {s, m});
     const auto& pipe = comm_.pipeline_exec ? *comm_.pipeline_exec : exec;
+    auto* group      = rank_.sp.size > 1
+                           ? comm_.sp_group
+                           : (rank_.pcp.size > 1 ? comm_.pcp_group : nullptr);
+    HcPartition part(m, nullptr);
+    auto mix = [&](const HcWeights& hc, const Tensor& fresh_norm_in, Tensor prev, Tensor next) {
+        part.gather(x, ws, exec, [&](Tensor local) {
+            auto inj = part.local(next);
+            if (fresh_norm_in.data) {
+                ops::hc_mix(part.local(fresh_norm_in, 2), hc.mix, ws, local, inj, exec,
+                            {hc.policy});
+            } else {
+                auto res_loc = part.local(residual, 2);
+                ops::hc_combine_mix(res_loc, part.local(prev_out), part.local(prev),
+                                    hc.norm.view({h, s}), c.rms_norm_eps, hc.mix, ws, res_loc,
+                                    local, inj, exec, {hc.policy});
+            }
+        });
+    };
+    bool layer0_mixed = false;
     if (range != Range::Suffix) {
+        auto init_scope = ws.scope();
         const auto norm = w_.layers.front().attention_hc.norm.view({h, s});
+        Tensor next_norm_in;
         if (w_.owns_embedding) {
+            next_norm_in = ws.alloc_tensor(DType::BF16, {h, s, m});
             if constexpr (ragged) {
                 if (in.external_embed_in.data) {
                     copy_bytes_async(x.memory_span(), in.external_embed_in.const_memory_span(),
@@ -378,15 +449,15 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
             } else {
                 ops::embedding(in.token_ids.view({m}), w_.token_embedding, x, exec);
             }
-            ops::hc_expand_norm(x, norm, c.rms_norm_eps, frame.residual, frame.next_norm_in, exec);
+            ops::hc_expand_norm(x, norm, c.rms_norm_eps, residual, next_norm_in, exec);
         } else {
             if (in.external_hidden_in.data) {
-                copy_bytes_async(frame.residual.memory_span(),
+                copy_bytes_async(residual.memory_span(),
                                  in.external_hidden_in.const_memory_span(), exec);
             } else if (comm_.stage_rt) {
                 std::array<MemorySpan, 4> fields{};
                 std::size_t n_fields = 0U;
-                fields[n_fields++]   = frame.residual.memory_span();
+                fields[n_fields++]   = residual.memory_span();
                 if (step.rope_positions.numel() == 3LL * m) {
                     fields[n_fields++] = step.rope_positions.memory_span();
                     if (previous_rope.data) { fields[n_fields++] = previous_rope.memory_span(); }
@@ -400,8 +471,7 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                     fields[n_fields++] = in.dflash_relay_buf.memory_span().subspan(0U, in_bytes);
                 }
                 if (n_fields == 1U) {
-                    comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, frame.residual, pipe,
-                                                         exec);
+                    comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, residual, pipe, exec);
                 } else {
                     comm_.stage_rt->recv_from_prev_stage_multi(
                         in.microbatch_id, std::span<const MemorySpan>(fields.data(), n_fields),
@@ -409,15 +479,18 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                 }
             } else
                 throw std::invalid_argument("Qwen4 missing pipeline input");
-            if (split != 0)
-                ops::hc_grouped_rmsnorm(frame.residual, norm, c.rms_norm_eps, frame.next_norm_in,
-                                        exec);
+            if (split != 0) {
+                next_norm_in = ws.alloc_tensor(DType::BF16, {h, s, m});
+                ops::hc_grouped_rmsnorm(residual, norm, c.rms_norm_eps, next_norm_in, exec);
+            }
+        }
+        if (end > 0 && split != 0) {
+            const auto& l0 = w_.layers[0];
+            if (l0.global_layer_idx >= c.sp_start_layer()) part = HcPartition(m, group);
+            mix(l0.attention_hc, next_norm_in, prev_inj, att_inj);
+            layer0_mixed = true;
         }
     }
-    auto* group = rank_.sp.size > 1
-                      ? comm_.sp_group
-                      : (rank_.pcp.size > 1 ? comm_.pcp_group : nullptr);
-    HcPartition part(m, nullptr);
     Tensor relay_buf  = in.dflash_relay_buf;
     std::uint32_t gdn = 0, qsa = 0;
     for (std::size_t i = 0; i < end; ++i) {
@@ -425,25 +498,16 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         const auto ord = l.kind == MixerKind::Gdn ? gdn++ : qsa++;
         if (i < first) continue;
         if (i == split) {
+            auto ple_scope    = ws.scope();
+            auto next_norm_in = ws.alloc_tensor(DType::BF16, {h, s, m});
             run_ple(c, ctx_, w_.ple, l.attention_hc, step, in.state, in.token_ids, embedding, comm_,
-                    replay ? &replay->ple : nullptr, frame, ws, exec);
+                    replay ? &replay->ple : nullptr, residual, next_norm_in, ws, exec);
+            if (l.global_layer_idx >= c.sp_start_layer()) part = HcPartition(m, group);
+            mix(l.attention_hc, next_norm_in, prev_inj, att_inj);
+        } else {
+            if (l.global_layer_idx >= c.sp_start_layer()) part = HcPartition(m, group);
+            if (!(i == 0 && layer0_mixed)) { mix(l.attention_hc, {}, prev_inj, att_inj); }
         }
-        if (l.global_layer_idx >= c.sp_start_layer()) part = HcPartition(m, group);
-        auto mix = [&](const HcWeights& hc, bool fresh, Tensor prev, Tensor next) {
-            part.gather(x, ws, exec, [&](Tensor local) {
-                auto inj = part.local(next);
-                if (fresh) {
-                    ops::hc_mix(part.local(frame.next_norm_in, 2), hc.mix, ws, local, inj, exec,
-                                {hc.policy});
-                } else {
-                    auto residual = part.local(frame.residual, 2);
-                    ops::hc_combine_mix(residual, part.local(frame.prev_out), part.local(prev),
-                                        hc.norm.view({h, s}), c.rms_norm_eps, hc.mix, ws, residual,
-                                        local, inj, exec, {hc.policy});
-                }
-            });
-        };
-        mix(l.attention_hc, i == 0 || i == split, frame.prev_inj, att_inj);
         if (dflash_relay_.active) {
             if (relay_buf.data && l.global_layer_idx < dflash_relay_.layer_to_relay_slot.size()) {
                 const auto plane = dflash_relay_.layer_to_relay_slot[l.global_layer_idx];
@@ -458,28 +522,27 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         }
         if (l.kind == MixerKind::Gdn) {
             run_gdn(c, ctx_, l.gdn, x, step, in.state, ord, replay ? &replay->gdn : nullptr,
-                    rank_.tp.size > 1 ? comm_.tp_group : comm_.pcp_group, frame.prev_out, ws, exec);
+                    rank_.tp.size > 1 ? comm_.tp_group : comm_.pcp_group, prev_out, ws, exec);
         } else {
             const QsaCache cache{in.main_kv, in.main_qsa_index, qsa_tail(ctx_, in.state, ord), ord};
             run_qsa(c, l.qsa, x, step, cache,
                     replay ? replay->qsa_layer(ord) : ops::QsaRawRecordWriteView{},
-                    comm_.tp_group, frame.prev_out, ws, exec);
+                    comm_.tp_group, prev_out, ws, exec);
         }
-        mix(l.ffn_hc, false, att_inj, frame.prev_inj);
-        ffn(i, x, frame.prev_out, {step.valid_columns, step.width});
+        mix(l.ffn_hc, {}, att_inj, prev_inj);
+        ffn(i, x, prev_out, {step.valid_columns, step.width});
         // A PLE consumes the unnormalized combined residual, before attention_hc.
         if (w_.owns_ple_layer && i + 1 == split)
-            ops::hc_combine(frame.residual, frame.prev_out, frame.prev_inj, frame.residual, exec);
+            ops::hc_combine(residual, prev_out, prev_inj, residual, exec);
     }
     if (range == Range::Prefix) return;
     if (!w_.owns_lm_head) {
         if (part.count) {
-            auto residual = part.local(frame.residual, 2);
-            ops::hc_combine(residual, part.local(frame.prev_out), part.local(frame.prev_inj),
-                            residual, exec);
+            auto res_loc = part.local(residual, 2);
+            ops::hc_combine(res_loc, part.local(prev_out), part.local(prev_inj), res_loc, exec);
         }
-        auto dst = in.external_hidden_out.data ? in.external_hidden_out : frame.residual;
-        part.publish_residual(frame.residual, dst.view({h * s, m}), ws, exec);
+        auto dst = in.external_hidden_out.data ? in.external_hidden_out : residual;
+        part.publish_residual(residual, dst.view({h * s, m}), ws, exec);
         if (!in.external_hidden_out.data) {
             if (!comm_.stage_rt) throw std::invalid_argument("Qwen4 missing pipeline output");
             std::array<ConstMemorySpan, 4> fields{};
@@ -514,15 +577,15 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
     const auto& hc = w_.final_hc;
     auto final     = hidden.view({h, m});
     part.gather(final, ws, exec, [&](Tensor local) {
-        auto residual = part.local(frame.residual, 2);
-        ops::hc_combine_mix(residual, part.local(frame.prev_out), part.local(frame.prev_inj),
-                            hc.norm.view({h, s}), c.rms_norm_eps, hc.mix, ws, residual, local, exec,
+        auto res_loc = part.local(residual, 2);
+        ops::hc_combine_mix(res_loc, part.local(prev_out), part.local(prev_inj),
+                            hc.norm.view({h, s}), c.rms_norm_eps, hc.mix, ws, res_loc, local, exec,
                             {hc.policy});
     });
     auto conditioning = in.mtp_conditioning_out.data ? in.mtp_conditioning_out.view({h * s, m})
-                                                     : frame.residual.view({h * s, m});
+                                                     : residual.view({h * s, m});
     if (in.mtp_conditioning_out.data || (ragged && ctx_.mtp_conditioning_field_idx != UINT32_MAX))
-        part.publish_residual(frame.residual, conditioning, ws, exec);
+        part.publish_residual(residual, conditioning, ws, exec);
     if constexpr (ragged) {
         ops::scatter_ragged_last_columns(final, in.batch, in.state,
                                          ctx_.state_field(ctx_.sample_hidden_field_idx), 0, exec);

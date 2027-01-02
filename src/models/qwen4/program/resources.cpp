@@ -670,60 +670,111 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
 
     // Account for simultaneously live ragged outputs + vision chunk alongside inner executor peaks.
-    std::size_t llm_ws_bytes = 0U;
+    const bool dflash_handoff   = ple_needs_dflash_handoff(split_ple);
+    std::size_t llm_ws_bytes    = 0U;
+    std::size_t ws_prefix_peak  = 0U;
+    std::size_t ws_suffix_peak  = 0U;
+    std::size_t ws_s1_bytes     = 0U;
+    std::size_t ws_s2_bytes     = 0U;
+    std::size_t ws_s3_bytes     = 0U;
+    std::size_t ws_s4_bytes     = 0U;
     {
         const std::int32_t H = static_cast<std::int32_t>(model_cfg.text.hidden_size);
         const std::int32_t D = static_cast<std::int32_t>(model_cfg.text.residual_width());
         const bool has_vis_b = weights.owns_embedding && vision_active;
-        SizingArena sa;
-        if (has_vis_b) {
-            (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
-            (void)sa.alloc_tensor(DType::I32, {2, max_tok});
-            // History can require separate features when a prompt starts with a pad.
-            (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
-        } else if (forward_history) {
-            (void)sa.alloc_tensor(DType::BF16, {H, max_tok});
-            (void)sa.alloc_tensor(DType::I32, {max_tok});
-        }
-        if (weights.owns_lm_head) { (void)sa.alloc_tensor(DType::BF16, {H, max_tok}); }
-        if (weights.owns_lm_head && mtp_exec) { (void)sa.alloc_tensor(DType::BF16, {D, max_tok}); }
         const std::int32_t max_prefill_relay_toks = static_cast<std::int32_t>(
             dflash_relay.max_prefill_relay_tokens(static_cast<std::size_t>(max_tok),
                                                   static_cast<std::size_t>(max_graph_batch)));
-        if (dflash_relay.needs_relay_buffer()) {
-            (void)sa.alloc_tensor(
-                DType::BF16,
-                {H, max_prefill_relay_toks, static_cast<std::int32_t>(dflash_relay.outgoing_slots)});
-            if (dflash_relay.is_swa_only) {
-                (void)sa.alloc_tensor(DType::I32, {max_prefill_relay_toks});
-                (void)sa.alloc_tensor(DType::I32, {static_cast<std::int32_t>(max_seqs + 1U)});
-                (void)sa.alloc_tensor(DType::I32, {max_prefill_relay_toks});
+        ws_s1_bytes = text_exec->workspace_bytes(max_tok, max_graph_batch, split_ple ? 0 : -1);
+        ws_s2_bytes = mtp_exec ? mtp_exec->workspace_bytes(max_tok, max_graph_batch) : 0U;
+        ws_s3_bytes =
+            dflash_exec ? dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w) : 0U;
+        const std::size_t vocab_ws = common::CoupledVocabExecutor::workspace_bytes(vcfg);
+
+        auto alloc_vision_ws = [&](SizingArena& a) {
+            if (has_vis_b) {
+                (void)a.alloc_tensor(DType::BF16, {H, max_tok});
+                (void)a.alloc_tensor(DType::I32, {2, max_tok});
+                // History can require separate features when a prompt starts with a pad.
+                (void)a.alloc_tensor(DType::BF16, {H, max_tok});
+            } else if (forward_history) {
+                (void)a.alloc_tensor(DType::BF16, {H, max_tok});
+                (void)a.alloc_tensor(DType::I32, {max_tok});
             }
-        }
-        if (weights.owns_lm_head && dflash_exec && !model_cfg.dflash.target_layer_ids.empty()) {
-            const std::int32_t nt =
-                static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size());
-            (void)sa.alloc_tensor(
-                DType::BF16, {nt * H, dflash_relay.active ? max_prefill_relay_toks : max_tok});
-        }
-        {
-            auto s1 = sa.scope();
-            (void)sa.alloc_bytes(text_exec->workspace_bytes(max_tok, max_graph_batch));
-        }
-        if (mtp_exec) {
-            auto s2 = sa.scope();
-            (void)sa.alloc_bytes(mtp_exec->workspace_bytes(max_tok, max_graph_batch));
-        }
-        if (dflash_exec) {
-            auto s3 = sa.scope();
-            (void)sa.alloc_bytes(dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w));
-        }
-        {
-            auto s4 = sa.scope();
-            (void)sa.alloc_tensor(DType::BF16, {H, max_graph_batch});
-            (void)sa.alloc_bytes(2U * max_graph_batch * sizeof(std::int32_t));
-            (void)sa.alloc_tensor(DType::I32, {max_graph_batch});
-            (void)sa.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
+        };
+        auto alloc_relay_win_ws = [&](SizingArena& a, bool need_clipped_batch) {
+            if (!dflash_relay.active || !dflash_relay.is_swa_only) { return; }
+            (void)a.alloc_tensor(DType::I32, {max_prefill_relay_toks});
+            if (need_clipped_batch) {
+                (void)a.alloc_tensor(DType::I32, {static_cast<std::int32_t>(max_seqs + 1U)});
+                (void)a.alloc_tensor(DType::I32, {max_prefill_relay_toks});
+            }
+        };
+        auto alloc_trunk_and_tail_ws = [&](SizingArena& a) {
+            if (weights.owns_lm_head) { (void)a.alloc_tensor(DType::BF16, {H, max_tok}); }
+            if (weights.owns_lm_head && mtp_exec) {
+                (void)a.alloc_tensor(DType::BF16, {D, max_tok});
+            }
+            alloc_relay_win_ws(a, weights.owns_lm_head);
+            if (dflash_relay.needs_relay_buffer() && !dflash_handoff) {
+                (void)a.alloc_tensor(
+                    DType::BF16, {H, max_prefill_relay_toks,
+                                  static_cast<std::int32_t>(dflash_relay.outgoing_slots)});
+            }
+            if (weights.owns_lm_head && dflash_exec && !model_cfg.dflash.target_layer_ids.empty() &&
+                (dflash_relay.active || !dflash_handoff)) {
+                const std::int32_t nt =
+                    static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size());
+                (void)a.alloc_tensor(
+                    DType::BF16, {nt * H, dflash_relay.active ? max_prefill_relay_toks : max_tok});
+            }
+            {
+                auto s1 = a.scope();
+                (void)a.alloc_bytes(ws_s1_bytes);
+            }
+            if (ws_s2_bytes > 0U) {
+                auto s2 = a.scope();
+                (void)a.alloc_bytes(ws_s2_bytes);
+            }
+            if (ws_s3_bytes > 0U) {
+                auto s3 = a.scope();
+                (void)a.alloc_bytes(ws_s3_bytes);
+            }
+            {
+                auto s4          = a.scope();
+                const auto start = a.used_bytes();
+                (void)a.alloc_tensor(DType::BF16, {H, max_graph_batch});
+                (void)a.alloc_bytes(2U * max_graph_batch * sizeof(std::int32_t));
+                (void)a.alloc_tensor(DType::I32, {max_graph_batch});
+                (void)a.alloc_bytes(vocab_ws);
+                ws_s4_bytes = a.used_bytes() - start;
+            }
+        };
+
+        SizingArena sa;
+        if (split_ple) {
+            // Split PLE runs Prefix (execute_ragged) and Suffix (poll_step_progress) in
+            // separate GpuExecutionBackend workspace scopes; vision chunks only live in Prefix.
+            {
+                SizingArena pre_a;
+                alloc_vision_ws(pre_a);
+                if (dflash_handoff) { alloc_relay_win_ws(pre_a, false); }
+                (void)pre_a.alloc_bytes(ws_s1_bytes);
+                ws_prefix_peak = pre_a.peak_bytes();
+                auto pre_sc    = sa.scope();
+                (void)sa.alloc_bytes(ws_prefix_peak);
+            }
+            {
+                SizingArena suf_a;
+                alloc_trunk_and_tail_ws(suf_a);
+                ws_suffix_peak = suf_a.peak_bytes();
+                auto suf_sc    = sa.scope();
+                (void)sa.alloc_bytes(ws_suffix_peak);
+            }
+        } else {
+            alloc_vision_ws(sa);
+            alloc_trunk_and_tail_ws(sa);
+            ws_suffix_peak = sa.peak_bytes();
         }
         llm_ws_bytes = std::max(sa.peak_bytes(), common::ShardedPenaltyState::kChunkBytes);
     }
@@ -835,6 +886,22 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
 
     ws_dev   = DeviceBuffer(config.device_id, ws_bytes);
+    log::debug("memory",
+               "qwen4 workspace breakdown: split_ple=" + std::to_string(split_ple ? 1 : 0) +
+                   " dflash_handoff=" + std::to_string(dflash_handoff ? 1 : 0) +
+                   " prefix=" + std::to_string(ws_prefix_peak >> 20) +
+                   "MiB suffix=" + std::to_string(ws_suffix_peak >> 20) +
+                   "MiB s1=" + std::to_string(ws_s1_bytes >> 20) +
+                   "MiB s2=" + std::to_string(ws_s2_bytes >> 20) +
+                   "MiB s3=" + std::to_string(ws_s3_bytes >> 20) +
+                   "MiB s4=" + std::to_string(ws_s4_bytes >> 20) +
+                   "MiB llm_ws=" + std::to_string(llm_ws_bytes >> 20) +
+                   "MiB vis_ws=" + std::to_string(vision_pool_plan.workspace_bytes >> 20) +
+                   "MiB ws_dev=" + std::to_string(ws_dev.size() >> 20) +
+                   "MiB staging=" + std::to_string(backend_staging_dev_bytes >> 20) +
+                   "MiB (ple_cont=" + std::to_string(ple_cont_dev_bytes >> 20) +
+                   "MiB ple_dflash=" + std::to_string(ple_dflash_dev_bytes >> 20) +
+                   "MiB ple_vis=" + std::to_string(ple_vis_dev_bytes >> 20) + "MiB)");
     // Cold ragged graphs can read padded columns before any warmup has run.
     zero_device_bytes_kernel_async(ws_dev.span(), upload_exec);
     ws_arena = WorkspaceArena(ws_dev.span());
@@ -931,22 +998,39 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                    " offload_moe=" + (offload_moe ? "on" : "off"));
 }
 
-std::size_t Qwen4InstanceState::ple_dflash_buffer_bytes(bool split_ple) const noexcept {
-    if (!split_ple) { return 0U; }
+bool Qwen4InstanceState::ple_needs_dflash_handoff(bool split_ple) const noexcept {
+    if (!split_ple || !weights.owns_ple_layer || !model_cfg.text.ple.has_value()) { return false; }
+    const std::uint32_t ple_layer = model_cfg.text.ple->layer;
     if (dflash_relay.active) {
-        if (!dflash_relay.needs_relay_buffer()) { return 0U; }
+        if (!dflash_relay.needs_relay_buffer()) { return false; }
+        if (dflash_relay.receives_from_prev()) { return true; }
+        for (std::uint32_t lid = weights.stage_layer_begin;
+             lid < ple_layer && lid < dflash_relay.layer_to_relay_slot.size(); ++lid) {
+            if (dflash_relay.layer_to_relay_slot[lid] >= 0) { return true; }
+        }
+        return false;
+    }
+    if (weights.owns_lm_head && dflash_exec != nullptr &&
+        !model_cfg.dflash.target_layer_ids.empty()) {
+        for (const std::uint32_t tid : model_cfg.dflash.target_layer_ids) {
+            const std::uint32_t cap_lid = tid + 1U;
+            if (cap_lid >= weights.stage_layer_begin && cap_lid < ple_layer) { return true; }
+        }
+    }
+    return false;
+}
+
+std::size_t Qwen4InstanceState::ple_dflash_buffer_bytes(bool split_ple) const noexcept {
+    if (!ple_needs_dflash_handoff(split_ple)) { return 0U; }
+    if (dflash_relay.active) {
         const std::size_t max_relay_toks = dflash_relay.max_prefill_relay_tokens(
             static_cast<std::size_t>(max_step_tokens), static_cast<std::size_t>(max_graph_batch));
         return align_up(dflash_relay.buffer_bytes(max_relay_toks), 256U);
     }
-    if (weights.owns_lm_head && dflash_exec != nullptr &&
-        !model_cfg.dflash.target_layer_ids.empty()) {
-        return align_up(static_cast<std::size_t>(model_cfg.dflash.target_layer_ids.size()) *
-                            model_cfg.text.hidden_size *
-                            static_cast<std::size_t>(max_step_tokens) * 2U,
-                        256U);
-    }
-    return 0U;
+    return align_up(static_cast<std::size_t>(model_cfg.dflash.target_layer_ids.size()) *
+                        model_cfg.text.hidden_size *
+                        static_cast<std::size_t>(max_step_tokens) * 2U,
+                    256U);
 }
 
 Qwen4InstanceState::~Qwen4InstanceState() {

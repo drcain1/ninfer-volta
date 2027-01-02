@@ -255,7 +255,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
 
         auto cont          = bind_ple_continuation(N);
-        const auto dev_win = st.dflash_relay.active
+        const auto dev_win = (st.dflash_relay.active && has_df_cap)
                                  ? common::dflash::bind_dflash_ragged_relay_device_window(
                                        relay_win, view.ragged(), /*need_clipped_batch=*/false, ws,
                                        exec)

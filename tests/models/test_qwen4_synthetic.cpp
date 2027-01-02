@@ -5543,3 +5543,366 @@ TEST_CASE("Qwen4 TP=2 shards DFlash2 feature_projection and matches TP=1 materia
     CHECK(s0_out[0].proposed_drafts == 3U);
     CHECK(!s0_out[0].generated_tokens.empty());
 }
+
+TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-chunk prefill safely") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
+
+    const std::string pid = std::to_string(::getpid());
+    const TempArtifact file_l1{std::filesystem::temp_directory_path() /
+                               ("qwen4_split_ws_l1_" + pid + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file_l1.path, /*is_moe=*/true, /*fused6_qsa=*/true,
+                                          /*include_mtp=*/true, /*include_dflash2=*/true, {},
+                                          /*dedicated=*/false, /*include_vision=*/true);
+
+    // 1. Direct Qwen4TextExecutor::workspace_bytes shrinks by exact ResidualContinuation delta,
+    //    and exact-sized split workspace executes full-chunk ragged + batched with 0xFF poison.
+    {
+        artifact::Reader reader(file_l1.path);
+        const auto cfg = parse_config(reader);
+        const auto res = load_embedded_resources(reader);
+        const auto params = ple::load_lookup_parameters(reader, cfg.text, res.ple_hash_controls);
+        const auto topo   = model::build_topology({});
+        DeviceContext device(0);
+        const auto exec = device.compute_view();
+
+        Qwen4LoadOptions lopts{};
+        lopts.load_device_ple   = true;
+        lopts.ple_device_shards = ple::compute_device_shard_assignment(cfg.text, topo, 0, 4);
+        lopts.ple_total_shards  = 4;
+        const auto weights      = load_weights(reader, cfg, topo, 0, 0, exec, lopts, &params);
+        const auto ctx          = build_context_layout(cfg, topo, 0, ContextBuildOptions{});
+
+        constexpr int m     = 64;
+        constexpr int batch = 2;
+        const int h         = static_cast<int>(cfg.text.hidden_size);
+
+        ParallelCommBindings groups{};
+        groups.ple_hash = params.hash.to_ops();
+        Qwen4TextExecutor text_exec(cfg, ctx, weights, topo, 0, groups, m, batch);
+
+        const std::size_t res_bytes     = ResidualContinuation::bytes(h, m);
+        const std::size_t expected_res =
+            align_up(static_cast<std::size_t>(h) * ops::kHcStreams * m * 2U, 256U);
+        CHECK(res_bytes == expected_res);
+
+        const std::size_t ws_full  = text_exec.workspace_bytes(m, batch);
+        const std::size_t ws_split = text_exec.workspace_bytes(m, batch, 0);
+        CHECK(ws_full == ws_split + res_bytes);
+
+        // Execute full-chunk N=m split prefill inside an exact-sized ws_split buffer (zero pad).
+        DeviceBuffer split_scratch(0, ws_split);
+        DeviceBuffer full_scratch(0, ws_full);
+        DeviceBuffer cont_buf(0, res_bytes);
+        DeviceBuffer io_buf(0, 4U << 20);
+        WorkspaceArena split_ws(split_scratch.span());
+        WorkspaceArena full_ws(full_scratch.span());
+        WorkspaceArena io(io_buf.span());
+
+        FixedAuxPoolSpec aux_spec{};
+        aux_spec.schema            = ctx.compiled;
+        aux_spec.max_active_seqs   = batch;
+        aux_spec.max_logical_pages = 2;
+        const auto aux_plan        = plan_fixed_aux_pool(aux_spec);
+        DeviceBuffer aux_dev(0, aux_plan.device_bytes);
+        FixedAuxPool aux_pool(aux_plan, aux_dev.span());
+        const auto stride = ctx.compiled.state_image->stride_bytes;
+        const auto image  = ctx.compiled.state_image->image_bytes;
+        std::size_t bytes = stride * 4U * batch;
+        for (const auto& track : ctx.compiled.paged_tracks) {
+            for (int r = 0; r < batch; ++r) {
+                for (int pg = 0; pg < 2; ++pg) {
+                    const int page = static_cast<int>(bytes / 256U);
+                    auto table     = aux_pool.device_page_table_span(track.track_id);
+                    copy_bytes(table.subspan((r * 2 + pg) * 4U, 4U),
+                               {reinterpret_cast<const std::byte*>(&page), 4U, MemoryKind::Cpu},
+                               exec);
+                    bytes += track.stride_bytes;
+                }
+            }
+        }
+        DeviceBuffer arena(0, bytes);
+        arena.fill();
+
+        auto upload_i32 = [&](const std::vector<std::int32_t>& vals) {
+            auto t = io.alloc_tensor(DType::I32, {static_cast<int>(vals.size())});
+            copy_bytes(t.memory_span(),
+                       {reinterpret_cast<const std::byte*>(vals.data()),
+                        vals.size() * sizeof(std::int32_t), MemoryKind::Cpu},
+                       exec);
+            return t;
+        };
+        auto upload_i64 = [&](const std::vector<std::int64_t>& vals) {
+            auto t = io.alloc_tensor(DType::I64, {static_cast<int>(vals.size())});
+            copy_bytes(t.memory_span(),
+                       {reinterpret_cast<const std::byte*>(vals.data()),
+                        vals.size() * sizeof(std::int64_t), MemoryKind::Cpu},
+                       exec);
+            return t;
+        };
+
+        std::vector<std::int32_t> toks(m), pos(m);
+        for (int i = 0; i < m; ++i) {
+            toks[static_cast<std::size_t>(i)] = (i * 7 + 3) % 120 + 2;
+            pos[static_cast<std::size_t>(i)]  = i < 32 ? i : (i - 32);
+        }
+        RaggedTextStepInput rin{};
+        rin.token_ids      = upload_i32(toks);
+        rin.batch          = {upload_i32({0, 32, m}), upload_i32({0, 1}), upload_i32(pos), batch, m,
+                              32};
+        rin.main_kv        = ctx.bind_paged_track(ctx.main_kv_track_id, arena.span(), aux_pool);
+        rin.main_qsa_index = ctx.bind_paged_track(ctx.main_qsa_index_track_id, arena.span(), aux_pool);
+        rin.state          = {arena.span(), upload_i64({-1, -1}),
+                              upload_i64({0, static_cast<std::int64_t>(stride)}), image, batch};
+
+        Tensor full_h  = io.alloc_tensor(DType::BF16, {h, m});
+        Tensor split_h = io.alloc_tensor(DType::BF16, {h, m});
+        text_exec.forward_ragged(rin, full_h, full_ws, exec);
+
+        rin.state = {arena.span(), upload_i64({-1, -1}),
+                     upload_i64({static_cast<std::int64_t>(2U * stride),
+                                 static_cast<std::int64_t>(3U * stride)}),
+                     image, batch};
+        Tensor ple_emb = io.alloc_tensor(DType::BF16, {static_cast<int>(cfg.text.ple->embedding), m});
+        ops::ngram_embedding_lookup(rin.token_ids, rin.batch,
+                                    {rin.state, ctx.state_field(ctx.ple_raw_tail_field_idx)},
+                                    *groups.ple_hash, cfg.text.ple->eos_token_id,
+                                    weights.ple.device_shards, ple_emb, exec);
+        WorkspaceArena cont_arena(cont_buf.span());
+        auto cont = ResidualContinuation::allocate(cont_arena, h, m);
+        text_exec.forward_ragged_prefix(rin, cont, split_ws, exec);
+        fill_bytes_async(split_scratch.span(), 0xFF, exec);
+        text_exec.forward_ragged_suffix(rin, cont, ple_emb, split_h, split_ws, exec);
+        device.synchronize();
+
+        const auto ref_words = q4_download<std::uint16_t>(full_h.const_memory_span(), exec);
+        const auto spl_words = q4_download<std::uint16_t>(split_h.const_memory_span(), exec);
+        CHECK(ref_words == spl_words);
+    }
+
+    // 2. Build a second artifact with PLE on layer 2 so DFlash target [0, 2] (captures at [1, 3])
+    //    crosses the PLE boundary (ple_needs_dflash_handoff == true).
+    const TempArtifact file_l2{std::filesystem::temp_directory_path() /
+                               ("qwen4_split_ws_l2_" + pid + ".ninfer")};
+    {
+        artifact::Reader reader(file_l1.path);
+        const auto& dir      = reader.directory();
+        std::string text_cfg = dir.component("text").config.dump();
+        const auto pos       = text_cfg.find(R"("ple_layer_ids":[1])");
+        REQUIRE(pos != std::string::npos);
+        text_cfg.replace(pos, std::strlen(R"("ple_layer_ids":[1])"), R"("ple_layer_ids":[2])");
+
+        Qwen4SynthBuilder b;
+        std::unordered_map<std::string, std::string> id_map;
+        for (const auto& obj : dir.objects) {
+            if (auto* t = std::get_if<artifact::TensorObject>(&obj)) {
+                const auto elem_sz = t->format == "bf16" ? 2U : 4U;
+                const auto new_id  = b.add_tensor_obj(t->shape, t->format, elem_sz);
+                id_map.emplace(t->id, new_id);
+                reader.read_into(t->offset,
+                                 std::span<std::byte>(b.payload.data() + b.objs.back().offset,
+                                                      static_cast<std::size_t>(b.objs.back().bytes)));
+            }
+        }
+        for (const auto& [name, binding] : dir.bindings) {
+            std::string renamed = name;
+            if (renamed.starts_with("text/layers/1/ple/")) {
+                renamed.replace(0, std::strlen("text/layers/1/ple/"), "text/layers/2/ple/");
+            }
+            Qwen4SynthBuilder::Bind bind{std::move(renamed), {}, {}};
+            if (binding.whole_object) {
+                bind.single_obj = id_map.at(dir.tensor(binding.parts.front().object).id);
+            } else {
+                for (const auto& p : binding.parts)
+                    bind.parts.push_back({id_map.at(dir.tensor(p.object).id), p.begin, p.end});
+            }
+            b.bindings.push_back(std::move(bind));
+        }
+        for (const auto& [role, handle] : dir.component("text").resources) {
+            b.add_resource(role, reader.read_object(handle));
+        }
+        b.add_model_uses();
+        const std::string extra =
+            R"("dflash2":{"target":"text","config":)" + dir.component("dflash2").config.dump() +
+            R"(,"resources":{}})";
+        b.write_to(file_l2.path, text_cfg, extra);
+    }
+
+    const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
+    const auto split_placement = is_uma ? model::NgramPlacement::Disk : model::NgramPlacement::Host;
+
+    // 3. Full Qwen4InstanceState execution across DFlash2 (no-handoff & handoff), MTP, and Vision
+    //    at full-chunk N = max_prefill_tokens + packed ragged + decode + speculative verify.
+    struct InstanceCase {
+        const char* label;
+        const std::filesystem::path* artifact;
+        model::SpeculativeKind spec;
+        bool vision;
+        bool expect_dflash_handoff;
+    };
+    const std::array<InstanceCase, 4> cases{{
+        {"dflash2_no_handoff_novis", &file_l1.path, model::SpeculativeKind::DFlash, false, false},
+        {"dflash2_no_handoff_vis", &file_l1.path, model::SpeculativeKind::DFlash, true, false},
+        {"dflash2_with_handoff", &file_l2.path, model::SpeculativeKind::DFlash, false, true},
+        {"mtp_vis", &file_l1.path, model::SpeculativeKind::Mtp, true, false},
+    }};
+
+    for (const auto& tc : cases) {
+        CAPTURE(tc.label);
+        auto make_opts = [&](model::NgramPlacement placement) {
+            model::ModelLoadOptions opt{};
+            opt.artifact_path          = tc.artifact->string();
+            opt.ngram_placement        = placement;
+            opt.speculative            = tc.spec;
+            opt.draft_tokens           = 3U;
+            opt.proposal_head          = model::ProposalHeadMode::Main;
+            opt.max_batch_size         = 2U;
+            opt.max_prefill_tokens     = 64U;
+            opt.max_context_tokens     = 256U;
+            opt.enable_warmup          = false;
+            opt.enable_graph           = false;
+            opt.enable_decode_overlap  = false;
+            opt.enable_vision          = tc.vision;
+            opt.kv_quant               = model::KvQuantKind::Bf16;
+            opt.memory.kv_cache_budget = 32U << 20;
+            if (tc.vision) { opt.memory.vision_memory_budget = 8U << 20; }
+            return opt;
+        };
+
+        Qwen4InstanceState dev_st(make_opts(model::NgramPlacement::Device));
+        Qwen4InstanceState spl_st(make_opts(split_placement));
+
+        CHECK(spl_st.ple_needs_dflash_handoff(true) == tc.expect_dflash_handoff);
+        CHECK((spl_st.step_executor->ple_dflash_cap_dev.size() > 0U) == tc.expect_dflash_handoff);
+        CHECK(spl_st.step_executor->ple_cont_dev.size() ==
+              align_up(ResidualContinuation::bytes(
+                           static_cast<int>(spl_st.model_cfg.text.hidden_size),
+                           spl_st.max_step_tokens),
+                       256U));
+        if (!tc.vision) { CHECK(spl_st.ws_dev.size() < dev_st.ws_dev.size()); }
+
+        auto run_sequence = [](Qwen4InstanceState& st) {
+            const auto& desc            = st.runtime_desc;
+            const std::size_t st_stride = align_up(desc.model_spec.context_schema.device_state_bytes, 256U);
+            const int max_tok           = st.max_step_tokens;
+            std::vector<TokenId> full_prompt(static_cast<std::size_t>(max_tok));
+            for (int i = 0; i < max_tok; ++i) {
+                full_prompt[static_cast<std::size_t>(i)] = static_cast<TokenId>((i * 11 + 5) % 100 + 2);
+            }
+
+            // (a) Full-chunk single-sequence prefill (N == max_step_tokens)
+            model::StepCommand pre{};
+            pre.step_id       = 1U;
+            pre.flight_slot   = 0U;
+            pre.mode          = model::StepMode::Prefill;
+            pre.context_patch = make_synth_slot_patch(desc, 4U, 4U);
+            {
+                model::SequenceStepWork w{};
+                w.request_id        = 1U;
+                w.seq_id            = 1U;
+                w.table_row         = 0U;
+                w.token_offset      = 0U;
+                w.token_count       = static_cast<std::uint32_t>(max_tok);
+                w.input_tokens      = full_prompt;
+                w.ngram_history_ids = {-1, -1};
+                w.zero_init_state   = true;
+                w.src_state_offset  = context::kInvalidByteOffset;
+                w.dst_state_offset  = 0U;
+                w.sample            = true;
+                pre.work.push_back(std::move(w));
+            }
+            const auto pre_out = run_backend_step_blocking(*st.gpu_backend, pre);
+            REQUIRE(pre_out.size() == 1U);
+            REQUIRE(pre_out[0].generated_tokens.size() == 1U);
+
+            // (b) Full-chunk packed 2-sequence ragged prefill (N == max_step_tokens)
+            model::StepCommand packed{};
+            packed.step_id     = 2U;
+            packed.flight_slot = 0U;
+            packed.mode        = model::StepMode::Prefill;
+            for (std::uint32_t r = 0; r < 2U; ++r) {
+                model::SequenceStepWork w{};
+                w.request_id        = 10U + r;
+                w.seq_id            = 10U + r;
+                w.table_row         = 1U + r;
+                w.token_offset      = 0U;
+                w.token_count       = static_cast<std::uint32_t>(max_tok / 2);
+                w.input_tokens.assign(full_prompt.begin() + r * (max_tok / 2),
+                                      full_prompt.begin() + (r + 1U) * (max_tok / 2));
+                w.ngram_history_ids = {-1, -1};
+                w.zero_init_state   = true;
+                w.src_state_offset  = context::kInvalidByteOffset;
+                w.dst_state_offset  = static_cast<std::uint64_t>(1U + r) * st_stride;
+                w.sample            = true;
+                packed.work.push_back(std::move(w));
+            }
+            const auto packed_out = run_backend_step_blocking(*st.gpu_backend, packed);
+            REQUIRE(packed_out.size() == 2U);
+
+            // (c) Plain batched decode on seq 0
+            model::StepCommand dec{};
+            dec.step_id        = 3U;
+            dec.flight_slot    = 0U;
+            dec.mode           = model::StepMode::Decode;
+            dec.is_decode_step = true;
+            {
+                model::SequenceStepWork w{};
+                w.request_id        = 1U;
+                w.seq_id            = 1U;
+                w.kind              = model::SequenceWorkKind::Decode;
+                w.table_row         = 0U;
+                w.token_offset      = static_cast<std::uint32_t>(max_tok);
+                w.token_count       = 1U;
+                w.input_tokens      = {pre_out[0].generated_tokens[0]};
+                w.ngram_history_ids = {full_prompt[full_prompt.size() - 2U], full_prompt.back()};
+                w.zero_init_state   = false;
+                w.src_state_offset  = 0U;
+                w.dst_state_offset  = 0U;
+                w.sample            = true;
+                dec.work.push_back(std::move(w));
+            }
+            const auto dec_out = run_backend_step_blocking(*st.gpu_backend, dec);
+            REQUIRE(dec_out.size() == 1U);
+            REQUIRE(dec_out[0].generated_tokens.size() == 1U);
+
+            // (d) Speculative verify on seq 0
+            model::StepCommand sv{};
+            sv.step_id        = 4U;
+            sv.flight_slot    = 0U;
+            sv.mode           = model::StepMode::SpeculativeVerify;
+            sv.is_decode_step = true;
+            sv.verify_width   = 4U;
+            {
+                model::SequenceStepWork w{};
+                w.request_id        = 1U;
+                w.seq_id            = 1U;
+                w.kind              = model::SequenceWorkKind::SpecVerify;
+                w.table_row         = 0U;
+                w.token_offset      = static_cast<std::uint32_t>(max_tok + 1);
+                w.token_count       = 1U;
+                w.input_tokens      = {dec_out[0].generated_tokens[0]};
+                w.ngram_history_ids = {full_prompt.back(), pre_out[0].generated_tokens[0]};
+                w.zero_init_state   = false;
+                w.src_state_offset  = 0U;
+                w.dst_state_offset  = 3U * st_stride;
+                w.draft_budget      = 3U;
+                w.sample            = true;
+                sv.work.push_back(std::move(w));
+            }
+            const auto sv_out = run_backend_step_blocking(*st.gpu_backend, sv);
+            REQUIRE(sv_out.size() == 1U);
+            REQUIRE(!sv_out[0].generated_tokens.empty());
+
+            std::vector<TokenId> trace;
+            trace.push_back(pre_out[0].generated_tokens[0]);
+            trace.push_back(packed_out[0].generated_tokens[0]);
+            trace.push_back(packed_out[1].generated_tokens[0]);
+            trace.push_back(dec_out[0].generated_tokens[0]);
+            for (const auto tok : sv_out[0].generated_tokens) { trace.push_back(tok); }
+            return trace;
+        };
+
+        const auto dev_trace = run_sequence(dev_st);
+        const auto spl_trace = run_sequence(spl_st);
+        CHECK(spl_trace == dev_trace);
+    }
+}

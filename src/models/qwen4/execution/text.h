@@ -38,10 +38,7 @@ struct ParallelCommBindings {
 // Borrowed from a slot that survives the asynchronous PLE handoff. No workspace
 // view is kept across calls. Prefix publishes the combined, pre-PLE residual.
 struct ResidualContinuation {
-    Tensor residual;     // BF16 [H,4,M]
-    Tensor prev_out;     // BF16 [H,M]
-    Tensor prev_inj;     // FP32 [4,M]
-    Tensor next_norm_in; // BF16 [H,4,M]
+    Tensor residual; // BF16 [H,4,M]
 
     [[nodiscard]] static std::size_t bytes(int hidden, int tokens);
     [[nodiscard]] static ResidualContinuation allocate(WorkspaceArena&, int hidden, int tokens);
@@ -119,7 +116,11 @@ public:
                       common::dflash::DFlashPpRelayPlan dflash_relay = {});
 
     // max_tokens bounds the flattened tokens N or W*B, including collective padding.
-    [[nodiscard]] std::size_t workspace_bytes(int max_tokens, int max_batch) const;
+    // max_inline_residual_tokens bounds tokens executed without an external ResidualContinuation
+    // (saved == nullptr); pass 0 when every non-zero-source call passes a continuation, or -1 for
+    // max_tokens.
+    [[nodiscard]] std::size_t workspace_bytes(int max_tokens, int max_batch,
+                                              int max_inline_residual_tokens = -1) const;
     void forward_ragged(const RaggedTextStepInput&, Tensor& hidden_out, WorkspaceArena&,
                         const ExecutionView&) const;
     void forward_batched(const BatchedTextStepInput&, Tensor& hidden_out, WorkspaceArena&,

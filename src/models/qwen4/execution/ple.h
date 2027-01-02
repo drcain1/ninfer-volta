@@ -10,8 +10,8 @@ namespace ninfer::models::qwen4 {
 void run_ple(const TextConfig&, const Qwen4ContextLayout&, const PleLayerWeights&,
              const HcWeights& next, const TextBatch&, const ops::StateImageBatchView&,
              const Tensor& ids, const Tensor& embedding, const ParallelCommBindings&,
-             const ops::PleConvRecordWindowView* records, ResidualContinuation&, WorkspaceArena&,
-             const ExecutionView&);
+             const ops::PleConvRecordWindowView* records, Tensor& residual, Tensor& next_norm_in,
+             WorkspaceArena&, const ExecutionView&);
 
 void fold_ple(const TextConfig&, const Qwen4ContextLayout&, const ops::StateImageBatchView&,
               const Qwen4ReplayRecords&, const Tensor& commit_columns, const ExecutionView&);

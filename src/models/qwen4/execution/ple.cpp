@@ -72,7 +72,7 @@ std::size_t ple_workspace_bytes(const TextConfig& cfg, const PleLayerWeights& w,
 void run_ple(const TextConfig& cfg, const Qwen4ContextLayout& ctx, const PleLayerWeights& w,
              const HcWeights& next, const TextBatch& step, const ops::StateImageBatchView& state,
              const Tensor& ids, const Tensor& embedding, const ParallelCommBindings& comm,
-             const ops::PleConvRecordWindowView* records, ResidualContinuation& frame,
+             const ops::PleConvRecordWindowView* records, Tensor& residual_in, Tensor& next_norm_in,
              WorkspaceArena& ws, const ExecutionView& exec) {
     auto scope  = ws.scope();
     const int h = int(cfg.hidden_size), d = int(cfg.residual_width()), s = int(cfg.hc.streams);
@@ -101,8 +101,8 @@ void run_ple(const TextConfig& cfg, const Qwen4ContextLayout& ctx, const PleLaye
     const ops::PleGateParameters gate{w.norm_key.view({h, s}), w.norm_query.view({h, s}),
                                       w.norm_conv.view({h, s}), cfg.rms_norm_eps};
     const ops::PleConvNormOutput norm{next.norm.view({h, s}), cfg.rms_norm_eps,
-                                      frame.next_norm_in.view({h, s, t, b})};
-    auto residual = frame.residual.view({h, s, t, b});
+                                      next_norm_in.view({h, s, t, b})};
+    auto residual = residual_in.view({h, s, t, b});
     if (step.ragged) {
         auto gated  = ws.alloc_tensor(DType::BF16, {h, s, m});
         auto values = ws.alloc_tensor(DType::BF16, {d, m});

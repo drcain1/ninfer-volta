@@ -362,6 +362,7 @@ struct Qwen4InstanceState {
         };
     }
 
+    [[nodiscard]] bool ple_needs_dflash_handoff(bool split_ple) const noexcept;
     [[nodiscard]] std::size_t ple_dflash_buffer_bytes(bool split_ple) const noexcept;
 
     explicit Qwen4InstanceState(model::ModelLoadOptions opt);
