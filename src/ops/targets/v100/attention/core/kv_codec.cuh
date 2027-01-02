@@ -19,6 +19,125 @@
 
 namespace ninfer::ops::v100_attn {
 
+__device__ __forceinline__ std::uint32_t encode_fp8_e4m3_rn(float v) {
+    const std::uint32_t u     = __float_as_uint(v);
+    const std::uint32_t sign  = (u >> 24) & 0x80U;
+    const std::uint32_t mag   = u & 0x7fffffffU;
+    const std::uint32_t exp_m = mag - (120U << 23);
+    const std::uint32_t lsb   = (exp_m >> 20) & 1U;
+    const std::uint32_t norm  = (exp_m + 0x7ffffU + lsb) >> 20;
+    const std::uint32_t sub   = __float2uint_rn(__uint_as_float(mag) * 512.0F);
+    std::uint32_t code        = (mag < 0x3c800000U) ? sub : norm;
+    code                      = (mag >= 0x43e00000U) ? 0x7eU : code;
+    return (mag > 0x7f800000U) ? 0x7fU : (sign | code);
+}
+
+template <bool Fp8Only = false>
+__device__ __forceinline__ void kv_write_plane_d256_regs_warp(
+    float (&vals)[8], std::uint8_t* __restrict__ page_ptr, std::size_t data_off,
+    std::size_t scale_off, context::KvQuantFormat quant, bool store_as_f16, bool hadamard,
+    int kv_head, std::uint32_t tok_in_page, std::uint32_t block_tokens, int lane) {
+    const std::size_t slot_row = static_cast<std::size_t>(kv_head) * block_tokens + tok_in_page;
+    std::uint8_t* data_base    = page_ptr + data_off;
+    std::uint8_t* scale_base =
+        (Fp8Only || quant != context::KvQuantFormat::None) ? (page_ptr + scale_off) : nullptr;
+
+    if (hadamard) { hadamard_d256_warp_contiguous(vals, lane); }
+
+    if (Fp8Only || quant == context::KvQuantFormat::Fp8Group128Ue8m0) {
+        float amax = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vals[i])); }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 4, 16));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 8, 16));
+        const auto sc    = common::fp8_ue8m0_scale(amax);
+        const float inv  = sc.inverse_scale;
+        std::uint32_t w0 = 0U;
+        std::uint32_t w1 = 0U;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            w0 |= encode_fp8_e4m3_rn(vals[i] * inv) << (8 * i);
+            w1 |= encode_fp8_e4m3_rn(vals[i + 4] * inv) << (8 * i);
+        }
+        common::store_vec(data_base + slot_row * 256 + lane * 8, make_uint2(w0, w1));
+        if ((lane & 15) == 0 && scale_base) { scale_base[slot_row * 2 + (lane >> 4)] = sc.scale; }
+        return;
+    }
+
+    if constexpr (!Fp8Only) {
+        if (quant == context::KvQuantFormat::None) {
+            if (store_as_f16) {
+                auto* dst = reinterpret_cast<__half*>(data_base) + slot_row * 256 + lane * 8;
+                common::store_vec(dst, make_uint4(common::pack_f16x2(vals[0], vals[1]),
+                                                  common::pack_f16x2(vals[2], vals[3]),
+                                                  common::pack_f16x2(vals[4], vals[5]),
+                                                  common::pack_f16x2(vals[6], vals[7])));
+            } else {
+                auto* dst = reinterpret_cast<__nv_bfloat16*>(data_base) + slot_row * 256 + lane * 8;
+                common::store_vec(dst, make_uint4(common::pack_bf16x2(vals[0], vals[1]),
+                                                  common::pack_bf16x2(vals[2], vals[3]),
+                                                  common::pack_bf16x2(vals[4], vals[5]),
+                                                  common::pack_bf16x2(vals[6], vals[7])));
+            }
+            return;
+        }
+        if (quant == context::KvQuantFormat::Int8Group64F16) {
+            float amax = 0.0F;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vals[i])); }
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 2, 8));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 4, 8));
+            const auto sc    = common::int8_fp16_scale(amax);
+            std::uint32_t w0 = 0U;
+            std::uint32_t w1 = 0U;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                w0 |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(
+                          common::int8_quant_code(vals[i], sc.inverse_scale)))
+                      << (8 * i);
+                w1 |= static_cast<std::uint32_t>(static_cast<std::uint8_t>(
+                          common::int8_quant_code(vals[i + 4], sc.inverse_scale)))
+                      << (8 * i);
+            }
+            common::store_vec(reinterpret_cast<std::int8_t*>(data_base) + slot_row * 256 + lane * 8,
+                              make_uint2(w0, w1));
+            if ((lane & 7) == 0 && scale_base) {
+                reinterpret_cast<__half*>(scale_base)[slot_row * 4 + (lane >> 3)] = sc.scale;
+            }
+            return;
+        }
+        if (quant == context::KvQuantFormat::Nvfp4Group16Ue4m3) {
+            float amax = 0.0F;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(vals[i])); }
+            amax                  = fmaxf(amax, __shfl_xor_sync(0xffffffffU, amax, 1, 2));
+            const std::uint8_t sc = common::nvfp4_activation_scale(amax, 1.0F);
+            std::uint32_t packed  = 0;
+            if (sc != 0) {
+                const float ds = v100::decode_e4m3_f32(sc);
+                const std::uint8_t b0 =
+                    encode_fp4_e2m1x2_rn(__fdiv_rn(vals[0], ds), __fdiv_rn(vals[1], ds));
+                const std::uint8_t b1 =
+                    encode_fp4_e2m1x2_rn(__fdiv_rn(vals[2], ds), __fdiv_rn(vals[3], ds));
+                const std::uint8_t b2 =
+                    encode_fp4_e2m1x2_rn(__fdiv_rn(vals[4], ds), __fdiv_rn(vals[5], ds));
+                const std::uint8_t b3 =
+                    encode_fp4_e2m1x2_rn(__fdiv_rn(vals[6], ds), __fdiv_rn(vals[7], ds));
+                packed = static_cast<std::uint32_t>(b0) | (static_cast<std::uint32_t>(b1) << 8) |
+                         (static_cast<std::uint32_t>(b2) << 16) |
+                         (static_cast<std::uint32_t>(b3) << 24);
+            }
+            reinterpret_cast<std::uint32_t*>(data_base + slot_row * 128)[lane] = packed;
+            if ((lane & 1) == 0 && scale_base) {
+                scale_base[slot_row * 16 + (lane >> 1)] = sc;
+            }
+        }
+    }
+}
+
 // Encode & store ONE head row (BF16[D]) into one physical page plane (bit-exact with kv_cache.cu).
 // Uses branchless FP32 E2M1 RN-even encoding for Nvfp4Group16Ue4m3 (zero FP64 fallback / zero spill).
 __device__ __forceinline__ void kv_write_plane_warp(

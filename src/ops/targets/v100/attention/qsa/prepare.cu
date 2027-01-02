@@ -63,28 +63,15 @@ struct QsaPrepareInvFreq {
     double inv[32];
 };
 
-template <bool BoundedPhase>
 __device__ __forceinline__ float2 mrope_sincos_from_freq(double freq, std::int32_t pos) {
-    const double phase = static_cast<double>(pos) * freq;
+    const double phase       = static_cast<double>(pos) * freq;
+    constexpr double kInv2Pi = 0.15915494309189533577;
+    constexpr double kTwoPiHi = 6.283185307179586232;
+    constexpr double kTwoPiLo = 2.449293598294706414e-16;
+    const double k            = nearbyint(phase * kInv2Pi);
+    const double rem          = fma(-k, kTwoPiLo, fma(-k, kTwoPiHi, phase));
     float s, c;
-    if constexpr (BoundedPhase) {
-        constexpr double kInv2Pi = 0.15915494309189533577;
-        constexpr double kTwoPi  = 6.2831853071795864769;
-        const float red          = static_cast<float>(phase - nearbyint(phase * kInv2Pi) * kTwoPi);
-        __sincosf(red, &s, &c);
-    } else {
-        if (fabs(phase) <= 2147483647.0) {
-            constexpr double kInv2Pi = 0.15915494309189533577;
-            constexpr double kTwoPi  = 6.2831853071795864769;
-            const float red = static_cast<float>(phase - nearbyint(phase * kInv2Pi) * kTwoPi);
-            __sincosf(red, &s, &c);
-        } else {
-            double sd, cd;
-            sincos(phase, &sd, &cd);
-            s = static_cast<float>(sd);
-            c = static_cast<float>(cd);
-        }
-    }
+    __sincosf(static_cast<float>(rem), &s, &c);
     return make_float2(s, c);
 }
 
@@ -99,15 +86,20 @@ __device__ __forceinline__ float warp_rms_inv(float (&x)[D / 32], float eps) {
         float sc = 0.0F;
 #pragma unroll
         for (int j = 0; j < kN; ++j) { sc = fmaxf(sc, fabsf(x[j])); }
-        sc  = common::warp_max(sc);
-        sum = 0.0F;
+        sc = common::warp_max(sc);
+        if (isfinite(sc) && sc > 0.0F) {
+            const int exp        = static_cast<int>((__float_as_uint(sc) >> 23) & 0xffU);
+            const int inv_exp    = max(1, 254 - exp);
+            const float inv_pow2 = __uint_as_float(static_cast<std::uint32_t>(inv_exp) << 23);
+            sum                  = 0.0F;
 #pragma unroll
-        for (int j = 0; j < kN; ++j) {
-            x[j] /= sc;
-            sum = fmaf(x[j], x[j], sum);
+            for (int j = 0; j < kN; ++j) {
+                x[j] *= inv_pow2;
+                sum = fmaf(x[j], x[j], sum);
+            }
+            sum = common::warp_sum(sum);
+            eps = (eps * inv_pow2) * inv_pow2;
         }
-        sum = common::warp_sum(sum);
-        eps = (eps / sc) / sc;
     }
     const float var   = sum * (1.0F / static_cast<float>(D));
     const float denom = var + eps;
@@ -200,7 +192,7 @@ __device__ __forceinline__ void store_vector_head(const float (&x)[D / 32], __nv
     }
 }
 
-template <bool BoundedPhase, bool IsRagged, bool Vec16>
+template <bool IsRagged, bool Vec16>
 __device__ __forceinline__ void
 prepare_pool_warp(const QsaPrepareLaunchArgs& a, const QsaPrepareInvFreq& freq_tbl, int seg,
                   int seq_start, int pos, int lane) {
@@ -229,7 +221,7 @@ prepare_pool_warp(const QsaPrepareLaunchArgs& a, const QsaPrepareInvFreq& freq_t
     const std::int32_t rho_ax =
         (p0 < F0) ? (has_before ? __ldg(before_rope + ax) : 0)
                   : load_rope_coord(a, seg, p0 - F0, seq_start + (p0 - F0), ax);
-    const float2 my_sc = mrope_sincos_from_freq<BoundedPhase>(freq_tbl.inv[lane], rho_ax);
+    const float2 my_sc = mrope_sincos_from_freq(freq_tbl.inv[lane], rho_ax);
 
     const bool before_aligned8 = (reinterpret_cast<std::uintptr_t>(before_raw) & 7U) == 0U;
     float acc[4]{0.0F, 0.0F, 0.0F, 0.0F};
@@ -265,9 +257,11 @@ prepare_pool_warp(const QsaPrepareLaunchArgs& a, const QsaPrepareInvFreq& freq_t
         }
     }
 
-    float x[4];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) { x[j] = __bfloat162float(__float2bfloat16_rn(acc[j] * 0.25F)); }
+    const float2 r0 =
+        common::bf16x2_bits_to_float2(common::pack_bf16x2(acc[0] * 0.25F, acc[1] * 0.25F));
+    const float2 r1 =
+        common::bf16x2_bits_to_float2(common::pack_bf16x2(acc[2] * 0.25F, acc[3] * 0.25F));
+    float x[4] = {r0.x, r0.y, r1.x, r1.y};
 
     const float inv = warp_rms_inv<128>(x, a.rms_epsilon);
     if constexpr (Vec16) {
@@ -307,28 +301,35 @@ prepare_pool_warp(const QsaPrepareLaunchArgs& a, const QsaPrepareInvFreq& freq_t
     }
 }
 
-template <int Warps, bool HasQueries, bool HasRecords, bool IsRagged, bool BoundedPhase, bool Vec16>
-__global__ __launch_bounds__(Warps * 32) void qsa_prepare_role_kernel(
+template <int Warps, bool HasQueries, bool HasRecords, bool IsRagged, bool Fp8Only, bool Vec16>
+__global__ __launch_bounds__(Warps * 32, 8) void qsa_prepare_role_kernel(
     const __grid_constant__ QsaPrepareLaunchArgs a,
-    const __grid_constant__ QsaPrepareInvFreq freq_tbl, int groups) {
+    const __grid_constant__ QsaPrepareInvFreq freq_tbl, int q_base) {
     const int tid   = static_cast<int>(threadIdx.x);
     const int warp  = tid >> 5;
     const int lane  = tid & 31;
-    const int q     = static_cast<int>(blockIdx.x) / groups;
-    const int group = static_cast<int>(blockIdx.x) % groups;
+    const int group = static_cast<int>(blockIdx.x);
+    const int q     = q_base + static_cast<int>(blockIdx.y);
     const int task  = group * Warps + warp;
 
     const int key_task = HasQueries ? (a.query_heads + kQsaIndexHeads) : 0;
-    const int raw_task = key_task + a.kv_heads;
+    const int val_task = key_task + a.kv_heads;
+    const int raw_task = val_task + a.kv_heads;
     if (group * Warps > raw_task) { return; }
 
     int seg       = 0;
     int t         = 0;
     int seq_start = 0;
     if constexpr (!IsRagged) {
-        seg       = q / a.tokens;
-        t         = q - seg * a.tokens;
-        seq_start = seg * a.tokens;
+        if (a.batch == 1) {
+            seg       = 0;
+            seq_start = 0;
+            t         = q;
+        } else {
+            seg       = q / a.tokens;
+            seq_start = seg * a.tokens;
+            t         = q - seq_start;
+        }
         if (a.valid_cols != nullptr && t >= a.valid_cols[seg]) {
             if constexpr (HasQueries) {
                 if (task < a.query_heads) {
@@ -356,28 +357,81 @@ __global__ __launch_bounds__(Warps * 32) void qsa_prepare_role_kernel(
     if (pos < 0) { return; }
 
     __shared__ float2 coeff_s[32];
-    __shared__ __align__(16) __nv_bfloat16 kv_smem[Warps][256];
-
-    const bool need_coeff = (group * Warps < raw_task);
-    if (need_coeff) {
+    if (group * Warps < val_task) {
         if (tid < 32) {
             const std::int32_t rho = load_rope_coord(a, seg, t, q, lane % 3);
-            coeff_s[lane]          = mrope_sincos_from_freq<BoundedPhase>(freq_tbl.inv[lane], rho);
+            coeff_s[lane]          = mrope_sincos_from_freq(freq_tbl.inv[lane], rho);
         }
         __syncthreads();
     }
 
-    if constexpr (HasQueries) {
-        if (task < a.query_heads) {
-            const std::int64_t off = (static_cast<std::int64_t>(q) * a.query_heads + task) * 256;
-            const auto* q_in       = static_cast<const __nv_bfloat16*>(a.proj_query) + off;
-            auto* q_out            = static_cast<__nv_bfloat16*>(a.out_query) + off;
-            const auto* q_w        = static_cast<const __nv_bfloat16*>(a.query_norm);
-            float x[8];
-            vector_norm_rotate<256, Vec16>(q_in, q_w, a.rms_epsilon, coeff_s, lane, x);
-            store_vector_head<256, Vec16>(x, q_out, lane);
-            return;
+    const bool is_q = HasQueries && (task < a.query_heads);
+    const bool is_k = (task >= key_task && task < val_task);
+    const bool is_v = (task >= val_task && task < raw_task);
+
+    if (is_q || is_k || is_v) {
+        float x[8];
+        if (is_q || is_k) {
+            const int h            = is_q ? task : (task - key_task);
+            const int n_heads      = is_q ? a.query_heads : a.kv_heads;
+            const std::int64_t off = (static_cast<std::int64_t>(q) * n_heads + h) * 256;
+            const auto* in_ptr     = static_cast<const __nv_bfloat16*>(
+                                         is_q ? a.proj_query : a.proj_key) +
+                                     off;
+            const auto* wt_ptr =
+                static_cast<const __nv_bfloat16*>(is_q ? a.query_norm : a.key_norm);
+            vector_norm_rotate<256, Vec16>(in_ptr, wt_ptr, a.rms_epsilon, coeff_s, lane, x);
+            if constexpr (HasQueries) {
+                if (is_q) {
+                    store_vector_head<256, Vec16>(
+                        x, static_cast<__nv_bfloat16*>(a.out_query) + off, lane);
+                    return;
+                }
+            }
+            const uint4 packed = make_uint4(
+                common::pack_bf16x2(x[0], x[1]), common::pack_bf16x2(x[2], x[3]),
+                common::pack_bf16x2(x[4], x[5]), common::pack_bf16x2(x[6], x[7]));
+            const float2 r0 = common::bf16x2_bits_to_float2(packed.x);
+            const float2 r1 = common::bf16x2_bits_to_float2(packed.y);
+            const float2 r2 = common::bf16x2_bits_to_float2(packed.z);
+            const float2 r3 = common::bf16x2_bits_to_float2(packed.w);
+            x[0] = r0.x; x[1] = r0.y; x[2] = r1.x; x[3] = r1.y;
+            x[4] = r2.x; x[5] = r2.y; x[6] = r3.x; x[7] = r3.y;
+        } else {
+            const int h            = task - val_task;
+            const std::int64_t off = (static_cast<std::int64_t>(q) * a.kv_heads + h) * 256;
+            const auto* v_in       = static_cast<const __nv_bfloat16*>(a.proj_value) + off;
+            if constexpr (Vec16) {
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(v_in) + lane);
+                const float2 f0 = common::bf16x2_bits_to_float2(raw.x);
+                const float2 f1 = common::bf16x2_bits_to_float2(raw.y);
+                const float2 f2 = common::bf16x2_bits_to_float2(raw.z);
+                const float2 f3 = common::bf16x2_bits_to_float2(raw.w);
+                x[0] = f0.x; x[1] = f0.y; x[2] = f1.x; x[3] = f1.y;
+                x[4] = f2.x; x[5] = f2.y; x[6] = f3.x; x[7] = f3.y;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) { x[j] = __bfloat162float(__ldg(v_in + lane * 8 + j)); }
+            }
         }
+        const int h                  = is_v ? (task - val_task) : (task - key_task);
+        const std::int32_t table_row = a.table_rows[seg];
+        const std::uint32_t page_idx = static_cast<std::uint32_t>(pos) >> a.main_desc.page_shift;
+        const std::uint32_t tok_in_p = static_cast<std::uint32_t>(pos) & a.main_desc.page_mask;
+        const std::uint64_t pg_off =
+            resolve_logical_page_offset_any(a.main_desc, table_row, page_idx);
+        if (pg_off != context::kInvalidByteOffset) {
+            kv_write_plane_d256_regs_warp<Fp8Only>(
+                x, a.main_desc.arena_base + pg_off,
+                is_v ? a.main_desc.v_data_off : a.main_desc.k_data_off,
+                is_v ? a.main_desc.v_scale_off : a.main_desc.k_scale_off,
+                is_v ? a.v_quant : a.k_quant, is_v && a.v_is_f16,
+                is_v ? a.hadamard_v : a.hadamard_k, h, tok_in_p, a.main_desc.block_tokens, lane);
+        }
+        return;
+    }
+
+    if constexpr (HasQueries) {
         if (task < key_task) {
             const int ih           = task - a.query_heads;
             const std::int64_t off = (static_cast<std::int64_t>(q) * kQsaIndexHeads + ih) * 128;
@@ -391,35 +445,8 @@ __global__ __launch_bounds__(Warps * 32) void qsa_prepare_role_kernel(
         }
     }
 
-    if (task < raw_task) {
-        const int h                  = task - key_task;
-        const std::int32_t table_row = a.table_rows[seg];
-        const std::uint32_t page_idx = static_cast<std::uint32_t>(pos) >> a.main_desc.page_shift;
-        const std::uint32_t tok_in_p = static_cast<std::uint32_t>(pos) & a.main_desc.page_mask;
-        const std::uint64_t pg_off =
-            resolve_logical_page_offset_any(a.main_desc, table_row, page_idx);
-        if (pg_off != context::kInvalidByteOffset) {
-            std::uint8_t* page_ptr = a.main_desc.arena_base + pg_off;
-            const std::int64_t off = (static_cast<std::int64_t>(q) * a.kv_heads + h) * 256;
-            const auto* k_in       = static_cast<const __nv_bfloat16*>(a.proj_key) + off;
-            const auto* v_in       = static_cast<const __nv_bfloat16*>(a.proj_value) + off;
-            const auto* k_w        = static_cast<const __nv_bfloat16*>(a.key_norm);
-            float x[8];
-            vector_norm_rotate<256, Vec16>(k_in, k_w, a.rms_epsilon, coeff_s, lane, x);
-            store_vector_head<256, true>(x, kv_smem[warp], lane);
-            __syncwarp();
-            kv_write_plane_warp(kv_smem[warp], page_ptr, a.main_desc.k_data_off,
-                                a.main_desc.k_scale_off, a.k_quant, false, a.hadamard_k, 256, h,
-                                tok_in_p, a.main_desc.block_tokens, lane);
-            kv_write_plane_warp(v_in, page_ptr, a.main_desc.v_data_off, a.main_desc.v_scale_off,
-                                a.v_quant, a.v_is_f16, a.hadamard_v, 256, h, tok_in_p,
-                                a.main_desc.block_tokens, lane);
-        }
-        return;
-    }
-
     if (task == raw_task) {
-        prepare_pool_warp<BoundedPhase, IsRagged, Vec16>(a, freq_tbl, seg, seq_start, pos, lane);
+        prepare_pool_warp<IsRagged, Vec16>(a, freq_tbl, seg, seq_start, pos, lane);
         if constexpr (HasRecords) {
             std::int64_t dst_col = q;
             if constexpr (!IsRagged) {
@@ -468,10 +495,12 @@ void launch_qsa_prepare(const QsaPrepareLaunchArgs& args, cudaStream_t stream) {
     if (Q <= 0) { return; }
 
     const QsaPrepareInvFreq& freq_tbl = get_cached_inv_freq(args.rope_theta);
-    const bool bounded_phase          = (args.rope_theta >= 1.0F);
+    const bool fp8_only = (args.k_quant == context::KvQuantFormat::Fp8Group128Ue8m0 &&
+                           args.v_quant == context::KvQuantFormat::Fp8Group128Ue8m0);
     const bool vec16 =
-        ptr_aligned16(args.proj_key) && ptr_aligned16(args.key_norm) &&
-        ptr_aligned16(args.proj_index_key) && ptr_aligned16(args.index_key_norm) &&
+        ptr_aligned16(args.proj_key) && ptr_aligned16(args.proj_value) &&
+        ptr_aligned16(args.key_norm) && ptr_aligned16(args.proj_index_key) &&
+        ptr_aligned16(args.index_key_norm) &&
         (!args.has_records || ptr_aligned16(args.rec_raw_keys)) &&
         (!args.has_queries || (ptr_aligned16(args.proj_query) && ptr_aligned16(args.out_query) &&
                                ptr_aligned16(args.query_norm) &&
@@ -479,46 +508,46 @@ void launch_qsa_prepare(const QsaPrepareLaunchArgs& args, cudaStream_t stream) {
                                ptr_aligned16(args.out_index_query) &&
                                ptr_aligned16(args.index_query_norm)));
 
-    const int total_tasks =
-        (args.has_queries ? (args.query_heads + kQsaIndexHeads) : 0) + args.kv_heads + 1;
-    const bool use_w8 = (Q >= 256 && total_tasks >= 8);
+    constexpr int kWarps  = 4;
+    const int total_tasks = (args.has_queries ? (args.query_heads + kQsaIndexHeads) : 0) +
+                            2 * args.kv_heads + 1;
+    const int groups = (total_tasks + kWarps - 1) / kWarps;
 
-    const auto dispatch_final = [&]<int Warps, bool HasQ, bool HasRec, bool Rag, bool Bnd,
-                                    bool V16>() {
-        const int groups    = (total_tasks + Warps - 1) / Warps;
-        const unsigned grid = static_cast<unsigned>(Q * groups);
-        qsa_prepare_role_kernel<Warps, HasQ, HasRec, Rag, Bnd, V16>
-            <<<grid, Warps * 32, 0, stream>>>(args, freq_tbl, groups);
-        CUDA_CHECK(cudaGetLastError());
-    };
-    const auto dispatch_v = [&]<int Warps, bool HasQ, bool HasRec, bool Rag>() {
-        if (bounded_phase && vec16) {
-            dispatch_final.template operator()<Warps, HasQ, HasRec, Rag, true, true>();
-        } else {
-            dispatch_final.template operator()<Warps, HasQ, HasRec, Rag, false, false>();
+    const auto dispatch_final = [&]<bool HasQ, bool HasRec, bool Rag, bool Fp8, bool V16>() {
+        for (int q_base = 0; q_base < Q; q_base += 65535) {
+            const int q_chunk = std::min(65535, Q - q_base);
+            const dim3 grid(static_cast<unsigned>(groups), static_cast<unsigned>(q_chunk), 1U);
+            qsa_prepare_role_kernel<kWarps, HasQ, HasRec, Rag, Fp8, V16>
+                <<<grid, kWarps * 32, 0, stream>>>(args, freq_tbl, q_base);
+            CUDA_CHECK(cudaGetLastError());
         }
     };
-    const auto dispatch_q = [&]<int Warps>() {
-        if (args.has_queries) {
-            if (args.has_records) {
-                if (args.is_ragged) { dispatch_v.template operator()<Warps, true, true, true>(); }
-                else { dispatch_v.template operator()<Warps, true, true, false>(); }
-            } else {
-                if (args.is_ragged) { dispatch_v.template operator()<Warps, true, false, true>(); }
-                else { dispatch_v.template operator()<Warps, true, false, false>(); }
-            }
+    const auto dispatch_v = [&]<bool HasQ, bool HasRec, bool Rag>() {
+        if (fp8_only && vec16) {
+            dispatch_final.template operator()<HasQ, HasRec, Rag, true, true>();
+        } else if (vec16) {
+            dispatch_final.template operator()<HasQ, HasRec, Rag, false, true>();
         } else {
-            if (args.has_records) {
-                if (args.is_ragged) { dispatch_v.template operator()<Warps, false, true, true>(); }
-                else { dispatch_v.template operator()<Warps, false, true, false>(); }
-            } else {
-                if (args.is_ragged) { dispatch_v.template operator()<Warps, false, false, true>(); }
-                else { dispatch_v.template operator()<Warps, false, false, false>(); }
-            }
+            dispatch_final.template operator()<HasQ, HasRec, Rag, false, false>();
         }
     };
-    if (use_w8) { dispatch_q.template operator()<8>(); }
-    else { dispatch_q.template operator()<4>(); }
+    if (args.has_queries) {
+        if (args.has_records) {
+            if (args.is_ragged) { dispatch_v.template operator()<true, true, true>(); }
+            else { dispatch_v.template operator()<true, true, false>(); }
+        } else {
+            if (args.is_ragged) { dispatch_v.template operator()<true, false, true>(); }
+            else { dispatch_v.template operator()<true, false, false>(); }
+        }
+    } else {
+        if (args.has_records) {
+            if (args.is_ragged) { dispatch_v.template operator()<false, true, true>(); }
+            else { dispatch_v.template operator()<false, true, false>(); }
+        } else {
+            if (args.is_ragged) { dispatch_v.template operator()<false, false, true>(); }
+            else { dispatch_v.template operator()<false, false, false>(); }
+        }
+    }
 }
 
 } // namespace ninfer::ops::v100_attn
