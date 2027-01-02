@@ -125,6 +125,139 @@ struct PendingDecisionState {
     EnvelopeSyncInfo sync_info{};
 };
 
+struct AsyncSpecFoldQueue {
+    struct Flight {
+        CompletionEvent done;
+        MemorySpan metadata;
+        mutable bool outstanding = false;
+        bool has_timing_end      = false;
+    };
+
+    std::optional<DeviceStream> stream_;
+    CompletionEvent ready_event_;
+    DeviceBuffer metadata_;
+    std::vector<Flight> flights_;
+    Flight* pending_           = nullptr;
+    std::size_t offset_stride_ = 0U;
+    mutable GpuStepFailure failure_{UINT32_MAX, {}};
+
+    [[nodiscard]] static std::size_t offset_stride(std::int32_t max_graph_b) noexcept {
+        return align_up(
+            static_cast<std::size_t>(std::max<std::int32_t>(1, max_graph_b)) * sizeof(std::int64_t),
+            256U);
+    }
+
+    [[nodiscard]] static std::size_t slot_bytes(std::int32_t max_graph_b) noexcept {
+        const std::size_t off_stride = offset_stride(max_graph_b);
+        const std::size_t cnt_stride = align_up(
+            static_cast<std::size_t>(std::max<std::int32_t>(1, max_graph_b)) * sizeof(std::int32_t),
+            256U);
+        return 2U * off_stride + cnt_stride;
+    }
+
+    void init(const DeviceContext& dev_ctx, std::int32_t max_graph_b,
+              std::uint32_t max_flight_slots) {
+        stream_.emplace(dev_ctx);
+        ready_event_            = CompletionEvent(dev_ctx);
+        offset_stride_          = offset_stride(max_graph_b);
+        const std::size_t stride = slot_bytes(max_graph_b);
+        metadata_               = DeviceBuffer(dev_ctx.device_id(), stride * max_flight_slots);
+        flights_.clear();
+        flights_.reserve(max_flight_slots);
+        for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
+            flights_.push_back({CompletionEvent(dev_ctx, true),
+                                metadata_.span().subspan(i * stride, stride), false, false});
+        }
+    }
+
+    [[nodiscard]] bool enabled() const noexcept { return stream_.has_value(); }
+
+    void begin_step(std::uint32_t flight_slot) noexcept {
+        if (flight_slot < flights_.size()) { flights_[flight_slot].has_timing_end = false; }
+    }
+
+    void join_on(const ExecutionView& compute_view) {
+        if (pending_) {
+            pending_->done.wait(compute_view);
+            pending_ = nullptr;
+        }
+    }
+
+    void submit(std::uint32_t flight_slot, std::int32_t batch, const Qwen4TextExecutor& text_exec,
+                const Qwen4ReplayRecords& replay, const Qwen4ContextViews& ctx_views,
+                const Tensor& src_offsets, const Tensor& dst_offsets, const Tensor& lic_cnt,
+                const ExecutionView& compute_exec) {
+        join_on(compute_exec);
+        auto& flight                = flights_[flight_slot];
+        const auto& metadata        = flight.metadata;
+        const std::size_t off_bytes = static_cast<std::size_t>(batch) * sizeof(std::int64_t);
+        Tensor src(metadata.subspan(0U, off_bytes), DType::I64, {batch});
+        Tensor dst(metadata.subspan(offset_stride_, off_bytes), DType::I64, {batch});
+        Tensor counts(metadata.subspan(2U * offset_stride_, lic_cnt.bytes()), DType::I32, {batch});
+        copy_bytes_async(src.memory_span(), src_offsets.const_memory_span(), compute_exec);
+        copy_bytes_async(dst.memory_span(), dst_offsets.const_memory_span(), compute_exec);
+        copy_bytes_async(counts.memory_span(), lic_cnt.const_memory_span(), compute_exec);
+        ready_event_.record(compute_exec);
+        const auto fold_exec = stream_->view();
+        ready_event_.wait(fold_exec);
+        try {
+            text_exec.fold_speculative_state(replay, ctx_views.state(src, dst), counts, fold_exec);
+            flight.done.record(fold_exec);
+        } catch (...) {
+            drain();
+            throw;
+        }
+        flight.outstanding    = true;
+        flight.has_timing_end = true;
+        pending_              = &flight;
+    }
+
+    void drain() noexcept {
+        if (!stream_) { return; }
+        const std::int32_t dev_id = stream_->device_id();
+        try {
+            synchronize_execution(stream_->view());
+        } catch (...) {
+            device_synchronize(dev_id);
+        }
+        pending_ = nullptr;
+    }
+
+    void cancel_step(std::uint32_t flight_slot, const ExecutionView& compute_view) noexcept {
+        if (flight_slot < flights_.size()) { flights_[flight_slot].has_timing_end = false; }
+        try {
+            join_on(compute_view);
+        } catch (...) {
+            failure_ = {flight_slot, std::current_exception()};
+        }
+    }
+
+    [[nodiscard]] bool is_retired(std::uint32_t flight_slot) const noexcept {
+        if (flight_slot >= flights_.size()) { return true; }
+        const auto& flight = flights_[flight_slot];
+        if (!flight.outstanding) { return true; }
+        try {
+            if (!flight.done.ready()) { return false; }
+            flight.outstanding = false;
+            return true;
+        } catch (...) {
+            failure_ = {flight_slot, std::current_exception()};
+            return false;
+        }
+    }
+
+    [[nodiscard]] const CompletionEvent*
+    timing_end_event(std::uint32_t flight_slot) const noexcept {
+        if (flight_slot >= flights_.size()) { return nullptr; }
+        const auto& flight = flights_[flight_slot];
+        return flight.has_timing_end ? &flight.done : nullptr;
+    }
+
+    [[nodiscard]] const GpuStepFailure* failure_ptr() const noexcept {
+        return failure_ ? &failure_ : nullptr;
+    }
+};
+
 struct Qwen4StepExecutor final : public GpuStepExecutor {
     Qwen4InstanceState& st;
 
@@ -174,27 +307,13 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
 
-    // The next target joins the shared replay arena. Fold inputs belong to their flight.
-    // A stream wait consumes the dependency without retiring the older flight.
-    struct FoldFlight {
-        CompletionEvent done;
-        MemorySpan metadata;
-        mutable bool outstanding = false;
-    };
-    std::optional<DeviceStream> spec_fold_stream_;
-    CompletionEvent spec_fold_ready_event_;
-    DeviceBuffer fold_metadata_;
-    std::vector<FoldFlight> fold_flights_;
-    FoldFlight* pending_fold_ = nullptr;
-    mutable GpuStepFailure fold_failure_{UINT32_MAX, {}};
+    AsyncSpecFoldQueue async_fold_;
 
     explicit Qwen4StepExecutor(Qwen4InstanceState& state);
     ~Qwen4StepExecutor() override;
     void sync_background_state_work(const ExecutionView& compute_stream) override;
 
     [[nodiscard]] static bool supports_async_spec_fold(const Qwen4InstanceState& state) noexcept;
-    [[nodiscard]] static std::size_t fold_metadata_offset_stride(std::int32_t max_graph_b) noexcept;
-    [[nodiscard]] static std::size_t fold_metadata_slot_bytes(std::int32_t max_graph_b) noexcept;
     [[nodiscard]] static std::size_t
     required_fold_metadata_bytes(const Qwen4InstanceState& state) noexcept;
 
@@ -263,6 +382,8 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     StepSubmitStatus poll_step_progress(const GpuStepContext& ctx) override;
     void on_cancel_step(std::uint32_t flight_slot) noexcept override;
     [[nodiscard]] bool is_step_retired(std::uint32_t flight_slot) const noexcept override;
+    [[nodiscard]] const CompletionEvent*
+    background_timing_end_event(std::uint32_t flight_slot) const noexcept override;
     [[nodiscard]] std::optional<model::DecisionNeeded>
     poll_decision(const model::StepCommand& command, std::uint64_t now_ns) override;
     StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override;

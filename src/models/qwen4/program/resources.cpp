@@ -685,7 +685,9 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         const std::int32_t max_prefill_relay_toks = static_cast<std::int32_t>(
             dflash_relay.max_prefill_relay_tokens(static_cast<std::size_t>(max_tok),
                                                   static_cast<std::size_t>(max_graph_batch)));
-        ws_s1_bytes = text_exec->workspace_bytes(max_tok, max_graph_batch, split_ple ? 0 : -1);
+        ws_s1_bytes = text_exec->workspace_bytes(
+            max_tok, max_graph_batch,
+            split_ple ? ResidualStorage::External : ResidualStorage::Inline);
         ws_s2_bytes = mtp_exec ? mtp_exec->workspace_bytes(max_tok, max_graph_batch) : 0U;
         ws_s3_bytes =
             dflash_exec ? dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w) : 0U;
@@ -695,7 +697,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             if (has_vis_b) {
                 (void)a.alloc_tensor(DType::BF16, {H, max_tok});
                 (void)a.alloc_tensor(DType::I32, {2, max_tok});
-                // History can require separate features when a prompt starts with a pad.
                 (void)a.alloc_tensor(DType::BF16, {H, max_tok});
             } else if (forward_history) {
                 (void)a.alloc_tensor(DType::BF16, {H, max_tok});
@@ -753,8 +754,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
 
         SizingArena sa;
         if (split_ple) {
-            // Split PLE runs Prefix (execute_ragged) and Suffix (poll_step_progress) in
-            // separate GpuExecutionBackend workspace scopes; vision chunks only live in Prefix.
             {
                 SizingArena pre_a;
                 alloc_vision_ws(pre_a);

@@ -81,24 +81,10 @@ bool Qwen4StepExecutor::supports_async_spec_fold(const Qwen4InstanceState& state
             state.ctx_layout.local_owns_ple_layer);
 }
 
-std::size_t Qwen4StepExecutor::fold_metadata_offset_stride(std::int32_t max_graph_b) noexcept {
-    return align_up(
-        static_cast<std::size_t>(std::max<std::int32_t>(1, max_graph_b)) * sizeof(std::int64_t),
-        256U);
-}
-
-std::size_t Qwen4StepExecutor::fold_metadata_slot_bytes(std::int32_t max_graph_b) noexcept {
-    const std::size_t off_stride = fold_metadata_offset_stride(max_graph_b);
-    const std::size_t cnt_stride = align_up(
-        static_cast<std::size_t>(std::max<std::int32_t>(1, max_graph_b)) * sizeof(std::int32_t),
-        256U);
-    return 2U * off_stride + cnt_stride;
-}
-
 std::size_t
 Qwen4StepExecutor::required_fold_metadata_bytes(const Qwen4InstanceState& state) noexcept {
     if (!supports_async_spec_fold(state)) { return 0U; }
-    return fold_metadata_slot_bytes(state.max_graph_batch) * state.max_flight_slots;
+    return AsyncSpecFoldQueue::slot_bytes(state.max_graph_batch) * state.max_flight_slots;
 }
 
 Qwen4StepExecutor::Qwen4StepExecutor(Qwen4InstanceState& state)
@@ -164,40 +150,16 @@ Qwen4StepExecutor::Qwen4StepExecutor(Qwen4InstanceState& state)
     }
 
     if (supports_async_spec_fold(st)) {
-        spec_fold_stream_.emplace(st.dev_ctx);
-        spec_fold_ready_event_        = CompletionEvent(st.dev_ctx);
-        const std::size_t slot_stride = fold_metadata_slot_bytes(st.max_graph_batch);
-        fold_metadata_ = DeviceBuffer(st.config.device_id, slot_stride * st.max_flight_slots);
-        fold_flights_.reserve(st.max_flight_slots);
-        for (std::uint32_t i = 0; i < st.max_flight_slots; ++i) {
-            fold_flights_.push_back({CompletionEvent(st.dev_ctx),
-                                     fold_metadata_.span().subspan(i * slot_stride, slot_stride),
-                                     false});
-        }
+        async_fold_.init(st.dev_ctx, st.max_graph_batch, st.max_flight_slots);
     }
 
     bind_graph_scratch();
 }
 
-Qwen4StepExecutor::~Qwen4StepExecutor() {
-    if (!spec_fold_stream_) { return; }
-    try {
-        // Also drain a partially submitted fold if a launch or event record failed.
-        spec_fold_ready_event_.record(spec_fold_stream_->view());
-        spec_fold_ready_event_.synchronize();
-    } catch (...) {
-        device_synchronize(st.dev_ctx.device_id());
-    }
-}
+Qwen4StepExecutor::~Qwen4StepExecutor() { async_fold_.drain(); }
 
 void Qwen4StepExecutor::sync_background_state_work(const ExecutionView& compute_stream) {
-    // Sequence release itself does not touch the state. ContextStore already
-    // fences reuse with this flight's compute epoch, advanced only after
-    // is_step_retired observes done. Join only at an actual state dependency.
-    if (pending_fold_) {
-        pending_fold_->done.wait(compute_stream);
-        pending_fold_ = nullptr;
-    }
+    async_fold_.join_on(compute_stream);
 }
 
 void Qwen4StepExecutor::bind_graph_scratch() {
@@ -861,6 +823,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
 }
 
 StepSubmitStatus Qwen4StepExecutor::execute_step(const GpuStepContext& ctx) {
+    async_fold_.begin_step(ctx.flight_slot);
     if (st.penalties) {
         if (vtp_replicas > 1U) {
             st.penalties->prepare_penalty_slots(*ctx.envelope, st.vtp_peers.distinct_dp_ranks,
@@ -913,8 +876,8 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         const bool bind_df_cap = pp.ragged_has_dflash_cap && ple_dflash_cap_dev.size() > 0U;
         const auto dev_win     = (st.dflash_relay.active && bind_df_cap)
                                      ? common::dflash::bind_dflash_ragged_relay_device_window(
-                                           pp.ragged_relay_win, pp.ragged_view.ragged(),
-                                           /*need_clipped_batch=*/false, ws, exec)
+                                           pp.ragged_relay_win, pp.ragged_view.ragged(), false, ws,
+                                           exec)
                                      : common::dflash::DFlashRaggedRelayDeviceWindow{};
         if (bind_df_cap) {
             if (st.dflash_relay.active) {
@@ -1230,12 +1193,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
 }
 
 void Qwen4StepExecutor::on_cancel_step(std::uint32_t flight_slot) noexcept {
-    // Backend teardown still polls is_step_retired for cancelled flights.
-    try {
-        sync_background_state_work(st.dev_ctx.compute_view());
-    } catch (...) {
-        fold_failure_ = {flight_slot, std::current_exception()};
-    }
+    async_fold_.cancel_step(flight_slot, st.dev_ctx.compute_view());
     if (flight_slot < pending_ple.size()) { pending_ple[flight_slot].phase = PendingPlePhase::None; }
     if (flight_slot < pending_decisions.size()) { pending_decisions[flight_slot].active = false; }
     if (st.ple_driver) { st.ple_driver->cancel(flight_slot); }
@@ -1243,17 +1201,12 @@ void Qwen4StepExecutor::on_cancel_step(std::uint32_t flight_slot) noexcept {
 
 bool Qwen4StepExecutor::is_step_retired(std::uint32_t flight_slot) const noexcept {
     if (st.ple_driver && !st.ple_driver->is_retired(flight_slot)) { return false; }
-    if (flight_slot >= fold_flights_.size()) { return true; }
-    const auto& flight = fold_flights_[flight_slot];
-    if (!flight.outstanding) { return true; }
-    try {
-        if (!flight.done.ready()) { return false; }
-        flight.outstanding = false;
-        return true;
-    } catch (...) {
-        fold_failure_ = {flight_slot, std::current_exception()};
-        return false;
-    }
+    return async_fold_.is_retired(flight_slot);
+}
+
+const CompletionEvent*
+Qwen4StepExecutor::background_timing_end_event(std::uint32_t flight_slot) const noexcept {
+    return async_fold_.timing_end_event(flight_slot);
 }
 
 std::optional<model::DecisionNeeded>

@@ -251,13 +251,10 @@ Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextL
     }
 }
 
-std::size_t Qwen4TextExecutor::workspace_bytes(int m, int batch,
-                                               int max_inline_residual_tokens) const {
+std::size_t Qwen4TextExecutor::workspace_bytes(int m, int batch, ResidualStorage residual) const {
     const auto& c = cfg_.text;
     const int h   = int(c.hidden_size);
-    const int inline_res =
-        max_inline_residual_tokens < 0 ? m : std::min(m, std::max(0, max_inline_residual_tokens));
-    const int n = int(std::max(rank_.sp.size, rank_.pcp.size));
+    const int n   = int(std::max(rank_.sp.size, rank_.pcp.size));
 
     std::size_t ple_ws = 0, subblock_peak = 0, max_ffn = 0, fresh_hc = 0, combine_hc = 0;
     if (w_.owns_ple_layer) ple_ws = ple_workspace_bytes(c, w_.ple, m, batch);
@@ -304,39 +301,34 @@ std::size_t Qwen4TextExecutor::workspace_bytes(int m, int batch,
     };
 
     SizingArena a;
-    // Zero-source path allocates zero [H, slot] + out [H, slot] + FFN workspace.
     {
         auto zsc = a.scope();
         (void)a.alloc_tensor(DType::BF16, {h, m});
         (void)a.alloc_tensor(DType::BF16, {h, m});
         (void)a.alloc_bytes(max_ffn);
     }
-    // Normal path: persistent per-step tensors plus mutually disjoint sub-scopes.
     {
         auto nsc = a.scope();
-        // Batched offsets, default row lengths, length scalar and first logical positions.
         (void)a.alloc_tensor(DType::I32, {batch});
         (void)a.alloc_tensor(DType::I32, {batch});
         (void)a.alloc_tensor(DType::I32, {1});
         (void)a.alloc_tensor(DType::I32, {batch});
-        if (inline_res > 0) (void)a.alloc_tensor(DType::BF16, {h, ops::kHcStreams, inline_res});
-        (void)a.alloc_tensor(DType::BF16, {h, m});               // prev_out
-        (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m}); // prev_inj
-        (void)a.alloc_tensor(DType::BF16, {h, m});               // x
-        (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m}); // att_inj
-        // Init / PLE fresh-mix scope: next_norm_in only lives through run_ple and fresh hc_mix.
+        if (residual == ResidualStorage::Inline)
+            (void)a.alloc_tensor(DType::BF16, {h, ops::kHcStreams, m});
+        (void)a.alloc_tensor(DType::BF16, {h, m});
+        (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m});
+        (void)a.alloc_tensor(DType::BF16, {h, m});
+        (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m});
         {
             auto scope = a.scope();
             (void)a.alloc_tensor(DType::BF16, {h, ops::kHcStreams, m});
             (void)a.alloc_bytes(
                 std::max(w_.owns_ple_layer ? ple_ws : 0U, gather_ws(h, fresh_hc)));
         }
-        // Layer mixer / FFN sub-blocks run without next_norm_in.
         {
             auto scope = a.scope();
             (void)a.alloc_bytes(subblock_peak);
         }
-        // Subsequent attention_hc / ffn_hc / final_hc combine-mix runs without next_norm_in.
         {
             auto scope = a.scope();
             (void)a.alloc_bytes(gather_ws(h, combine_hc));

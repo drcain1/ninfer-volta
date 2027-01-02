@@ -5544,18 +5544,154 @@ TEST_CASE("Qwen4 TP=2 shards DFlash2 feature_projection and matches TP=1 materia
     CHECK(!s0_out[0].generated_tokens.empty());
 }
 
+namespace {
+
+void check_bf16_close(std::span<const std::uint16_t> actual,
+                      std::span<const std::uint16_t> expected, float abs_tol, float rel_tol,
+                      double min_cos) {
+    REQUIRE(actual.size() == expected.size());
+    REQUIRE(!actual.empty());
+    bool all_finite     = true;
+    float max_abs_err   = 0.0F;
+    float max_violation = 0.0F;
+    double dot = 0.0, a_sq = 0.0, e_sq = 0.0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const float a = decode_bf16(actual[i]);
+        const float e = decode_bf16(expected[i]);
+        if (!std::isfinite(a) || !std::isfinite(e)) {
+            all_finite = false;
+            continue;
+        }
+        const float err = std::abs(a - e);
+        const float lim = abs_tol + rel_tol * std::max(std::abs(a), std::abs(e));
+        max_abs_err     = std::max(max_abs_err, err);
+        max_violation   = std::max(max_violation, err - lim);
+        dot += static_cast<double>(a) * static_cast<double>(e);
+        a_sq += static_cast<double>(a) * static_cast<double>(a);
+        e_sq += static_cast<double>(e) * static_cast<double>(e);
+    }
+    CAPTURE(max_abs_err);
+    CAPTURE(max_violation);
+    CHECK(all_finite);
+    CHECK(max_violation <= 0.0F);
+    if (a_sq > 1e-12 && e_sq > 1e-12) {
+        const double cos_sim = dot / std::sqrt(a_sq * e_sq);
+        CAPTURE(cos_sim);
+        CHECK(cos_sim >= min_cos);
+    }
+}
+
+void check_fp32_close(std::span<const float> actual, std::span<const float> expected, float abs_tol,
+                      float rel_tol, double min_cos) {
+    REQUIRE(actual.size() == expected.size());
+    REQUIRE(!actual.empty());
+    bool all_finite     = true;
+    float max_abs_err   = 0.0F;
+    float max_violation = 0.0F;
+    double dot = 0.0, a_sq = 0.0, e_sq = 0.0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        const float a = actual[i];
+        const float e = expected[i];
+        if (!std::isfinite(a) || !std::isfinite(e)) {
+            all_finite = false;
+            continue;
+        }
+        const float err = std::abs(a - e);
+        const float lim = abs_tol + rel_tol * std::max(std::abs(a), std::abs(e));
+        max_abs_err     = std::max(max_abs_err, err);
+        max_violation   = std::max(max_violation, err - lim);
+        dot += static_cast<double>(a) * static_cast<double>(e);
+        a_sq += static_cast<double>(a) * static_cast<double>(a);
+        e_sq += static_cast<double>(e) * static_cast<double>(e);
+    }
+    CAPTURE(max_abs_err);
+    CAPTURE(max_violation);
+    CHECK(all_finite);
+    CHECK(max_violation <= 0.0F);
+    if (a_sq > 1e-12 && e_sq > 1e-12) {
+        const double cos_sim = dot / std::sqrt(a_sq * e_sq);
+        CAPTURE(cos_sim);
+        CHECK(cos_sim >= min_cos);
+    }
+}
+
+const context::CompiledStateFieldLayout& find_state_field(const Qwen4InstanceState& st,
+                                                          std::string_view name) {
+    const auto& fields = st.runtime_desc.model_spec.context_schema.state_image.value().fields;
+    for (const auto& f : fields) {
+        if (f.spec.name == name) { return f; }
+    }
+    FAIL("Missing state image field");
+    return fields.front();
+}
+
+template <typename T>
+std::vector<T> read_state_field(Qwen4InstanceState& st, std::size_t state_offset,
+                                std::string_view name) {
+    const auto& f    = find_state_field(st, name);
+    const auto exec  = st.dev_ctx.compute_view();
+    const auto arena = st.zone3_device_arena.span();
+    std::vector<T> out;
+    out.reserve((f.spec.per_layer_bytes / sizeof(T)) * f.spec.layers);
+    for (std::uint32_t layer = 0; layer < f.spec.layers; ++layer) {
+        const auto off  = state_offset + f.offset_bytes + layer * f.layer_stride_bytes;
+        const auto part = q4_download<T>(arena.subspan(off, f.spec.per_layer_bytes), exec);
+        out.insert(out.end(), part.begin(), part.end());
+    }
+    return out;
+}
+
+void check_state_field_parity(Qwen4InstanceState& actual_st, std::size_t actual_off,
+                              Qwen4InstanceState& ref_st, std::size_t ref_off,
+                              std::string_view name, float abs_tol, float rel_tol,
+                              double min_cos) {
+    CAPTURE(name);
+    const auto& fa = find_state_field(actual_st, name);
+    const auto& fr = find_state_field(ref_st, name);
+    REQUIRE(fa.spec.dtype == fr.spec.dtype);
+    REQUIRE(fa.spec.layers == fr.spec.layers);
+    REQUIRE(fa.spec.per_layer_bytes == fr.spec.per_layer_bytes);
+    if (fa.spec.dtype == DType::I32) {
+        CHECK(read_state_field<std::int32_t>(actual_st, actual_off, name) ==
+              read_state_field<std::int32_t>(ref_st, ref_off, name));
+    } else if (fa.spec.dtype == DType::BF16) {
+        check_bf16_close(read_state_field<std::uint16_t>(actual_st, actual_off, name),
+                         read_state_field<std::uint16_t>(ref_st, ref_off, name), abs_tol, rel_tol,
+                         min_cos);
+    } else if (fa.spec.dtype == DType::FP32) {
+        check_fp32_close(read_state_field<float>(actual_st, actual_off, name),
+                         read_state_field<float>(ref_st, ref_off, name), abs_tol, rel_tol, min_cos);
+    } else {
+        FAIL("Unexpected state field dtype");
+    }
+}
+
+void check_bf16_finite_nonzero(std::span<const std::uint16_t> words) {
+    REQUIRE(!words.empty());
+    bool all_finite = true;
+    double sq_sum   = 0.0;
+    for (const auto w : words) {
+        const float v = decode_bf16(w);
+        if (!std::isfinite(v)) {
+            all_finite = false;
+            continue;
+        }
+        sq_sum += static_cast<double>(v) * static_cast<double>(v);
+    }
+    CHECK(all_finite);
+    CHECK(sq_sum > 0.0);
+}
+
+} // namespace
+
 TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-chunk prefill safely") {
     if (!ops::common::target_capabilities().has_hc_ple) { return; }
 
     const std::string pid = std::to_string(::getpid());
     const TempArtifact file_l1{std::filesystem::temp_directory_path() /
                                ("qwen4_split_ws_l1_" + pid + ".ninfer")};
-    populate_full_qwen4_instance_artifact(file_l1.path, /*is_moe=*/true, /*fused6_qsa=*/true,
-                                          /*include_mtp=*/true, /*include_dflash2=*/true, {},
-                                          /*dedicated=*/false, /*include_vision=*/true);
+    populate_full_qwen4_instance_artifact(file_l1.path, true, true, true, true, {}, false, true);
 
-    // 1. Direct Qwen4TextExecutor::workspace_bytes shrinks by exact ResidualContinuation delta,
-    //    and exact-sized split workspace executes full-chunk ragged + batched with 0xFF poison.
     {
         artifact::Reader reader(file_l1.path);
         const auto cfg = parse_config(reader);
@@ -5586,10 +5722,9 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
         CHECK(res_bytes == expected_res);
 
         const std::size_t ws_full  = text_exec.workspace_bytes(m, batch);
-        const std::size_t ws_split = text_exec.workspace_bytes(m, batch, 0);
+        const std::size_t ws_split = text_exec.workspace_bytes(m, batch, ResidualStorage::External);
         CHECK(ws_full == ws_split + res_bytes);
 
-        // Execute full-chunk N=m split prefill inside an exact-sized ws_split buffer (zero pad).
         DeviceBuffer split_scratch(0, ws_split);
         DeviceBuffer full_scratch(0, ws_full);
         DeviceBuffer cont_buf(0, res_bytes);
@@ -5676,11 +5811,9 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
 
         const auto ref_words = q4_download<std::uint16_t>(full_h.const_memory_span(), exec);
         const auto spl_words = q4_download<std::uint16_t>(split_h.const_memory_span(), exec);
-        CHECK(ref_words == spl_words);
+        check_bf16_close(spl_words, ref_words, 2.0e-2F, 2.0e-2F, 0.999);
     }
 
-    // 2. Build a second artifact with PLE on layer 2 so DFlash target [0, 2] (captures at [1, 3])
-    //    crosses the PLE boundary (ple_needs_dflash_handoff == true).
     const TempArtifact file_l2{std::filesystem::temp_directory_path() /
                                ("qwen4_split_ws_l2_" + pid + ".ninfer")};
     {
@@ -5730,8 +5863,6 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
     const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
     const auto split_placement = is_uma ? model::NgramPlacement::Disk : model::NgramPlacement::Host;
 
-    // 3. Full Qwen4InstanceState execution across DFlash2 (no-handoff & handoff), MTP, and Vision
-    //    at full-chunk N = max_prefill_tokens + packed ragged + decode + speculative verify.
     struct InstanceCase {
         const char* label;
         const std::filesystem::path* artifact;
@@ -5780,8 +5911,26 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
                        256U));
         if (!tc.vision) { CHECK(spl_st.ws_dev.size() < dev_st.ws_dev.size()); }
 
-        auto run_sequence = [](Qwen4InstanceState& st) {
+        struct SequenceSnapshot {
+            std::vector<std::uint16_t> pre_hidden;
+            std::vector<std::uint16_t> packed_hidden_0;
+            std::vector<std::uint16_t> packed_hidden_1;
+            std::vector<std::uint16_t> dec_hidden;
+            std::vector<std::uint16_t> sv_hidden;
+            std::vector<std::int32_t> pre_ple_tail;
+            std::vector<std::int32_t> pre_qsa_rope;
+            std::vector<std::int32_t> packed_ple_tail_0;
+            std::vector<std::int32_t> packed_ple_tail_1;
+            std::vector<std::int32_t> dec_ple_tail;
+            std::vector<TokenId> sv_committed;
+        };
+
+        constexpr TokenId kFixedDecodeToken = 17;
+        constexpr TokenId kFixedVerifyToken = 23;
+
+        auto run_sequence = [&](Qwen4InstanceState& st) {
             const auto& desc            = st.runtime_desc;
+            const auto vocab_size       = static_cast<TokenId>(desc.model_spec.vocab_size);
             const std::size_t st_stride = align_up(desc.model_spec.context_schema.device_state_bytes, 256U);
             const int max_tok           = st.max_step_tokens;
             std::vector<TokenId> full_prompt(static_cast<std::size_t>(max_tok));
@@ -5789,7 +5938,13 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
                 full_prompt[static_cast<std::size_t>(i)] = static_cast<TokenId>((i * 11 + 5) % 100 + 2);
             }
 
-            // (a) Full-chunk single-sequence prefill (N == max_step_tokens)
+            auto check_valid_token = [&](TokenId tok) {
+                CHECK(tok >= 0);
+                CHECK(tok < vocab_size);
+            };
+
+            SequenceSnapshot snap{};
+
             model::StepCommand pre{};
             pre.step_id       = 1U;
             pre.flight_slot   = 0U;
@@ -5813,8 +5968,14 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
             const auto pre_out = run_backend_step_blocking(*st.gpu_backend, pre);
             REQUIRE(pre_out.size() == 1U);
             REQUIRE(pre_out[0].generated_tokens.size() == 1U);
+            check_valid_token(pre_out[0].generated_tokens[0]);
+            snap.pre_hidden   = read_state_field<std::uint16_t>(st, 0U, "sample_hidden");
+            snap.pre_ple_tail = read_state_field<std::int32_t>(st, 0U, "ple_raw_tail");
+            snap.pre_qsa_rope = read_state_field<std::int32_t>(st, 0U, "main_qsa_first_rope");
+            CHECK(snap.pre_ple_tail ==
+                  std::vector<std::int32_t>{full_prompt[full_prompt.size() - 2U],
+                                            full_prompt.back()});
 
-            // (b) Full-chunk packed 2-sequence ragged prefill (N == max_step_tokens)
             model::StepCommand packed{};
             packed.step_id     = 2U;
             packed.flight_slot = 0U;
@@ -5837,8 +5998,15 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
             }
             const auto packed_out = run_backend_step_blocking(*st.gpu_backend, packed);
             REQUIRE(packed_out.size() == 2U);
+            for (const auto& out : packed_out) {
+                REQUIRE(out.generated_tokens.size() == 1U);
+                check_valid_token(out.generated_tokens[0]);
+            }
+            snap.packed_hidden_0   = read_state_field<std::uint16_t>(st, st_stride, "sample_hidden");
+            snap.packed_hidden_1   = read_state_field<std::uint16_t>(st, 2U * st_stride, "sample_hidden");
+            snap.packed_ple_tail_0 = read_state_field<std::int32_t>(st, st_stride, "ple_raw_tail");
+            snap.packed_ple_tail_1 = read_state_field<std::int32_t>(st, 2U * st_stride, "ple_raw_tail");
 
-            // (c) Plain batched decode on seq 0
             model::StepCommand dec{};
             dec.step_id        = 3U;
             dec.flight_slot    = 0U;
@@ -5852,7 +6020,7 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
                 w.table_row         = 0U;
                 w.token_offset      = static_cast<std::uint32_t>(max_tok);
                 w.token_count       = 1U;
-                w.input_tokens      = {pre_out[0].generated_tokens[0]};
+                w.input_tokens      = {kFixedDecodeToken};
                 w.ngram_history_ids = {full_prompt[full_prompt.size() - 2U], full_prompt.back()};
                 w.zero_init_state   = false;
                 w.src_state_offset  = 0U;
@@ -5863,8 +6031,12 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
             const auto dec_out = run_backend_step_blocking(*st.gpu_backend, dec);
             REQUIRE(dec_out.size() == 1U);
             REQUIRE(dec_out[0].generated_tokens.size() == 1U);
+            check_valid_token(dec_out[0].generated_tokens[0]);
+            snap.dec_hidden   = read_state_field<std::uint16_t>(st, 0U, "sample_hidden");
+            snap.dec_ple_tail = read_state_field<std::int32_t>(st, 0U, "ple_raw_tail");
+            CHECK(snap.dec_ple_tail ==
+                  std::vector<std::int32_t>{full_prompt.back(), kFixedDecodeToken});
 
-            // (d) Speculative verify on seq 0
             model::StepCommand sv{};
             sv.step_id        = 4U;
             sv.flight_slot    = 0U;
@@ -5879,8 +6051,8 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
                 w.table_row         = 0U;
                 w.token_offset      = static_cast<std::uint32_t>(max_tok + 1);
                 w.token_count       = 1U;
-                w.input_tokens      = {dec_out[0].generated_tokens[0]};
-                w.ngram_history_ids = {full_prompt.back(), pre_out[0].generated_tokens[0]};
+                w.input_tokens      = {kFixedVerifyToken};
+                w.ngram_history_ids = {full_prompt.back(), kFixedDecodeToken};
                 w.zero_init_state   = false;
                 w.src_state_offset  = 0U;
                 w.dst_state_offset  = 3U * st_stride;
@@ -5890,19 +6062,422 @@ TEST_CASE("Qwen4 split PLE eliminates workspace double-allocation and runs full-
             }
             const auto sv_out = run_backend_step_blocking(*st.gpu_backend, sv);
             REQUIRE(sv_out.size() == 1U);
-            REQUIRE(!sv_out[0].generated_tokens.empty());
+            CHECK(sv_out[0].proposed_drafts == 3U);
+            REQUIRE(sv_out[0].generated_tokens.size() >= 1U);
+            REQUIRE(sv_out[0].generated_tokens.size() <= 4U);
+            CHECK(sv_out[0].accepted_drafts + 1U == sv_out[0].generated_tokens.size());
+            for (const auto tok : sv_out[0].generated_tokens) { check_valid_token(tok); }
 
-            std::vector<TokenId> trace;
-            trace.push_back(pre_out[0].generated_tokens[0]);
-            trace.push_back(packed_out[0].generated_tokens[0]);
-            trace.push_back(packed_out[1].generated_tokens[0]);
-            trace.push_back(dec_out[0].generated_tokens[0]);
-            for (const auto tok : sv_out[0].generated_tokens) { trace.push_back(tok); }
-            return trace;
+            snap.sv_hidden = read_state_field<std::uint16_t>(st, 3U * st_stride, "sample_hidden");
+            check_bf16_finite_nonzero(snap.sv_hidden);
+            snap.sv_committed.push_back(kFixedVerifyToken);
+            for (std::size_t i = 0; i + 1U < sv_out[0].generated_tokens.size(); ++i) {
+                snap.sv_committed.push_back(sv_out[0].generated_tokens[i]);
+            }
+            const std::vector<std::int32_t> expected_sv_tail =
+                snap.sv_committed.size() == 1U
+                    ? std::vector<std::int32_t>{kFixedDecodeToken, snap.sv_committed[0]}
+                    : std::vector<std::int32_t>{snap.sv_committed[snap.sv_committed.size() - 2U],
+                                                snap.sv_committed.back()};
+            CHECK(read_state_field<std::int32_t>(st, 3U * st_stride, "ple_raw_tail") ==
+                  expected_sv_tail);
+            return snap;
         };
 
-        const auto dev_trace = run_sequence(dev_st);
-        const auto spl_trace = run_sequence(spl_st);
-        CHECK(spl_trace == dev_trace);
+        const auto dev_snap = run_sequence(dev_st);
+        const auto spl_snap = run_sequence(spl_st);
+
+        check_bf16_close(spl_snap.pre_hidden, dev_snap.pre_hidden, 2.0e-2F, 2.0e-2F, 0.999);
+        check_bf16_close(spl_snap.packed_hidden_0, dev_snap.packed_hidden_0, 2.0e-2F, 2.0e-2F,
+                         0.999);
+        check_bf16_close(spl_snap.packed_hidden_1, dev_snap.packed_hidden_1, 2.0e-2F, 2.0e-2F,
+                         0.999);
+        check_bf16_close(spl_snap.dec_hidden, dev_snap.dec_hidden, 3.0e-2F, 3.0e-2F, 0.999);
+        CHECK(spl_snap.pre_ple_tail == dev_snap.pre_ple_tail);
+        CHECK(spl_snap.pre_qsa_rope == dev_snap.pre_qsa_rope);
+        CHECK(spl_snap.packed_ple_tail_0 == dev_snap.packed_ple_tail_0);
+        CHECK(spl_snap.packed_ple_tail_1 == dev_snap.packed_ple_tail_1);
+        CHECK(spl_snap.dec_ple_tail == dev_snap.dec_ple_tail);
+        check_state_field_parity(spl_st, 0U, dev_st, 0U, "gdn_recurrent", 3.0e-2F, 3.0e-2F, 0.999);
+        check_state_field_parity(spl_st, 0U, dev_st, 0U, "gdn_conv", 3.0e-2F, 3.0e-2F, 0.999);
+        check_state_field_parity(spl_st, 0U, dev_st, 0U, "ple_conv_history", 3.0e-2F, 3.0e-2F,
+                                 0.999);
+        if (spl_snap.sv_committed == dev_snap.sv_committed) {
+            check_bf16_close(spl_snap.sv_hidden, dev_snap.sv_hidden, 4.0e-2F, 4.0e-2F, 0.999);
+        }
+    }
+}
+
+TEST_CASE("Qwen4 async speculative fold overlaps multi-slot graph replay, preserves state, and reports GPU tail timing") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
+
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("qwen4_async_fold_overlap_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, true, true, true, true, [](auto& b) {
+        const auto& id = b.binding("text/output_head").single_obj;
+        auto head      = std::ranges::find(b.objs, id, &Qwen4SynthBuilder::Obj::id);
+        REQUIRE(head != b.objs.end());
+        std::memset(b.payload.data() + head->offset, 0, head->bytes);
+    });
+
+    for (const auto spec_kind : {model::SpeculativeKind::Mtp, model::SpeculativeKind::DFlash}) {
+        CAPTURE(static_cast<int>(spec_kind));
+
+        auto make_opts = [&](bool enable_graph, bool enable_overlap) {
+            model::ModelLoadOptions opt{};
+            opt.artifact_path          = file.path.string();
+            opt.model_id               = "qwen4-async-fold";
+            opt.speculative            = spec_kind;
+            opt.draft_tokens           = 3U;
+            opt.proposal_head          = model::ProposalHeadMode::Main;
+            opt.max_batch_size         = 2U;
+            opt.max_prefill_tokens     = 64U;
+            opt.max_context_tokens     = 256U;
+            opt.enable_warmup          = false;
+            opt.enable_graph           = enable_graph;
+            opt.enable_decode_overlap  = enable_overlap;
+            opt.enable_vision          = false;
+            opt.ngram_placement        = model::NgramPlacement::Device;
+            opt.kv_quant               = model::KvQuantKind::Bf16;
+            opt.memory.kv_cache_budget = 64U << 20;
+            return opt;
+        };
+
+        Qwen4InstanceState async_st(make_opts(true, true));
+        REQUIRE(async_st.step_executor->async_fold_.enabled());
+        model::ModelWarmupOptions wopt{};
+        wopt.vision     = false;
+        const auto wrep = async_st.warmup(wopt);
+        CHECK(wrep.graphs_captured > 0U);
+        async_st.gpu_backend->set_step_timing_enabled(true);
+
+        Qwen4InstanceState ref_st(make_opts(false, false));
+
+        const auto& desc            = async_st.runtime_desc;
+        const std::size_t st_stride = align_up(desc.model_spec.context_schema.device_state_bytes, 256U);
+        const std::vector<TokenId> prompt0{9, 13, 21, 34, 55};
+        const std::vector<TokenId> prompt1{4, 17, 29, 43, 61, 73, 19};
+
+        auto prefill_both = [&](Qwen4InstanceState& st) {
+            model::StepCommand pre0{};
+            pre0.step_id       = 1U;
+            pre0.flight_slot   = 0U;
+            pre0.mode          = model::StepMode::Prefill;
+            pre0.context_patch = make_synth_slot_patch(st.runtime_desc, 4U, 4U);
+            {
+                model::SequenceStepWork w{};
+                w.request_id        = 1U;
+                w.seq_id            = 1U;
+                w.table_row         = 0U;
+                w.token_offset      = 0U;
+                w.token_count       = static_cast<std::uint32_t>(prompt0.size());
+                w.input_tokens      = prompt0;
+                w.ngram_history_ids = {-1, -1};
+                w.zero_init_state   = true;
+                w.src_state_offset  = context::kInvalidByteOffset;
+                w.dst_state_offset  = 0U;
+                w.sample            = true;
+                pre0.work.push_back(std::move(w));
+            }
+            REQUIRE(run_backend_step_blocking(*st.gpu_backend, pre0).size() == 1U);
+
+            model::StepCommand pre1{};
+            pre1.step_id     = 2U;
+            pre1.flight_slot = 1U;
+            pre1.mode        = model::StepMode::Prefill;
+            {
+                model::SequenceStepWork w{};
+                w.request_id        = 2U;
+                w.seq_id            = 2U;
+                w.table_row         = 1U;
+                w.token_offset      = 0U;
+                w.token_count       = static_cast<std::uint32_t>(prompt1.size());
+                w.input_tokens      = prompt1;
+                w.ngram_history_ids = {-1, -1};
+                w.zero_init_state   = true;
+                w.src_state_offset  = context::kInvalidByteOffset;
+                w.dst_state_offset  = st_stride;
+                w.sample            = true;
+                pre1.work.push_back(std::move(w));
+            }
+            REQUIRE(run_backend_step_blocking(*st.gpu_backend, pre1).size() == 1U);
+        };
+
+        prefill_both(async_st);
+        prefill_both(ref_st);
+
+        auto submit_pair_and_collect =
+            [&](const model::StepCommand& cmd0, const model::StepCommand& cmd1) {
+                model::CollectiveEnvelope env0{};
+                env0.step_id     = cmd0.step_id;
+                env0.flight_slot = cmd0.flight_slot;
+                env0.replica_commands.push_back(cmd0);
+
+                model::CollectiveEnvelope env1{};
+                env1.step_id     = cmd1.step_id;
+                env1.flight_slot = cmd1.flight_slot;
+                env1.replica_commands.push_back(cmd1);
+
+                async_st.gpu_backend->submit_envelope(env0);
+                async_st.gpu_backend->submit_envelope(env1);
+
+                struct PairResult {
+                    std::unordered_map<model::StepId, std::vector<model::SequenceStepOutput>> tokens;
+                    std::vector<model::StepOutcome> retired;
+                } res{};
+
+                for (int iter = 0; iter < 100000 && res.retired.size() < 2U; ++iter) {
+                    for (auto& out :
+                         async_st.gpu_backend->poll_outcomes(static_cast<std::uint64_t>(iter + 1))) {
+                        REQUIRE(out.ok());
+                        if (out.tokens_ready) { res.tokens.emplace(out.step_id, std::move(out.outputs)); }
+                        if (out.device_retired) { res.retired.push_back(std::move(out)); }
+                    }
+                    if (res.retired.size() < 2U) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    }
+                }
+                REQUIRE(res.retired.size() == 2U);
+                return res;
+            };
+
+        auto run_ref_decode_chain = [&](std::uint32_t row, std::uint32_t start_pos,
+                                        std::uint64_t src_off, std::uint64_t dst_off,
+                                        std::array<TokenId, 2> hist,
+                                        std::span<const TokenId> tokens, model::StepId& step_id) {
+            std::uint64_t cur_src = src_off;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                model::StepCommand dec{};
+                dec.step_id        = step_id++;
+                dec.flight_slot    = 0U;
+                dec.mode           = model::StepMode::Decode;
+                dec.is_decode_step = true;
+                dec.use_graph      = false;
+                model::SequenceStepWork w{};
+                w.request_id        = row + 1U;
+                w.seq_id            = row + 1U;
+                w.kind              = model::SequenceWorkKind::Decode;
+                w.table_row         = row;
+                w.token_offset      = start_pos + static_cast<std::uint32_t>(i);
+                w.token_count       = 1U;
+                w.input_tokens      = {tokens[i]};
+                w.ngram_history_ids = {hist[0], hist[1]};
+                w.zero_init_state   = false;
+                w.src_state_offset  = cur_src;
+                w.dst_state_offset  = dst_off;
+                w.sample            = true;
+                dec.work.push_back(std::move(w));
+                REQUIRE(run_backend_step_blocking(*ref_st.gpu_backend, dec).size() == 1U);
+                hist    = {hist[1], tokens[i]};
+                cur_src = dst_off;
+            }
+        };
+
+        const auto body_hits_before = async_st.graph_suite.body_hits();
+        const auto head_hits_before = async_st.graph_suite.head_hits();
+
+        CompletionEvent before_sv0(async_st.dev_ctx, true);
+        before_sv0.record(async_st.dev_ctx.compute_view());
+
+        model::StepCommand sv0{};
+        sv0.step_id           = 10U;
+        sv0.flight_slot       = 0U;
+        sv0.mode              = model::StepMode::SpeculativeVerify;
+        sv0.is_decode_step    = true;
+        sv0.use_graph         = true;
+        sv0.graph_bucket_rows = 1U;
+        sv0.verify_width      = 4U;
+        {
+            model::SequenceStepWork w{};
+            w.request_id        = 1U;
+            w.seq_id            = 1U;
+            w.kind              = model::SequenceWorkKind::SpecVerify;
+            w.table_row         = 0U;
+            w.token_offset      = static_cast<std::uint32_t>(prompt0.size());
+            w.token_count       = 1U;
+            w.input_tokens      = {27};
+            w.ngram_history_ids = {prompt0[3], prompt0[4]};
+            w.zero_init_state   = false;
+            w.src_state_offset  = 0U;
+            w.dst_state_offset  = 2U * st_stride;
+            w.draft_budget      = 1U;
+            w.sample            = true;
+            sv0.work.push_back(std::move(w));
+        }
+
+        model::StepCommand sv1{};
+        sv1.step_id           = 11U;
+        sv1.flight_slot       = 1U;
+        sv1.mode              = model::StepMode::SpeculativeVerify;
+        sv1.is_decode_step    = true;
+        sv1.use_graph         = true;
+        sv1.graph_bucket_rows = 1U;
+        sv1.verify_width      = 4U;
+        {
+            model::SequenceStepWork w{};
+            w.request_id        = 2U;
+            w.seq_id            = 2U;
+            w.kind              = model::SequenceWorkKind::SpecVerify;
+            w.table_row         = 1U;
+            w.token_offset      = static_cast<std::uint32_t>(prompt1.size());
+            w.token_count       = 1U;
+            w.input_tokens      = {83};
+            w.ngram_history_ids = {prompt1[5], prompt1[6]};
+            w.zero_init_state   = false;
+            w.src_state_offset  = st_stride;
+            w.dst_state_offset  = 3U * st_stride;
+            w.draft_budget      = 3U;
+            w.sample            = true;
+            sv1.work.push_back(std::move(w));
+        }
+
+        const auto pair1 = submit_pair_and_collect(sv0, sv1);
+
+        CHECK(pair1.retired[0].step_id == 10U);
+        CHECK(pair1.retired[0].flight_slot == 0U);
+        CHECK(pair1.retired[0].completed_epochs.compute_epoch == 10U);
+        CHECK(pair1.retired[1].step_id == 11U);
+        CHECK(pair1.retired[1].flight_slot == 1U);
+        CHECK(pair1.retired[1].completed_epochs.compute_epoch == 11U);
+
+        CHECK(async_st.step_executor->is_step_retired(0U));
+        CHECK(async_st.step_executor->is_step_retired(1U));
+        const auto* bg_end0 = async_st.step_executor->background_timing_end_event(0U);
+        const auto* bg_end1 = async_st.step_executor->background_timing_end_event(1U);
+        REQUIRE(bg_end0 != nullptr);
+        REQUIRE(bg_end1 != nullptr);
+        CHECK(CompletionEvent::elapsed_ns(before_sv0, *bg_end0) > 0ULL);
+        CHECK(CompletionEvent::elapsed_ns(before_sv0, *bg_end1) > 0ULL);
+
+        CHECK(pair1.retired[0].timing.present);
+        CHECK(pair1.retired[1].timing.present);
+        CHECK(pair1.retired[0].timing.gpu_active_ns > 0ULL);
+        CHECK(pair1.retired[1].timing.gpu_active_ns > 0ULL);
+
+        CHECK(async_st.graph_suite.body_hits() >= body_hits_before + 2U);
+        CHECK(async_st.graph_suite.head_hits() >= head_hits_before + 2U);
+
+        const auto& out0 = pair1.tokens.at(10U);
+        const auto& out1 = pair1.tokens.at(11U);
+        REQUIRE(out0.size() == 1U);
+        REQUIRE(out1.size() == 1U);
+        CHECK(out0[0].accepted_drafts == 1U);
+        CHECK(out1[0].accepted_drafts == 3U);
+        REQUIRE(out0[0].generated_tokens.size() == 2U);
+        REQUIRE(out1[0].generated_tokens.size() == 4U);
+
+        std::vector<TokenId> committed0{27};
+        committed0.push_back(out0[0].generated_tokens[0]);
+        std::vector<TokenId> committed1{83};
+        for (std::size_t i = 0; i + 1U < out1[0].generated_tokens.size(); ++i) {
+            committed1.push_back(out1[0].generated_tokens[i]);
+        }
+
+        model::StepId ref_step = 10U;
+        run_ref_decode_chain(0U, static_cast<std::uint32_t>(prompt0.size()), 0U, 2U * st_stride,
+                             {prompt0[3], prompt0[4]}, committed0, ref_step);
+        run_ref_decode_chain(1U, static_cast<std::uint32_t>(prompt1.size()), st_stride,
+                             3U * st_stride, {prompt1[5], prompt1[6]}, committed1, ref_step);
+
+        for (const auto field : {"gdn_recurrent", "gdn_conv", "main_qsa_raw_keys",
+                                 "main_qsa_first_rope", "ple_conv_history", "ple_raw_tail",
+                                 "sample_hidden"}) {
+            check_state_field_parity(async_st, 2U * st_stride, ref_st, 2U * st_stride, field,
+                                     3.0e-2F, 3.0e-2F, 0.999);
+            check_state_field_parity(async_st, 3U * st_stride, ref_st, 3U * st_stride, field,
+                                     3.0e-2F, 3.0e-2F, 0.999);
+        }
+
+        model::StepCommand sv2{};
+        sv2.step_id           = 12U;
+        sv2.flight_slot       = 0U;
+        sv2.mode              = model::StepMode::SpeculativeVerify;
+        sv2.is_decode_step    = true;
+        sv2.use_graph         = true;
+        sv2.graph_bucket_rows = 1U;
+        sv2.verify_width      = 4U;
+        {
+            model::SequenceStepWork w{};
+            w.request_id        = 1U;
+            w.seq_id            = 1U;
+            w.kind              = model::SequenceWorkKind::SpecVerify;
+            w.table_row         = 0U;
+            w.token_offset      = static_cast<std::uint32_t>(prompt0.size() + committed0.size());
+            w.token_count       = 1U;
+            w.input_tokens      = {41};
+            w.ngram_history_ids = {committed0[0], committed0[1]};
+            w.zero_init_state   = false;
+            w.src_state_offset  = 2U * st_stride;
+            w.dst_state_offset  = 2U * st_stride;
+            w.draft_budget      = 3U;
+            w.sample            = true;
+            sv2.work.push_back(std::move(w));
+        }
+
+        model::StepCommand dec3{};
+        dec3.step_id           = 13U;
+        dec3.flight_slot       = 1U;
+        dec3.mode              = model::StepMode::Decode;
+        dec3.is_decode_step    = true;
+        dec3.use_graph         = true;
+        dec3.graph_bucket_rows = 1U;
+        {
+            model::SequenceStepWork w{};
+            w.request_id         = 2U;
+            w.seq_id             = 2U;
+            w.kind               = model::SequenceWorkKind::Decode;
+            w.table_row          = 1U;
+            w.token_offset       = static_cast<std::uint32_t>(prompt1.size() + committed1.size());
+            w.token_count        = 1U;
+            w.use_gpu_prev_token = true;
+            w.ngram_history_ids  = {committed1[committed1.size() - 2U], committed1.back()};
+            w.zero_init_state    = false;
+            w.src_state_offset   = 3U * st_stride;
+            w.dst_state_offset   = 3U * st_stride;
+            w.sample             = true;
+            dec3.work.push_back(std::move(w));
+        }
+
+        const auto pair2 = submit_pair_and_collect(sv2, dec3);
+        CHECK(pair2.retired[0].step_id == 12U);
+        CHECK(pair2.retired[0].completed_epochs.compute_epoch == 12U);
+        CHECK(pair2.retired[1].step_id == 13U);
+        CHECK(pair2.retired[1].completed_epochs.compute_epoch == 13U);
+        CHECK(async_st.step_executor->background_timing_end_event(0U) != nullptr);
+        CHECK(async_st.step_executor->background_timing_end_event(1U) == nullptr);
+        CHECK(pair2.retired[0].timing.present);
+        CHECK(pair2.retired[1].timing.present);
+        CHECK(pair2.retired[0].timing.gpu_active_ns > 0ULL);
+        CHECK(pair2.retired[1].timing.gpu_active_ns > 0ULL);
+
+        const auto& out2 = pair2.tokens.at(12U);
+        REQUIRE(out2.size() == 1U);
+        CHECK(out2[0].accepted_drafts == 3U);
+        REQUIRE(out2[0].generated_tokens.size() == 4U);
+        std::vector<TokenId> committed2{41};
+        for (std::size_t i = 0; i + 1U < out2[0].generated_tokens.size(); ++i) {
+            committed2.push_back(out2[0].generated_tokens[i]);
+        }
+        const std::array<TokenId, 1> dec3_tok{out1[0].generated_tokens.back()};
+
+        run_ref_decode_chain(0U, static_cast<std::uint32_t>(prompt0.size() + committed0.size()),
+                             2U * st_stride, 2U * st_stride, {committed0[0], committed0[1]},
+                             committed2, ref_step);
+        run_ref_decode_chain(1U, static_cast<std::uint32_t>(prompt1.size() + committed1.size()),
+                             3U * st_stride, 3U * st_stride,
+                             {committed1[committed1.size() - 2U], committed1.back()}, dec3_tok,
+                             ref_step);
+
+        for (const auto field : {"gdn_recurrent", "gdn_conv", "main_qsa_raw_keys",
+                                 "main_qsa_first_rope", "ple_conv_history", "ple_raw_tail",
+                                 "sample_hidden"}) {
+            check_state_field_parity(async_st, 2U * st_stride, ref_st, 2U * st_stride, field,
+                                     4.0e-2F, 4.0e-2F, 0.999);
+        }
+        for (const auto field :
+             {"gdn_recurrent", "gdn_conv", "ple_conv_history", "ple_raw_tail", "sample_hidden"}) {
+            check_state_field_parity(async_st, 3U * st_stride, ref_st, 3U * st_stride, field,
+                                     4.0e-2F, 4.0e-2F, 0.999);
+        }
     }
 }

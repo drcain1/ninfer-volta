@@ -13,7 +13,7 @@ namespace ninfer::models::qwen4 {
 
 const GpuStepFailure* Qwen4StepExecutor::unrecoverable_error() const noexcept {
     if (const auto* failure = GpuStepExecutor::unrecoverable_error()) { return failure; }
-    if (fold_failure_) { return &fold_failure_; }
+    if (const auto* failure = async_fold_.failure_ptr()) { return failure; }
     if (comm_failure) { return &comm_failure; }
     for (const auto& group : st.comm_groups) {
         if (auto error = group->async_error()) {

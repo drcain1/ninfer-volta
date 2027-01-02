@@ -868,6 +868,17 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
                     gpu_ns += CompletionEvent::elapsed_ns(flight.timing_resume_start_event,
                                                           flight.timing_resume_end_event);
                 }
+                if (!flight.is_empty_step &&
+                    (flight.timing_resume_recorded || flight.timing_end_recorded)) {
+                    if (const auto* bg_end =
+                            executor_.background_timing_end_event(flight.command.flight_slot);
+                        bg_end != nullptr) {
+                        const auto& final_end = flight.timing_resume_recorded
+                                                    ? flight.timing_resume_end_event
+                                                    : flight.timing_end_event;
+                        gpu_ns += CompletionEvent::elapsed_ns(final_end, *bg_end);
+                    }
+                }
                 ret_out.timing.gpu_active_ns = gpu_ns;
             }
             flight.retired_emitted                 = true;

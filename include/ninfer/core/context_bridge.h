@@ -184,6 +184,10 @@ public:
     [[nodiscard]] virtual bool is_step_retired(std::uint32_t /*flight_slot*/) const noexcept {
         return true;
     }
+    [[nodiscard]] virtual const CompletionEvent*
+    background_timing_end_event(std::uint32_t /*flight_slot*/) const noexcept {
+        return nullptr;
+    }
 
     // A failed reader fence is distinct from a reader that is still progressing.
     [[nodiscard]] virtual const GpuStepFailure* unrecoverable_error() const noexcept {

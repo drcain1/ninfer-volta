@@ -1425,3 +1425,158 @@ TEST_CASE("GpuExecutionBackend queues early distributed decisions and reports co
         CHECK_THROWS_AS(backend.submit_envelope(decode_envelope(32, 2)), std::runtime_error);
     }
 }
+
+namespace {
+
+__global__ void bg_timing_spin_kernel(unsigned long long cycles, unsigned long long* sink) {
+    const unsigned long long t0 = clock64();
+    unsigned long long elapsed  = 0ULL;
+    do {
+        elapsed = clock64() - t0;
+    } while (elapsed < cycles);
+    *sink = elapsed;
+}
+
+struct BackgroundTimingExecutor final : GpuStepExecutor {
+    DeviceStream bg_stream;
+    CompletionEvent fork_event;
+    CompletionEvent bg_done;
+    DeviceBuffer sink_dev;
+    unsigned long long compute_cycles = 0ULL;
+    unsigned long long bg_cycles      = 0ULL;
+    bool fork_after_compute           = true;
+    bool submit_bg                    = false;
+    mutable bool bg_outstanding       = false;
+    bool has_bg_timing                = false;
+
+    explicit BackgroundTimingExecutor(const DeviceContext& ctx)
+        : bg_stream(ctx),
+          fork_event(ctx),
+          bg_done(ctx, true),
+          sink_dev(ctx.device_id(), sizeof(unsigned long long)) {}
+
+    StepSubmitStatus execute_step(const GpuStepContext& ctx) override {
+        has_bg_timing = false;
+        auto* sink    = reinterpret_cast<unsigned long long*>(sink_dev.data());
+        auto* cstream = static_cast<cudaStream_t>(ctx.compute_stream.native_stream());
+        auto* bstream = static_cast<cudaStream_t>(bg_stream.native_stream());
+
+        if (submit_bg && !fork_after_compute) {
+            fork_event.record(ctx.compute_stream);
+            fork_event.wait(bg_stream.view());
+            bg_timing_spin_kernel<<<1, 1, 0, bstream>>>(bg_cycles, sink);
+            bg_done.record(bg_stream.view());
+            bg_outstanding = true;
+            has_bg_timing  = true;
+        }
+        if (compute_cycles > 0ULL) {
+            bg_timing_spin_kernel<<<1, 1, 0, cstream>>>(compute_cycles, sink);
+        }
+        if (submit_bg && fork_after_compute) {
+            fork_event.record(ctx.compute_stream);
+            fork_event.wait(bg_stream.view());
+            bg_timing_spin_kernel<<<1, 1, 0, bstream>>>(bg_cycles, sink);
+            bg_done.record(bg_stream.view());
+            bg_outstanding = true;
+            has_bg_timing  = true;
+        }
+        copy_bytes_async(ctx.output_staging.subspan(0, sizeof(TokenId)),
+                         ctx.device_arena.span().subspan(0, sizeof(TokenId)), ctx.compute_stream);
+        return StepSubmitStatus::Completed;
+    }
+
+    bool is_step_retired(std::uint32_t) const noexcept override {
+        if (!bg_outstanding) { return true; }
+        if (!bg_done.ready()) { return false; }
+        bg_outstanding = false;
+        return true;
+    }
+
+    const CompletionEvent* background_timing_end_event(std::uint32_t) const noexcept override {
+        return has_bg_timing ? &bg_done : nullptr;
+    }
+
+    std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand&,
+                                                          ConstMemorySpan staging) override {
+        TokenId token = 0;
+        std::memcpy(&token, staging.data, sizeof(token));
+        model::SequenceStepOutput out;
+        out.generated_tokens.push_back(token);
+        return {out};
+    }
+};
+
+model::StepOutcome run_timed_step(GpuExecutionBackend& backend,
+                                  const model::CollectiveEnvelope& env) {
+    backend.submit_envelope(env);
+    for (int iter = 0; iter < 100000; ++iter) {
+        for (auto& out : backend.poll_outcomes(static_cast<std::uint64_t>(iter + 1))) {
+            REQUIRE(out.ok());
+            if (out.device_retired && out.step_id == env.step_id) { return out; }
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    FAIL("Timed out waiting for timed step retirement");
+    return {};
+}
+
+} // namespace
+
+TEST_CASE("GpuExecutionBackend includes non-overlapped background timing tail in gpu_active_ns") {
+    GpuExecutionHarness h(1U << 20, 1U << 20, 4096, 4096, 4, 8, false);
+    BackgroundTimingExecutor executor(h.ctx);
+    GpuExecutionBackendConfig config;
+    config.enable_step_timing = true;
+    GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
+                                executor, config);
+
+    constexpr unsigned long long kShortCycles = 2'000'000ULL;
+    constexpr unsigned long long kLongCycles  = 20'000'000ULL;
+
+    executor.compute_cycles = kShortCycles;
+    executor.submit_bg      = false;
+    const auto compute_only = run_timed_step(backend, decode_envelope(1, 0));
+    REQUIRE(compute_only.timing.present);
+    CHECK(compute_only.timing.gpu_active_ns > 0ULL);
+
+    executor.compute_cycles     = kShortCycles;
+    executor.bg_cycles          = kLongCycles;
+    executor.fork_after_compute = true;
+    executor.submit_bg          = true;
+    const auto with_tail        = run_timed_step(backend, decode_envelope(2, 0));
+    REQUIRE(with_tail.timing.present);
+    CHECK(with_tail.timing.gpu_active_ns > compute_only.timing.gpu_active_ns + 5'000'000ULL);
+
+    executor.compute_cycles     = kLongCycles;
+    executor.bg_cycles          = kShortCycles;
+    executor.fork_after_compute = false;
+    executor.submit_bg          = true;
+    const auto overlapped       = run_timed_step(backend, decode_envelope(3, 0));
+    REQUIRE(overlapped.timing.present);
+    CHECK(overlapped.timing.gpu_active_ns > 0ULL);
+    CHECK(overlapped.timing.gpu_active_ns < 500'000'000ULL);
+
+    executor.compute_cycles = kLongCycles;
+    executor.submit_bg      = false;
+    const auto long_only    = run_timed_step(backend, decode_envelope(4, 0));
+    REQUIRE(long_only.timing.present);
+    CHECK(overlapped.timing.gpu_active_ns < long_only.timing.gpu_active_ns * 3ULL / 2ULL);
+
+    executor.compute_cycles     = kShortCycles;
+    executor.bg_cycles          = kLongCycles;
+    executor.fork_after_compute = true;
+    executor.submit_bg          = true;
+    const auto tail_before_idle = run_timed_step(backend, decode_envelope(5, 0));
+    REQUIRE(tail_before_idle.timing.present);
+
+    model::CollectiveEnvelope idle{};
+    idle.step_id     = 6;
+    idle.flight_slot = 0;
+    auto& icmd       = idle.replica_commands.emplace_back();
+    icmd.step_id     = 6;
+    icmd.flight_slot = 0;
+    icmd.mode        = model::StepMode::Idle;
+    const auto idle_out = run_timed_step(backend, idle);
+    REQUIRE(idle_out.timing.present);
+    CHECK(idle_out.timing.gpu_active_ns < tail_before_idle.timing.gpu_active_ns);
+}
