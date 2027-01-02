@@ -9,7 +9,8 @@ void launch_cyclic_swa_symmetric(const ContextSwaLaunchArgs& args,
     auto launch = args;
     if (args.split.uses_partials && !args.split_plan && args.geom.head_dim == 128 &&
         args.geom.group_size() == 4 && args.tokens == 16 && args.batch * args.geom.kv_heads >= 64 &&
-        args.mod.logit_softcap == 0.0F && !args.mod.sinks && !args.mod.output_gate) {
+        args.mod.logit_softcap == 0.0F && !args.mod.sinks && !args.mod.output_gate &&
+        context_swa_hmma_aligned<false>(args, empty_paged, ring)) {
         launch.split.pool_splits   = args.batch;
         launch.split.uses_partials = false;
     }

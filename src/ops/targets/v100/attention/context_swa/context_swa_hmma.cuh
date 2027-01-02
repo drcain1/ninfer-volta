@@ -184,15 +184,6 @@ __device__ __forceinline__ float stage_bf16_raw_hw16_swizzled(
     return ps.inv;
 }
 
-// ============================================================================
-// Tier-1 Native Volta HMMA.884 Context-Query & Cyclic-SWA Engine
-// (D == 128, GroupSize in {3, 4, 8}, KeyBlock == 32, MPerWarp == 1,
-//  WarpsPerCta in {2, 4, 6, 8} -> Br in {16, 32, 48, 64})
-//   - Half-warp (16-thread) vectorized uint4 Q/K staging + speculative 1-pass V staging
-//   - Register-only P shuffles + overlayed K/V SMEM (<= 25.5 KiB total, zero spills)
-//   - Per-row Pow2Scale on Q/K + dynamic V tile scaling (exact across full BF16 range)
-//   - Contiguous FP32 partials when split; direct BF16 write when unsplit
-// ============================================================================
 template <bool IsPaged, ContextSwaVis Vis, int GroupSize, int WarpsPerCta, bool ValueIsF16>
 __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
     void context_swa_hmma_d128_kernel(ContextSwaLaunchArgs args, PagedKvDeviceDesc paged,
@@ -298,8 +289,6 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
     const std::uint32_t qs_base = smem_u32(s_q);
     const std::uint32_t ks_base = smem_u32(s_kv);
 
-    // Cooperatively stage Br Q rows via 16-thread half-warps into XOR-swizzled FP16 SMEM
-    // with all 4 uint4 GMEM loads issued in flight before conversion/reduction.
     {
         const __nv_bfloat16* q_ptr =
             args.q + static_cast<std::int64_t>(b) * tokens * q_heads * D;
@@ -427,7 +416,6 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
             }
         }
 
-        // Cooperatively stage K tile via 16-thread half-warps with batched uint4 loads in flight.
 #pragma unroll 1
         for (int base_k = 0; base_k < KeyBlock; base_k += kKvBatch * NumHw) {
             uint4 k_raw[kKvBatch];
@@ -492,7 +480,6 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
         }
         __syncthreads();
 
-        // S = Q * K^T via HMMA.884 row.col (1 warp = 8 Q rows x 32 K cols)
         float s[8] = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll 4
         for (int chunk = 0; chunk < 16; ++chunk) {
@@ -519,7 +506,6 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
 
         __syncthreads();
 
-        // Vectorized V staging into s_kv with batched uint4 loads + speculative 1-pass scale scan.
         float v_rescale_acc    = 1.0F;
         const bool need_v_scan = is_temp || !ValueIsF16 || (v_scale_cur != 1.0F);
         bool v_needs_sync      = true;
@@ -699,7 +685,6 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
             }
         }
 
-        // Apply exact visibility mask + online softmax + pack P in registers.
         unsigned p_reg[4];
         float bm_a = -CUDART_INF_F;
         float bm_b = -CUDART_INF_F;
@@ -1147,6 +1132,28 @@ __global__ void context_swa_general_warp_kernel(ContextSwaLaunchArgs args, Paged
     if (args.split.uses_partials) { ninfer::pdl::trigger_dependents(); }
 }
 
+inline bool ptr_aligned16(const void* p) noexcept {
+    return (reinterpret_cast<std::uintptr_t>(p) & 15U) == 0U;
+}
+
+template <bool IsPaged>
+inline bool context_swa_hmma_aligned(const ContextSwaLaunchArgs& args,
+                                     const PagedKvDeviceDesc& paged,
+                                     const CyclicRingDeviceDesc& ring) noexcept {
+    if (!ptr_aligned16(args.q) || !ptr_aligned16(args.out) || !ptr_aligned16(args.query_k) ||
+        !ptr_aligned16(args.query_v) ||
+        (args.split.uses_partials && !ptr_aligned16(args.partials.acc))) {
+        return false;
+    }
+    if constexpr (IsPaged) {
+        return ptr_aligned16(paged.arena_base) && ((paged.k_data_off & 15U) == 0U) &&
+               ((paged.v_data_off & 15U) == 0U);
+    } else {
+        return ptr_aligned16(ring.arena_base) && ((ring.k_field_off & 15U) == 0U) &&
+               ((ring.v_field_off & 15U) == 0U);
+    }
+}
+
 template <bool IsPaged, ContextSwaVis Vis>
 inline void dispatch_context_swa_split(const ContextSwaLaunchArgs& args,
                                        const PagedKvDeviceDesc& paged,
@@ -1154,7 +1161,8 @@ inline void dispatch_context_swa_split(const ContextSwaLaunchArgs& args,
     const bool simple_math = args.mod.logit_softcap == 0.0F && args.mod.sinks == nullptr &&
                              args.mod.output_gate == nullptr;
     const bool can_mma = simple_math && (!IsPaged || (!paged.host_direct && paged.cp_size <= 1U)) &&
-                         v100_has_tier1_context_swa_mma(args.geom);
+                         v100_has_tier1_context_swa_mma(args.geom) &&
+                         context_swa_hmma_aligned<IsPaged>(args, paged, ring);
     const bool v_f16 = IsPaged ? paged.v_is_f16 : ring.v_is_f16;
 
     if (can_mma) {

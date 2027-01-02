@@ -1099,7 +1099,7 @@ template <bool Fp32NormW>
 __device__ __forceinline__ void
 kvmat_publish_key(const KvMatLayerDev& ly, std::uint64_t rec_off, int pos, unsigned slot, int head,
                   int head_dim, const float* sm_k, float sum_sq, int rotary_dim, float eps,
-                  float log_theta, float attn_scale, const float* inv_freq, bool interleaved,
+                  double log_theta, float attn_scale, const float* inv_freq, bool interleaved,
                   bool unit_offset) {
     const int lane = threadIdx.x & 31;
     auto load_nw   = [&](int idx) {
@@ -1130,12 +1130,13 @@ kvmat_publish_key(const KvMatLayerDev& ly, std::uint64_t rec_off, int pos, unsig
         if (in_rot) {
             const double freq  = inv_freq
                                      ? static_cast<double>(inv_freq[pair])
-                                     : exp(-static_cast<double>(log_theta) *
+                                     : exp(-log_theta *
                                            (2.0 * static_cast<double>(pair) /
                                             static_cast<double>(rotary_dim)));
             const double angle = static_cast<double>(pos) * freq;
+            const double turns = nearbyint(angle * 0.15915494309189533577);
             const float reduced = static_cast<float>(
-                angle - nearbyint(angle * 0.159154943091895336) * 6.28318530717958648);
+                fma(-turns, 2.449293598294706414e-16, fma(-turns, 6.283185307179586232, angle)));
             float sn = 0.0F, cs = 1.0F;
             __sincosf(reduced, &sn, &cs);
             cs *= attn_scale;
@@ -1152,7 +1153,9 @@ kvmat_publish_key(const KvMatLayerDev& ly, std::uint64_t rec_off, int pos, unsig
 #if !defined(NINFER_TARGET_V100)
 struct KeyTransform {
     int rotary_dim;
-    float eps, log_theta, attn_scale;
+    float eps;
+    double log_theta;
+    float attn_scale;
     const float* inv_freq;
     bool interleaved, unit_offset;
 };
@@ -1435,7 +1438,7 @@ __launch_bounds__(256) __global__ void context_kv_post_kernel(
     const std::int32_t* __restrict__ cu_seqlens, const std::int32_t* __restrict__ counts,
     const __grid_constant__ KvMatBatchDev batch, int num_seqs, int width, int max_count,
     int total_tasks, bool is_ragged, int head_dim, int hkv, int rotary_dim, float eps,
-    float log_theta, float attn_scale, const float* __restrict__ inv_freq, bool interleaved,
+    double log_theta, float attn_scale, const float* __restrict__ inv_freq, bool interleaved,
     bool unit_offset, bool store_v_as_f16, int sk_count) {
     const int task   = static_cast<int>(blockIdx.x);
     const int y_val  = static_cast<int>(blockIdx.y);
@@ -2138,8 +2141,9 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
                        const std::int32_t* cu_seqlens_ptr, const std::int32_t* counts_ptr,
                        const KvMatBatchDev& batch, float* scratch, std::size_t scratch_bytes,
                        int num_seqs, int width, int max_count, int total_tasks, bool is_ragged,
-                       int h_dim, int head_dim, int hkv, int rotary_dim, float eps, float log_theta,
-                       float attn_scale, const float* inv_freq_ptr, bool interleaved,
+                       int h_dim, int head_dim, int hkv, int rotary_dim, float eps,
+                       double log_theta, float attn_scale, const float* inv_freq_ptr,
+                       bool interleaved,
                        bool unit_offset, bool store_v_as_f16, int sm_count, int dev, cudaStream_t stream) {
     const int kv_rows        = hkv * head_dim;
     const int num_layers     = batch.num_layers;

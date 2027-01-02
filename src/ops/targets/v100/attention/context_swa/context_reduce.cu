@@ -464,7 +464,9 @@ void launch_split_pool(const ContextSwaLaunchArgs& args, cudaStream_t stream) {
 
 void launch_context_swa_reduce(const ContextSwaLaunchArgs& args, std::int32_t, std::int32_t,
                                bool log2_max, cudaStream_t stream) {
-    if (args.geom.head_dim == 128) {
+    const bool out_aligned8  = (reinterpret_cast<std::uintptr_t>(args.out) & 7U) == 0U;
+    const bool acc_aligned16 = (reinterpret_cast<std::uintptr_t>(args.partials.acc) & 15U) == 0U;
+    if (args.geom.head_dim == 128 && (log2_max || (out_aligned8 && acc_aligned16))) {
         const std::int64_t total_rows =
             static_cast<std::int64_t>(args.batch) * args.tokens * args.geom.query_heads;
         if (total_rows <= 512) {

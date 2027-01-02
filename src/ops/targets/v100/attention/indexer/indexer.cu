@@ -928,30 +928,30 @@ __launch_bounds__(256, 2) __global__
 // Batched Volta HMMA.884 Prefill QSA Indexer (Width=32 queries/CTA, 512 threads,
 // 16 warps x 2 queries/warp = 8 Q rows/warp -> 32x less K GMEM traffic!)
 // ============================================================================
-constexpr int kPrefillWidth   = Layout::query_width; // 32
-constexpr int kPrefillPitch   = Layout::row_keys;    // 960
+constexpr int kPrefillWidth   = Layout::query_width;
+constexpr int kPrefillPitch   = Layout::row_keys;
 constexpr int kPrefillKeyCols = 128;
 
 __device__ __forceinline__ int v100_idx_swizzle_chunk(int row, int chunk) {
     return chunk ^ ((row & 3) | (((row >> 3) & 1) << 2));
 }
 
-__device__ __forceinline__ unsigned v100_idx_bf16x8_to_f16x8(uint4 raw, std::uint32_t dst_addr) {
+__device__ __forceinline__ void v100_idx_bf16x8_to_f16x8(uint4 raw, std::uint32_t dst_addr,
+                                                         unsigned& bad) {
+    constexpr float kPreScale = 1024.0F;
     const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
-    unsigned max_u = 0U;
     unsigned out[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const unsigned w  = ws[j];
-        const unsigned lo = w & 0x7fffU;
-        const unsigned hi = (w >> 16) & 0x7fffU;
-        max_u             = max(max_u, max(lo, hi));
-        const __half2 h =
-            __floats2half2_rn(__uint_as_float(w << 16), __uint_as_float(w & 0xffff0000U));
-        out[j] = *reinterpret_cast<const unsigned*>(&h);
+        const __half2 h   = __floats2half2_rn(__uint_as_float(w << 16) * kPreScale,
+                                              __uint_as_float(w & 0xffff0000U) * kPreScale);
+        const unsigned hu = *reinterpret_cast<const unsigned*>(&h);
+        const unsigned hm = hu & 0x7fff7fffU;
+        bad |= (hm + 0x04000400U) | (((w & 0x7fff7fffU) + 0x7fff7fffU) & ~(hm + 0x7f7f7f7fU));
+        out[j] = hu;
     }
     sts128(dst_addr, make_uint4(out[0], out[1], out[2], out[3]));
-    return max_u;
 }
 
 template <bool Weighted>
@@ -1334,16 +1334,16 @@ __launch_bounds__(512, 1) __global__
     constexpr int kThreads = 512;
     constexpr int kChunks  = 16; // 128 / 8
     constexpr int kKeyCols = kPrefillKeyCols;
-    constexpr int kNHalves = kKeyCols / 32; // 4
-    constexpr int kKUnroll = kKeyCols / 32; // 4
-    constexpr int kPgTile  = kKeyCols / 16; // 8 pages per K-tile
-    constexpr int kPgGroup = 32 / kPgTile;  // 4 K-tiles cached per warp refresh
+    constexpr int kNHalves = kKeyCols / 32;
+    constexpr int kKUnroll = kKeyCols / 32;
+    constexpr int kPgTile  = kKeyCols / 16;
+    constexpr int kPgGroup = 32 / kPgTile;
     constexpr int kSlack   = 64;
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    __half* s_q = reinterpret_cast<__half*>(smem_raw);                 // 32 KiB
-    __half* s_k = s_q + kPrefillWidth * 4 * 128;                       // 32 KiB
-    int* s_hist = reinterpret_cast<int*>(s_k + kKeyCols * 128);        //  8 KiB
+    __half* s_q = reinterpret_cast<__half*>(smem_raw);
+    __half* s_k = s_q + kPrefillWidth * 4 * 128;
+    int* s_hist = reinterpret_cast<int*>(s_k + kKeyCols * 128);
     __shared__ PrefillTileMeta sm;
     __shared__ int s_vis[kPrefillWidth];
     [[maybe_unused]] __shared__ PrefillHeadWeights<Weighted> s_qw;
@@ -1389,8 +1389,7 @@ __launch_bounds__(512, 1) __global__
         }
         __syncthreads();
 
-        const unsigned hmask = 0xffffU << (lane & 16);
-        unsigned q_issue_loc = 0U;
+        unsigned q_bad = 0U;
         for (int i = tid; i < kPrefillWidth * 4 * kChunks; i += kThreads) {
             const int q_row = i >> 4;
             const int chunk = i & 15;
@@ -1404,15 +1403,9 @@ __launch_bounds__(512, 1) __global__
                 raw = common::load_ldg<uint4>(src);
             }
             const int swz = v100_idx_swizzle_chunk(q_row, chunk);
-            unsigned max_u =
-                v100_idx_bf16x8_to_f16x8(raw, smem_u32(s_q + q_row * 128 + swz * 8));
-#pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
-                max_u = max(max_u, __shfl_xor_sync(hmask, max_u, off));
-            }
-            if (max_u >= 0x4780U || (max_u != 0U && max_u < 0x3880U)) { q_issue_loc = 1U; }
+            v100_idx_bf16x8_to_f16x8(raw, smem_u32(s_q + q_row * 128 + swz * 8), q_bad);
         }
-        const int q_any = __syncthreads_or(q_issue_loc != 0U);
+        const int q_any = __syncthreads_or((q_bad & 0x80008000U) != 0U);
         if (tid == 0) { sm.q_issue = q_any; }
         __syncthreads();
 
@@ -1479,18 +1472,14 @@ __launch_bounds__(512, 1) __global__
             const int k_chunk        = tid & 15;
             const std::uint32_t ksa0 = smem_u32(
                 s_k + k_row_base * 128 + v100_idx_swizzle_chunk(k_row_base, k_chunk) * 8);
-            bool k_iss = false;
+            unsigned k_bad = 0U;
 #pragma unroll
             for (int u = 0; u < kKUnroll; ++u) {
-                unsigned max_u = v100_idx_bf16x8_to_f16x8(
-                    k_reg[u], ksa0 + static_cast<std::uint32_t>(u * 8192));
-#pragma unroll
-                for (int off = 8; off > 0; off >>= 1) {
-                    max_u = max(max_u, __shfl_xor_sync(hmask, max_u, off));
-                }
-                if (max_u >= 0x4780U || (max_u != 0U && max_u < 0x3880U)) { k_iss = true; }
+                v100_idx_bf16x8_to_f16x8(k_reg[u], ksa0 + static_cast<std::uint32_t>(u * 8192),
+                                         k_bad);
             }
-            const bool any_issue = (__syncthreads_or(k_iss) != 0) || (sm.q_issue != 0);
+            const bool any_issue =
+                (__syncthreads_or((k_bad & 0x80008000U) != 0U) != 0) || (sm.q_issue != 0);
 
             if (has_nx) { load_k_step(step + 1, k_reg); }
 
@@ -1549,8 +1538,8 @@ __launch_bounds__(512, 1) __global__
                     const float v4   = ((lane & 1) ? s5 : s4) +
                                        __shfl_xor_sync(full, (lane & 1) ? s4 : s5, 1);
                     const float peer = __shfl_xor_sync(full, (lane & 16) ? v0 : v4, 16);
-                    const float out0 = (lane & 16) ? peer : v0;
-                    const float out1 = (lane & 16) ? v4 : peer;
+                    const float out0 = ((lane & 16) ? peer : v0) * 0x1p-20F;
+                    const float out1 = ((lane & 16) ? v4 : peer) * 0x1p-20F;
                     unsigned sc0, sc1;
                     if constexpr (!Weighted) {
                         sc0 = __float_as_uint(out0) | 0x80000000U;

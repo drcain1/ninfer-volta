@@ -675,9 +675,9 @@ __launch_bounds__(256, 4) __global__ void context_kv_materialize_layer_kernel(
     const void* __restrict__ wv_scales, int wv_padded_h, const void* __restrict__ knorm_w,
     std::uint8_t* __restrict__ arena_base, const std::int64_t* __restrict__ dst_offs,
     std::size_t k_field_off, std::size_t v_field_off, int h_dim, int head_dim, int hkv,
-    int rotary_dim, float eps, float log_theta, float attn_scale, const float* __restrict__ inv_freq,
-    bool interleaved, bool unit_offset, bool store_v_as_f16, std::uint32_t capacity,
-    std::uint32_t padded_capacity) {
+    int rotary_dim, float eps, double log_theta, float attn_scale,
+    const float* __restrict__ inv_freq, bool interleaved, bool unit_offset, bool store_v_as_f16,
+    std::uint32_t capacity, std::uint32_t padded_capacity) {
     extern __shared__ float smem[]; // [head_dim] FP32 K buffer
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -760,12 +760,13 @@ __launch_bounds__(256, 4) __global__ void context_kv_materialize_layer_kernel(
         if (in_rot) {
             const double freq  = inv_freq
                                      ? static_cast<double>(inv_freq[pair])
-                                     : exp(-static_cast<double>(log_theta) *
+                                     : exp(-log_theta *
                                            (2.0 * static_cast<double>(pair) /
                                             static_cast<double>(rotary_dim)));
             const double angle = static_cast<double>(pos) * freq;
+            const double turns = nearbyint(angle * 0.15915494309189533577);
             const float reduced = static_cast<float>(
-                angle - nearbyint(angle * 0.159154943091895336) * 6.28318530717958648);
+                fma(-turns, 2.449293598294706414e-16, fma(-turns, 6.283185307179586232, angle)));
             float sn = 0.0F, cs = 1.0F;
             __sincosf(reduced, &sn, &cs);
             cs *= attn_scale;
@@ -862,9 +863,9 @@ __launch_bounds__((BT == 16 ? 128 : 256), 2) __global__ void context_kv_material
     const void* __restrict__ wv_qdata, const void* __restrict__ wv_scales, int wv_padded_h,
     const void* __restrict__ knorm_w, std::uint8_t* __restrict__ arena_base,
     const std::int64_t* __restrict__ dst_offs, std::size_t k_field_off, std::size_t v_field_off,
-    int h_dim, int head_dim, int hkv, int rotary_dim, float eps, float log_theta, float attn_scale,
-    const float* __restrict__ inv_freq, bool interleaved, bool unit_offset, bool store_v_as_f16,
-    std::uint32_t capacity, std::uint32_t padded_capacity) {
+    int h_dim, int head_dim, int hkv, int rotary_dim, float eps, double log_theta,
+    float attn_scale, const float* __restrict__ inv_freq, bool interleaved, bool unit_offset,
+    bool store_v_as_f16, std::uint32_t capacity, std::uint32_t padded_capacity) {
     constexpr int kWarps         = (BT == 16) ? 4 : 8;
     constexpr int kThreads       = kWarps * 32;
     constexpr int kWarpM         = BT / 16;
@@ -1333,13 +1334,16 @@ __launch_bounds__((BT == 16 ? 128 : 256), 2) __global__ void context_kv_material
             const float n0    = k_row[i0] * inv * load_nw(i0);
             const float n1    = k_row[i1] * inv * load_nw(i1);
             if (in_rot) {
-                const float freq =
-                    inv_freq ? inv_freq[pair]
-                             : expf(-log_theta * (2.0F * static_cast<float>(pair) /
-                                                  static_cast<float>(rotary_dim)));
-                const float angle = static_cast<float>(pos) * freq;
+                const double freq =
+                    inv_freq ? static_cast<double>(inv_freq[pair])
+                             : exp(-log_theta * (2.0 * static_cast<double>(pair) /
+                                                 static_cast<double>(rotary_dim)));
+                const double angle = static_cast<double>(pos) * freq;
+                const double turns = nearbyint(angle * 0.15915494309189533577);
+                const float reduced = static_cast<float>(
+                    fma(-turns, 2.449293598294706414e-16, fma(-turns, 6.283185307179586232, angle)));
                 float sn = 0.0F, cs = 1.0F;
-                sincosf(angle, &sn, &cs);
+                __sincosf(reduced, &sn, &cs);
                 cs *= attn_scale;
                 sn *= attn_scale;
                 k_dst[i0] = __float2bfloat16_rn(n0 * cs - n1 * sn);
@@ -1738,7 +1742,7 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
         }
         inv_freq_ptr = static_cast<const float*>(spec.rope.inv_freq->data);
     }
-    const float log_theta    = std::log(spec.rope.theta);
+    const double log_theta   = std::log(static_cast<double>(spec.rope.theta));
     const bool interleaved   = spec.rope.layout == RopeLayout::Interleaved;
     const std::size_t smem_b = static_cast<std::size_t>(spec.head_dim) * sizeof(float);
     const int kv_rows        = spec.head_dim * spec.kv_heads;
