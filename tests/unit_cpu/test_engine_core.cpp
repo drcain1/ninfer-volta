@@ -1075,6 +1075,108 @@ TEST_CASE("Batch-aware adaptive speculation caps total verify width and promotes
     }
 }
 
+TEST_CASE("AdaptiveSpecState snaps draft budgets to captured verify widths") {
+    SpeculativePolicy snap_policy{};
+    snap_policy.enabled                   = true;
+    snap_policy.ewma_alpha                = 0.25;
+    snap_policy.min_accept_to_expand      = 0.55;
+    snap_policy.max_accept_to_shrink      = 0.28;
+    snap_policy.min_adaptive_draft_tokens = 2U;
+
+    {
+        const std::array<std::uint32_t, 2> dflash_widths{4U, 8U};
+        SpeculativePolicy p = snap_policy;
+        p.max_draft_tokens  = 7U;
+        AdaptiveSpecState st{};
+        st.reset(7U);
+
+        for (int i = 0; i < 16 && st.current_budget == 7U; ++i) {
+            st.observe(7U, 1U, p, dflash_widths);
+            CHECK((st.current_budget == 7U || st.current_budget == 3U));
+        }
+        REQUIRE(st.current_budget == 3U);
+        CHECK(st.ewma_accept_rate == doctest::Approx(0.415));
+
+        for (int i = 0; i < 20; ++i) {
+            st.observe(10U, 1U, p, dflash_widths);
+            CHECK(st.current_budget == 3U);
+        }
+        CHECK(st.ewma_accept_rate < p.max_accept_to_shrink);
+        CHECK(st.ewma_accept_rate >= 0.05);
+
+        for (int i = 0; i < 16 && st.current_budget == 3U; ++i) {
+            st.observe(3U, 0U, p, dflash_widths);
+            CHECK((st.current_budget == 3U || st.current_budget == 0U));
+        }
+        CHECK(st.current_budget == 0U);
+        CHECK(st.ewma_accept_rate < 0.05);
+
+        p.probe_interval_steps = 4U;
+        for (int i = 0; i < 4; ++i) { st.observe_non_spec_step(p, dflash_widths); }
+        CHECK(st.current_budget == 3U);
+
+        st.reset(7U);
+        for (int i = 0; i < 16 && st.current_budget == 7U; ++i) {
+            st.observe(7U, 1U, p, dflash_widths);
+        }
+        REQUIRE(st.current_budget == 3U);
+        for (int i = 0; i < 16 && st.current_budget == 3U; ++i) {
+            st.observe(3U, 2U, p, dflash_widths);
+            CHECK((st.current_budget == 3U || st.current_budget == 7U));
+        }
+        CHECK(st.current_budget == 7U);
+        CHECK(st.ewma_accept_rate == doctest::Approx(0.415));
+    }
+
+    {
+        const std::array<std::uint32_t, 2> mtp_widths{2U, 4U};
+        SpeculativePolicy p = snap_policy;
+        p.max_draft_tokens  = 3U;
+        AdaptiveSpecState st{};
+        st.reset(3U);
+
+        for (int i = 0; i < 20; ++i) {
+            st.observe(5U, 1U, p, mtp_widths);
+            CHECK(st.current_budget == 3U);
+        }
+        CHECK(st.ewma_accept_rate < p.max_accept_to_shrink);
+        CHECK(st.ewma_accept_rate >= 0.05);
+
+        for (int i = 0; i < 16 && st.current_budget == 3U; ++i) {
+            st.observe(3U, 0U, p, mtp_widths);
+            CHECK((st.current_budget == 3U || st.current_budget == 1U));
+        }
+        REQUIRE(st.current_budget == 1U);
+        for (int i = 0; i < 16 && st.current_budget == 1U; ++i) {
+            st.observe(1U, 0U, p, mtp_widths);
+            CHECK((st.current_budget == 1U || st.current_budget == 0U));
+        }
+        CHECK(st.current_budget == 0U);
+    }
+
+    {
+        SpeculativePolicy legacy = snap_policy;
+        legacy.max_draft_tokens  = 7U;
+        legacy.ewma_alpha        = 1.0;
+        legacy.min_adaptive_draft_tokens = 1U;
+        AdaptiveSpecState st{};
+        st.reset(7U);
+
+        for (std::uint32_t expected = 6U; expected >= 1U; --expected) {
+            st.observe(7U, 1U, legacy);
+            CHECK(st.current_budget == expected);
+        }
+        st.observe(7U, 1U, legacy);
+        CHECK(st.current_budget == 1U);
+        st.observe(1U, 0U, legacy);
+        CHECK(st.current_budget == 0U);
+        for (std::uint32_t expected = 1U; expected <= 7U; ++expected) {
+            st.observe(1U, 1U, legacy);
+            CHECK(st.current_budget == expected);
+        }
+    }
+}
+
 TEST_CASE("Grammar rejection is distinguished from a fully approved speculative prefix") {
     auto compiler = make_byte_grammar_compiler();
     EngineConfig cfg;

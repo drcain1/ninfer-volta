@@ -19,10 +19,12 @@ struct AdaptiveSpecState {
 
     std::uint32_t non_spec_steps = 0;
 
-    void observe_non_spec_step(const SpeculativePolicy& policy) noexcept;
+    void observe_non_spec_step(const SpeculativePolicy& policy,
+                               std::span<const std::uint32_t> verify_widths = {}) noexcept;
     void reset(std::uint32_t max_draft_tokens) noexcept;
     void observe(std::uint32_t proposed, std::uint32_t accepted,
-                 const SpeculativePolicy& policy) noexcept;
+                 const SpeculativePolicy& policy,
+                 std::span<const std::uint32_t> verify_widths = {}) noexcept;
 };
 
 struct SchedulableSeq {

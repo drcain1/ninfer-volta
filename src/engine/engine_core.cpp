@@ -1369,11 +1369,13 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     req.accepted_tokens += so.accepted_drafts;
                     if (cmd_ptr->work.size() <= kAdaptiveSpecBatchLimit) {
                         req.spec_state.observe(so.proposed_drafts, so.accepted_drafts,
-                                               config.scheduler.speculative);
+                                               config.scheduler.speculative,
+                                               config.model_spec.spec_verify_widths);
                     }
                 } else if (config.scheduler.speculative.enabled) {
                     ++req.fallback_steps;
-                    req.spec_state.observe_non_spec_step(config.scheduler.speculative);
+                    req.spec_state.observe_non_spec_step(config.scheduler.speculative,
+                                                         config.model_spec.spec_verify_widths);
                 }
 
                 // Tokens whose KV was ACTUALLY written on GPU by this forward pass:

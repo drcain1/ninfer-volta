@@ -4978,8 +4978,8 @@ TEST_CASE("v100 regression: NVFP4 singleton and small-T gate/down cancellation")
 
 TEST_CASE("v100 regression: target device properties publish sm_70 adaptive spec defaults") {
     const auto& defaults = v100_dev().properties().adaptive_spec_defaults;
-    CHECK(defaults.min_accept_to_expand == doctest::Approx(0.35));
-    CHECK(defaults.max_accept_to_shrink == doctest::Approx(0.15));
+    CHECK(defaults.min_accept_to_expand == doctest::Approx(0.55));
+    CHECK(defaults.max_accept_to_shrink == doctest::Approx(0.28));
     CHECK(defaults.max_adaptive_verify_tokens == 16U);
     CHECK(defaults.min_adaptive_draft_tokens == 2U);
     CHECK(defaults.promote_batch_draft_budget);

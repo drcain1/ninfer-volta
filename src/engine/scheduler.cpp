@@ -312,15 +312,33 @@ void AdaptiveSpecState::reset(std::uint32_t max_draft_tokens) noexcept {
     non_spec_steps   = 0;
 }
 
-void AdaptiveSpecState::observe_non_spec_step(const SpeculativePolicy& policy) noexcept {
+void AdaptiveSpecState::observe_non_spec_step(
+    const SpeculativePolicy& policy, std::span<const std::uint32_t> verify_widths) noexcept {
     if (!current_budget && max_budget && ++non_spec_steps >= policy.probe_interval_steps) {
-        current_budget = (max_budget + 1U) / 2U;
+        std::uint32_t probe = (max_budget + 1U) / 2U;
+        if (!verify_widths.empty()) {
+            const std::uint32_t floor_budget =
+                std::min(policy.min_adaptive_draft_tokens, max_budget);
+            std::uint32_t best = 0U;
+            bool found         = false;
+            for (const std::uint32_t w : verify_widths) {
+                if (w < 2U) continue;
+                const std::uint32_t k = w - 1U;
+                if (k <= max_budget && k >= floor_budget && (!found || k < best)) {
+                    best  = k;
+                    found = true;
+                }
+            }
+            if (found) { probe = best; }
+        }
+        current_budget = probe;
         non_spec_steps = 0;
     }
 }
 
 void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
-                                const SpeculativePolicy& policy) noexcept {
+                                const SpeculativePolicy& policy,
+                                std::span<const std::uint32_t> verify_widths) noexcept {
     if (proposed == 0 || max_budget == 0) return;
     non_spec_steps = 0;
     const double rate =
@@ -328,10 +346,51 @@ void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
     ewma_accept_rate = policy.ewma_alpha * rate + (1.0 - policy.ewma_alpha) * ewma_accept_rate;
     const std::uint32_t floor_budget =
         (ewma_accept_rate < 0.05) ? 0U : std::min(policy.min_adaptive_draft_tokens, max_budget);
+    if (verify_widths.empty()) {
+        if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > floor_budget) {
+            --current_budget;
+        } else if (ewma_accept_rate >= policy.min_accept_to_expand && current_budget < max_budget) {
+            ++current_budget;
+        }
+        return;
+    }
+
+    const double reset_ewma =
+        std::clamp(0.5 * (policy.max_accept_to_shrink + policy.min_accept_to_expand), 0.0, 1.0);
     if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > floor_budget) {
-        --current_budget;
+        std::uint32_t next_down = 0U;
+        bool found_down         = false;
+        for (const std::uint32_t w : verify_widths) {
+            if (w < 2U) continue;
+            const std::uint32_t k = w - 1U;
+            if (k <= max_budget && k >= floor_budget && k < current_budget) {
+                if (!found_down || k > next_down) {
+                    next_down  = k;
+                    found_down = true;
+                }
+            }
+        }
+        if (found_down) {
+            current_budget   = next_down;
+            ewma_accept_rate = reset_ewma;
+        } else if (floor_budget == 0U) {
+            current_budget = 0U;
+        }
     } else if (ewma_accept_rate >= policy.min_accept_to_expand && current_budget < max_budget) {
-        ++current_budget;
+        std::uint32_t next_up = 0U;
+        bool found_up         = false;
+        for (const std::uint32_t w : verify_widths) {
+            if (w < 2U) continue;
+            const std::uint32_t k = w - 1U;
+            if (k <= max_budget && k > current_budget) {
+                if (!found_up || k < next_up) {
+                    next_up  = k;
+                    found_up = true;
+                }
+            }
+        }
+        current_budget   = found_up ? next_up : max_budget;
+        ewma_accept_rate = reset_ewma;
     }
 }
 
