@@ -9,10 +9,12 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
+#include "ninfer/core/weight_view.h"
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "ninfer/ops/attention/sliding_window.h"
+#include "ninfer/ops/kv_cache.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
@@ -20,6 +22,7 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/residual/gated_residual.h"
+#include "ninfer/ops/rope.h"
 #include "ninfer/eplb/types.h"
 #include "ninfer/ops/weight_preparer.h"
 #include "../ops/common/poison_arena.cuh"
@@ -6201,6 +6204,389 @@ TEST_CASE("v100 regression: QSA decode merge hybrid-4x2 (Q=1,4,8) and D4w (Q=16,
                     }
                     CHECK(mx < 0.02);
                 }
+            }
+        }
+    }
+}
+
+TEST_CASE("v100 regression: context_kv_materialize_supports_weights validates QType, layout, and VoltaQpn tag") {
+    auto& dev                = v100_dev();
+    const auto exec          = dev.compute_view();
+    constexpr std::int32_t H = 2048;
+
+    auto qkv = make_test_weight(dev, QType::Q8_G32_FP16, 2560, H, 0xD101ULL, 0.2F, false);
+    prepare_test_weight(qkv, exec, WeightUsage::LinearMatrix, 32U);
+    dev.synchronize();
+    REQUIRE(qkv.weight.prepared.storage_tag == 0x56313030U);
+
+    const std::uint64_t qkv_shape[]{2560ULL, static_cast<std::uint64_t>(H)};
+    const auto qkv_geom = weight_geometry(QType::Q8_G32_FP16, QuantLayout::RowSplit, qkv_shape);
+    auto qkv_prep       = qkv.weight.prepared;
+    qkv_prep.scale_offset = qkv_geom.scale_offset;
+    WeightParent parent{qkv_geom, MemoryKind::Device, dev.device_id(), qkv.dev_buf.span().data,
+                        {},       qkv_prep};
+    WeightView kv_k{{256ULL, static_cast<std::uint64_t>(H)},
+                    {WeightRegion{&parent, 2048ULL * H, 2304ULL * H}}};
+    WeightView kv_v{{256ULL, static_cast<std::uint64_t>(H)},
+                    {WeightRegion{&parent, 2304ULL * H, 2560ULL * H}}};
+    const Weight qpn_k = native_weight(kv_k);
+    const Weight qpn_v = native_weight(kv_v);
+    REQUIRE(qpn_k.prepared.storage_tag == 0x56313030U);
+    REQUIRE(qpn_v.prepared.storage_tag == 0x56313030U);
+
+    CHECK(context_kv_materialize_supports_weights(qpn_k, qpn_v));
+
+    auto raw_q8   = make_test_weight(dev, QType::Q8_G32_FP16, 256, 256, 0xD102ULL, 0.2F, false);
+    auto raw_bf16 = make_test_weight(dev, QType::BF16, 256, 256, 0xD103ULL, 0.2F, false);
+    auto raw_fp8  = make_test_weight(dev, QType::FP8_E4M3FN_ROW_BF16, 256, 256, 0xD104ULL, 0.2F, false);
+    auto raw_q4   = make_test_weight(dev, QType::Q4_G64_FP16, 256, 256, 0xD105ULL, 0.2F, false);
+    CHECK(context_kv_materialize_supports_weights(raw_q8.weight, raw_q8.weight));
+    CHECK(context_kv_materialize_supports_weights(raw_bf16.weight, raw_bf16.weight));
+    CHECK(context_kv_materialize_supports_weights(raw_fp8.weight, raw_fp8.weight));
+    CHECK_FALSE(context_kv_materialize_supports_weights(raw_q4.weight, raw_q4.weight));
+    CHECK_FALSE(context_kv_materialize_supports_weights(raw_q8.weight, raw_bf16.weight));
+
+    Weight bad_k                = qpn_k;
+    bad_k.prepared.storage_tag  = 0x12345678U;
+    CHECK_FALSE(context_kv_materialize_supports_weights(bad_k, qpn_v));
+    CHECK_FALSE(context_kv_materialize_supports_weights(qpn_k, bad_k));
+
+    Weight fp8_qpn               = raw_fp8.weight;
+    fp8_qpn.prepared.storage_tag = 0x56313030U;
+    CHECK_FALSE(context_kv_materialize_supports_weights(fp8_qpn, fp8_qpn));
+
+    Weight bf16_qpn               = raw_bf16.weight;
+    bf16_qpn.prepared.storage_tag = 0x56313030U;
+    CHECK_FALSE(context_kv_materialize_supports_weights(bf16_qpn, bf16_qpn));
+
+    Weight odd_qpn        = qpn_k;
+    odd_qpn.k             = 48;
+    odd_qpn.padded_shape[1] = 48;
+    CHECK_FALSE(context_kv_materialize_supports_weights(odd_qpn, odd_qpn));
+}
+
+TEST_CASE("v100 regression: VoltaQpn Q8_G32_FP16 row-sliced context_kv_materialize matches unfused reference") {
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    const int dev0    = dev.device_id();
+
+    constexpr int kLayers  = 5;
+    constexpr int kH       = 2048;
+    constexpr int kHkv     = 2;
+    constexpr int kD       = 128;
+    constexpr int kKvRows  = kHkv * kD;
+    constexpr int kQkvRows = 2560;
+    constexpr int kCap     = 256;
+    constexpr int kPcap    = 256;
+    constexpr float kEps   = 1e-6F;
+    constexpr float kTheta = 1000000.0F;
+
+    struct SliceLayer {
+        TestWeightBundle qkv;
+        WeightParent parent{};
+        Weight wk{};
+        Weight wv{};
+        DeviceBuffer d_knorm;
+        Tensor t_knorm;
+    };
+
+    const std::uint64_t qkv_shape[]{static_cast<std::uint64_t>(kQkvRows),
+                                    static_cast<std::uint64_t>(kH)};
+    const auto qkv_geom = weight_geometry(QType::Q8_G32_FP16, QuantLayout::RowSplit, qkv_shape);
+
+    std::vector<SliceLayer> sl(kLayers);
+    for (int l = 0; l < kLayers; ++l) {
+        sl[l].qkv = make_test_weight(dev, QType::Q8_G32_FP16, kQkvRows, kH, 0xE100ULL + l, 0.2F,
+                                     false);
+        prepare_test_weight(sl[l].qkv, exec, WeightUsage::LinearMatrix, 32U);
+        dev.synchronize();
+        REQUIRE(sl[l].qkv.weight.prepared.storage_tag == 0x56313030U);
+
+        auto qkv_prep         = sl[l].qkv.weight.prepared;
+        qkv_prep.scale_offset = qkv_geom.scale_offset;
+        sl[l].parent = WeightParent{qkv_geom, MemoryKind::Device, dev0,
+                                    sl[l].qkv.dev_buf.span().data, {}, qkv_prep};
+        WeightView kv_k{{static_cast<std::uint64_t>(kKvRows), static_cast<std::uint64_t>(kH)},
+                        {WeightRegion{&sl[l].parent, 2048ULL * kH, (2048ULL + kKvRows) * kH}}};
+        WeightView kv_v{{static_cast<std::uint64_t>(kKvRows), static_cast<std::uint64_t>(kH)},
+                        {WeightRegion{&sl[l].parent, (2048ULL + kKvRows) * kH,
+                                      (2048ULL + 2ULL * kKvRows) * kH}}};
+        sl[l].wk = native_weight(kv_k);
+        sl[l].wv = native_weight(kv_v);
+        REQUIRE(context_kv_materialize_supports_weights(sl[l].wk, sl[l].wv));
+
+        auto h_nw     = make_host_bf16(kD, 0xE200ULL + l, 0.5F);
+        sl[l].d_knorm = DeviceBuffer(dev0, static_cast<std::size_t>(kD) * 2U);
+        h2d_sync(sl[l].d_knorm.data(), h_nw.data(), sl[l].d_knorm.size());
+        sl[l].t_knorm = Tensor(sl[l].d_knorm.span(), DType::BF16, {kD});
+    }
+
+    const std::size_t plane_bytes = static_cast<std::size_t>(kD) * kPcap * kHkv * 2ULL;
+    const std::size_t layer_str   = align256(plane_bytes);
+    const std::size_t k_base_off  = 0;
+    const std::size_t v_base_off  = layer_str * kLayers;
+    const std::size_t img_bytes   = v_base_off + layer_str * kLayers;
+
+    const RopeSpec rspec{.layout = RopeLayout::SplitHalf, .rotary_dim = kD, .theta = kTheta};
+    const KvMaterializeSpec mat_spec{
+        .hidden_size    = kH,
+        .head_dim       = kD,
+        .kv_heads       = kHkv,
+        .epsilon        = kEps,
+        .rope           = rspec,
+        .unit_offset    = false,
+        .store_v_as_f16 = true,
+    };
+
+    const auto compare_arenas = [&](const std::vector<std::uint8_t>& ref_a,
+                                    const std::vector<std::uint8_t>& got_a, int num_seqs,
+                                    const std::vector<std::pair<int, int>>& active_seq_pos) {
+        std::vector<std::vector<bool>> written(num_seqs, std::vector<bool>(kCap, false));
+        for (const auto& [s, pos] : active_seq_pos) {
+            if (pos >= 0) { written[s][pos % kCap] = true; }
+        }
+        for (int l = 0; l < kLayers; ++l) {
+            double ek = 0.0, rk = 0.0, ev = 0.0, rv = 0.0;
+            for (int s = 0; s < num_seqs; ++s) {
+                const auto* kr = reinterpret_cast<const std::uint16_t*>(
+                    ref_a.data() + static_cast<std::size_t>(s) * img_bytes + k_base_off +
+                    static_cast<std::size_t>(l) * layer_str);
+                const auto* kg = reinterpret_cast<const std::uint16_t*>(
+                    got_a.data() + static_cast<std::size_t>(s) * img_bytes + k_base_off +
+                    static_cast<std::size_t>(l) * layer_str);
+                const auto* vr = reinterpret_cast<const std::uint16_t*>(
+                    ref_a.data() + static_cast<std::size_t>(s) * img_bytes + v_base_off +
+                    static_cast<std::size_t>(l) * layer_str);
+                const auto* vg = reinterpret_cast<const std::uint16_t*>(
+                    got_a.data() + static_cast<std::size_t>(s) * img_bytes + v_base_off +
+                    static_cast<std::size_t>(l) * layer_str);
+                for (int hd = 0; hd < kHkv; ++hd) {
+                    for (int slot = 0; slot < kCap; ++slot) {
+                        const std::size_t base =
+                            (static_cast<std::size_t>(hd) * kPcap + slot) * kD;
+                        if (!written[s][slot]) {
+                            for (int d = 0; d < kD; ++d) {
+                                REQUIRE(kg[base + d] == 0xA5A5U);
+                                REQUIRE(vg[base + d] == 0xA5A5U);
+                            }
+                            continue;
+                        }
+                        for (int d = 0; d < kD; ++d) {
+                            const float rkf = bf16_bits_to_float(kr[base + d]);
+                            const float gkf = bf16_bits_to_float(kg[base + d]);
+                            const float rvf = fp16_bits_to_float(vr[base + d]);
+                            const float gvf = fp16_bits_to_float(vg[base + d]);
+                            REQUIRE(std::isfinite(gkf));
+                            REQUIRE(std::isfinite(gvf));
+                            ek += static_cast<double>(gkf - rkf) * (gkf - rkf);
+                            rk += static_cast<double>(rkf) * rkf;
+                            ev += static_cast<double>(gvf - rvf) * (gvf - rvf);
+                            rv += static_cast<double>(rvf) * rvf;
+                        }
+                    }
+                }
+            }
+            CHECK(std::sqrt(ek / std::max(rk, 1e-12)) < 0.015);
+            CHECK(std::sqrt(ev / std::max(rv, 1e-12)) < 0.015);
+        }
+    };
+
+    const auto inject_extremes = [&](std::vector<std::uint16_t>& h_ctx, int total_toks) {
+        if (total_toks >= 2) {
+            // Token 0: large BF16 activation (>= 0x4700u) triggering exact fallback.
+            h_ctx[7] = float_to_bf16_bits_rn(40960.0F);
+        }
+        if (total_toks >= 3) {
+            // Token 2: tiny nonzero BF16 activations (< 0x3d80u) triggering exact fallback.
+            for (int k = 0; k < kH; ++k) {
+                h_ctx[static_cast<std::size_t>(2) * kH + k] =
+                    float_to_bf16_bits_rn((k & 1) ? 1.0e-4F : -1.0e-4F);
+            }
+        }
+    };
+
+    DeviceBuffer d_lin_ws(dev0, 32ULL << 20);
+    DeviceBuffer d_k_tmp(dev0, static_cast<std::size_t>(kKvRows) * 256U * 2U);
+    DeviceBuffer d_v_tmp(dev0, static_cast<std::size_t>(kKvRows) * 256U * 2U);
+
+    // Verify both prefix (with partial counts) and ragged forms across all dispatch regimes:
+    // T = 1..4 (small-T VoltaQpn HMMA), T = 5, 8 (SplitK=16 Tiles=1), T = 16 (SplitK=16 Tiles=2),
+    // T = 32 (SplitK=8 Tiles=2), T = 136 (bn64 SMEM-X + partial tail).
+    for (const int T : {1, 2, 3, 4, 5, 8, 16, 32, 136}) {
+        CAPTURE(T);
+        const int num_seqs = (T >= 4 && (T % 2 == 0)) ? 2 : 1;
+        const int width    = T / num_seqs;
+
+        std::vector<std::int64_t> h_offs(num_seqs);
+        for (int s = 0; s < num_seqs; ++s) {
+            h_offs[s] = static_cast<std::int64_t>(s) * static_cast<std::int64_t>(img_bytes);
+        }
+        DeviceBuffer d_offs(dev0, static_cast<std::size_t>(num_seqs) * 8U);
+        h2d_sync(d_offs.data(), h_offs.data(), d_offs.size());
+
+        CanaryDeviceBuffer arena_ref(dev0, img_bytes * num_seqs);
+        CanaryDeviceBuffer arena_got(dev0, img_bytes * num_seqs);
+        StateImageBatchView state_ref{arena_ref.span(), Tensor(d_offs.span(), DType::I64, {num_seqs}),
+                                      Tensor(d_offs.span(), DType::I64, {num_seqs}), img_bytes,
+                                      num_seqs};
+        StateImageBatchView state_got{arena_got.span(), Tensor(d_offs.span(), DType::I64, {num_seqs}),
+                                      Tensor(d_offs.span(), DType::I64, {num_seqs}), img_bytes,
+                                      num_seqs};
+        StateFieldSlice kf{k_base_off, layer_str, plane_bytes, DType::BF16, kLayers};
+        StateFieldSlice vf{v_base_off, layer_str, plane_bytes, DType::FP16, kLayers};
+
+        std::vector<KvMaterializeLayer> mat_layers(kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            mat_layers[l] = {sl[l].wk, sl[l].wv, sl[l].t_knorm, state_got, kf, vf,
+                             static_cast<std::uint32_t>(l), static_cast<std::uint32_t>(kCap),
+                             static_cast<std::uint32_t>(kPcap)};
+        }
+
+        auto h_ctx = make_host_bf16(static_cast<std::size_t>(kH) * T, 0xE300ULL + T, 0.7F);
+        inject_extremes(h_ctx, T);
+        DeviceBuffer d_ctx(dev0, h_ctx.size() * 2U);
+        h2d_sync(d_ctx.data(), h_ctx.data(), d_ctx.size());
+
+        const std::size_t ws_bytes =
+            context_kv_materialize_workspace_capacity_bytes(mat_spec, T, kLayers);
+        CanaryDeviceBuffer d_ws(dev0, std::max<std::size_t>(ws_bytes, 256U));
+
+        // 1. Prefix form (with partial counts and negative-position skip)
+        {
+            std::vector<std::int32_t> h_cnt(num_seqs, width);
+            if (num_seqs == 2 && width > 1) { h_cnt[1] = width - 1; }
+            std::vector<std::int32_t> h_pos(T);
+            std::vector<std::pair<int, int>> active_sp;
+            for (int b = 0; b < num_seqs; ++b) {
+                for (int i = 0; i < width; ++i) {
+                    const int tok = b * width + i;
+                    const int pos = (num_seqs == 2 && b == 0 && i == 1 && width > 2)
+                                        ? -1
+                                        : (i + b * 19 + 5);
+                    h_pos[tok] = pos;
+                    if (i < h_cnt[b]) { active_sp.push_back({b, pos}); }
+                }
+            }
+
+            DeviceBuffer d_pos(dev0, h_pos.size() * 4U);
+            DeviceBuffer d_cnt(dev0, h_cnt.size() * 4U);
+            h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+            h2d_sync(d_cnt.data(), h_cnt.data(), d_cnt.size());
+
+            memset_sync(arena_ref.span().data, 0xA5, arena_ref.payload_bytes);
+            memset_sync(arena_got.span().data, 0xA5, arena_got.payload_bytes);
+
+            Tensor t_ctx2(d_ctx.span(), DType::BF16, {kH, T});
+            Tensor t_pos2(d_pos.span(), DType::I32, {width, num_seqs});
+            Tensor t_cnt1(d_cnt.span(), DType::I32, {num_seqs});
+            Tensor tk(d_k_tmp.span().subspan(0, static_cast<std::size_t>(kKvRows) * T * 2U),
+                      DType::BF16, {kKvRows, T});
+            Tensor tv(d_v_tmp.span().subspan(0, static_cast<std::size_t>(kKvRows) * T * 2U),
+                      DType::BF16, {kKvRows, T});
+            WorkspaceArena lin_ws(d_lin_ws.span());
+            for (int l = 0; l < kLayers; ++l) {
+                auto sc = lin_ws.scope();
+                ops::linear(t_ctx2, sl[l].wk, tk, ActivationPolicy::A16Only, lin_ws, exec);
+                ops::linear(t_ctx2, sl[l].wv, tv, ActivationPolicy::A16Only, lin_ws, exec);
+                Tensor k4 = tk.view({kD, kHkv, width, num_seqs});
+                Tensor v4 = tv.view({kD, kHkv, width, num_seqs});
+                ops::rmsnorm_rope(t_pos2, sl[l].t_knorm, kEps, rspec, k4, exec, false);
+                ops::kv_cache_append_cyclic_prefix(
+                    k4, v4, t_pos2, t_cnt1, KvPrefixEnvelope{0U, static_cast<std::uint32_t>(width)},
+                    state_ref, kf, vf, static_cast<std::uint32_t>(l), kCap, kPcap, exec, true);
+            }
+
+            Tensor t_ctx3(d_ctx.span(), DType::BF16, {kH, width, num_seqs});
+            WorkspaceArena mat_ws(d_ws.span());
+            capture_and_replay_graph(stream, [&]() {
+                context_kv_materialize(t_ctx3, t_pos2, t_cnt1,
+                                       KvPrefixEnvelope{0U, static_cast<std::uint32_t>(width)},
+                                       mat_layers, mat_spec, mat_ws, exec);
+            });
+            CHECK(arena_got.verify_guards());
+            CHECK(d_ws.verify_guards());
+
+            std::vector<std::uint8_t> h_ref(arena_ref.payload_bytes),
+                h_got(arena_got.payload_bytes);
+            CUDA_CHECK(cudaMemcpy(h_ref.data(), arena_ref.span().data, h_ref.size(),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_got.data(), arena_got.span().data, h_got.size(),
+                                  cudaMemcpyDeviceToHost));
+            compare_arenas(h_ref, h_got, num_seqs, active_sp);
+        }
+
+        // 2. Ragged form
+        {
+            std::vector<std::int32_t> h_cu =
+                (num_seqs == 2) ? std::vector<std::int32_t>{0, width - 1, T}
+                                : std::vector<std::int32_t>{0, T};
+            std::vector<std::int32_t> h_pos(T);
+            std::vector<std::pair<int, int>> active_sp;
+            for (int s = 0; s < num_seqs; ++s) {
+                for (int tok = h_cu[s]; tok < h_cu[s + 1]; ++tok) {
+                    const int pos = (tok - h_cu[s]) + s * 23 + 7;
+                    h_pos[tok]    = pos;
+                    active_sp.push_back({s, pos});
+                }
+            }
+            DeviceBuffer d_cu(dev0, h_cu.size() * 4U);
+            DeviceBuffer d_pos(dev0, h_pos.size() * 4U);
+            h2d_sync(d_cu.data(), h_cu.data(), d_cu.size());
+            h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+
+            memset_sync(arena_ref.span().data, 0xA5, arena_ref.payload_bytes);
+            memset_sync(arena_got.span().data, 0xA5, arena_got.payload_bytes);
+
+            Tensor t_ctx2(d_ctx.span(), DType::BF16, {kH, T});
+            RaggedBatchView rb{Tensor(d_cu.span(), DType::I32, {num_seqs + 1}), {},
+                               Tensor(d_pos.span(), DType::I32, {T}), num_seqs, T,
+                               (num_seqs == 2) ? std::max(width - 1, T - (width - 1)) : T};
+            Tensor tk(d_k_tmp.span().subspan(0, static_cast<std::size_t>(kKvRows) * T * 2U),
+                      DType::BF16, {kKvRows, T});
+            Tensor tv(d_v_tmp.span().subspan(0, static_cast<std::size_t>(kKvRows) * T * 2U),
+                      DType::BF16, {kKvRows, T});
+            WorkspaceArena lin_ws(d_lin_ws.span());
+            for (int l = 0; l < kLayers; ++l) {
+                auto sc = lin_ws.scope();
+                ops::linear(t_ctx2, sl[l].wk, tk, ActivationPolicy::A16Only, lin_ws, exec);
+                ops::linear(t_ctx2, sl[l].wv, tv, ActivationPolicy::A16Only, lin_ws, exec);
+                Tensor k3 = tk.view({kD, kHkv, T});
+                Tensor v3 = tv.view({kD, kHkv, T});
+                ops::rmsnorm_rope(rb.positions, sl[l].t_knorm, kEps, rspec, k3, exec, false);
+                ops::kv_cache_append_cyclic(k3, v3, rb, state_ref, kf, vf,
+                                            static_cast<std::uint32_t>(l), kCap, kPcap, exec, true);
+            }
+
+            WorkspaceArena mat_ws(d_ws.span());
+            context_kv_materialize(t_ctx2, rb, mat_layers, mat_spec, mat_ws, exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(arena_got.verify_guards());
+            CHECK(d_ws.verify_guards());
+
+            std::vector<std::uint8_t> h_ref(arena_ref.payload_bytes),
+                h_got(arena_got.payload_bytes);
+            CUDA_CHECK(cudaMemcpy(h_ref.data(), arena_ref.span().data, h_ref.size(),
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_got.data(), arena_got.span().data, h_got.size(),
+                                  cudaMemcpyDeviceToHost));
+            compare_arenas(h_ref, h_got, num_seqs, active_sp);
+
+            // Also verify zero-workspace fallback and unsupported storage_tag rejection at T=3.
+            if (T == 3) {
+                memset_sync(arena_got.span().data, 0xA5, arena_got.payload_bytes);
+                WorkspaceArena empty_ws{};
+                context_kv_materialize(t_ctx2, rb, mat_layers, mat_spec, empty_ws, exec);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                CUDA_CHECK(cudaMemcpy(h_got.data(), arena_got.span().data, h_got.size(),
+                                      cudaMemcpyDeviceToHost));
+                compare_arenas(h_ref, h_got, num_seqs, active_sp);
+
+                auto bad_layers                        = mat_layers;
+                bad_layers[0].key_weight.prepared.storage_tag = 0x12345678U;
+                CHECK_THROWS_AS(
+                    context_kv_materialize(t_ctx2, rb, bad_layers, mat_spec, mat_ws, exec),
+                    std::invalid_argument);
             }
         }
     }

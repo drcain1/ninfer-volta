@@ -28,9 +28,10 @@ set_tests_properties(v100_spill_gate PROPERTIES
   LABELS "v100;spill_gate"
 )
 
-if(TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe AND TARGET ninfer_ops_attention AND TARGET ninfer_ops_residual AND TARGET ninfer_ops_test_support)
+if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe AND TARGET ninfer_ops_attention AND TARGET ninfer_ops_residual AND TARGET ninfer_ops_test_support)
   add_executable(test_v100_regressions unit_cpu/main.cpp targets/test_v100_regressions.cu)
   target_link_libraries(test_v100_regressions PRIVATE
+    ninfer_ops_base
     ninfer_ops_linear
     ninfer_ops_moe
     ninfer_ops_attention

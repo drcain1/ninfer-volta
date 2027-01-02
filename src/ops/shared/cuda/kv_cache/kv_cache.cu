@@ -485,6 +485,12 @@ __device__ __forceinline__ std::uint32_t kv_decode_e4m3x2_to_bf16x2(std::uint16_
     const __half2 h2 = *reinterpret_cast<const __half2*>(&h2_bits);
     const float2 f2  = __half22float2(h2);
     return common::pack_bf16x2(f2.x, f2.y);
+#elif defined(NINFER_TARGET_V100)
+    const float f0 =
+        kv_mat_detail::kvmat_v100_decode_e4m3_f32(static_cast<std::uint8_t>(packed2 & 0xFFU));
+    const float f1 =
+        kv_mat_detail::kvmat_v100_decode_e4m3_f32(static_cast<std::uint8_t>(packed2 >> 8));
+    return common::pack_bf16x2(f0, f1);
 #else
     const float f0 = common::decode_e4m3(static_cast<std::uint8_t>(packed2 & 0xFFU));
     const float f1 = common::decode_e4m3(static_cast<std::uint8_t>(packed2 >> 8));
@@ -505,16 +511,20 @@ __device__ __forceinline__ float dot_weight_row(const __nv_bfloat16* __restrict_
             const auto* xv = reinterpret_cast<const uint4*>(x_col);
             const auto* wv = reinterpret_cast<const uint4*>(w_row);
             for (int v = lane; v < vecs; v += 32) {
-                const uint4 a = xv[v];
-                const uint4 b = wv[v];
-                const unsigned* ap = reinterpret_cast<const unsigned*>(&a);
-                const unsigned* bp = reinterpret_cast<const unsigned*>(&b);
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float2 fa = common::bf16x2_bits_to_float2(ap[i]);
-                    const float2 fb = common::bf16x2_bits_to_float2(bp[i]);
-                    acc = fmaf(fa.x, fb.x, fmaf(fa.y, fb.y, acc));
-                }
+                const uint4 a    = xv[v];
+                const uint4 b    = wv[v];
+                const float2 fa0 = common::bf16x2_bits_to_float2(a.x);
+                const float2 fb0 = common::bf16x2_bits_to_float2(b.x);
+                const float2 fa1 = common::bf16x2_bits_to_float2(a.y);
+                const float2 fb1 = common::bf16x2_bits_to_float2(b.y);
+                const float2 fa2 = common::bf16x2_bits_to_float2(a.z);
+                const float2 fb2 = common::bf16x2_bits_to_float2(b.z);
+                const float2 fa3 = common::bf16x2_bits_to_float2(a.w);
+                const float2 fb3 = common::bf16x2_bits_to_float2(b.w);
+                acc = fmaf(fa0.x, fb0.x, fmaf(fa0.y, fb0.y, acc));
+                acc = fmaf(fa1.x, fb1.x, fmaf(fa1.y, fb1.y, acc));
+                acc = fmaf(fa2.x, fb2.x, fmaf(fa2.y, fb2.y, acc));
+                acc = fmaf(fa3.x, fb3.x, fmaf(fa3.y, fb3.y, acc));
             }
         } else {
             for (int k = lane; k < h; k += 32) {
@@ -642,7 +652,12 @@ __device__ __forceinline__ float dot_weight_row(const __nv_bfloat16* __restrict_
             acc *= sc;
         } else {
             for (int k = lane; k < h; k += 32) {
+#if defined(NINFER_TARGET_V100)
+                acc = fmaf(kv_mat_detail::kvmat_v100_decode_e4m3_f32(c_row[k]) * sc,
+                           __bfloat162float(x_col[k]), acc);
+#else
                 acc = fmaf(common::decode_e4m3(c_row[k]) * sc, __bfloat162float(x_col[k]), acc);
+#endif
             }
         }
     }
@@ -652,7 +667,7 @@ __device__ __forceinline__ float dot_weight_row(const __nv_bfloat16* __restrict_
 // 1 CTA (256 threads = 8 warps) computes 1 (token, head) of K + V for one layer,
 // applies exact FP32 per-head RMSNorm + RoPE to K, and writes cyclic K/V directly to StateImage.
 template <QType QT, bool Fp32NormW>
-__launch_bounds__(256) __global__ void context_kv_materialize_layer_kernel(
+__launch_bounds__(256, 4) __global__ void context_kv_materialize_layer_kernel(
     const __nv_bfloat16* __restrict__ ctx, const std::int32_t* __restrict__ positions,
     const std::int32_t* __restrict__ cu_seqlens, const std::int32_t* __restrict__ counts,
     int num_seqs, int width, int max_count, int total_tokens, bool is_ragged, const void* __restrict__ wk_qdata,
@@ -743,12 +758,16 @@ __launch_bounds__(256) __global__ void context_kv_materialize_layer_kernel(
         const float n0    = smem[i0] * inv * load_nw(i0);
         const float n1    = smem[i1] * inv * load_nw(i1);
         if (in_rot) {
-            const float freq  = inv_freq ? inv_freq[pair]
-                                         : expf(-log_theta * (2.0F * static_cast<float>(pair) /
-                                                              static_cast<float>(rotary_dim)));
-            const float angle = static_cast<float>(pos) * freq;
+            const double freq  = inv_freq
+                                     ? static_cast<double>(inv_freq[pair])
+                                     : exp(-static_cast<double>(log_theta) *
+                                           (2.0 * static_cast<double>(pair) /
+                                            static_cast<double>(rotary_dim)));
+            const double angle = static_cast<double>(pos) * freq;
+            const float reduced = static_cast<float>(
+                angle - nearbyint(angle * 0.159154943091895336) * 6.28318530717958648);
             float sn = 0.0F, cs = 1.0F;
-            sincosf(angle, &sn, &cs);
+            __sincosf(reduced, &sn, &cs);
             cs *= attn_scale;
             sn *= attn_scale;
             k_dst[i0] = __float2bfloat16_rn(n0 * cs - n1 * sn);
@@ -1640,6 +1659,35 @@ void kv_cache_append_cyclic_prefix(const Tensor& k, const Tensor& v, const Tenso
     CUDA_CHECK(cudaGetLastError());
 }
 
+bool context_kv_materialize_supports_weights(const Weight& key_weight,
+                                             const Weight& value_weight) noexcept {
+    if (key_weight.qtype != value_weight.qtype || !key_weight.qdata || !value_weight.qdata) {
+        return false;
+    }
+    const QType qt = key_weight.qtype;
+    const bool ok_q =
+        (qt == QType::BF16 && key_weight.layout == QuantLayout::Contiguous &&
+         value_weight.layout == QuantLayout::Contiguous) ||
+        (qt == QType::Q8_G32_FP16 && key_weight.layout == QuantLayout::RowSplit &&
+         value_weight.layout == QuantLayout::RowSplit && key_weight.scales &&
+         value_weight.scales) ||
+        (qt == QType::FP8_E4M3FN_ROW_BF16 && key_weight.layout == QuantLayout::RowScale &&
+         value_weight.layout == QuantLayout::RowScale && key_weight.scales &&
+         value_weight.scales);
+    if (!ok_q) { return false; }
+    auto tag_ok = [qt](const Weight& w) noexcept {
+        if (w.prepared.storage_tag == 0U) { return true; }
+#if defined(NINFER_TARGET_V100)
+        if (qt == QType::Q8_G32_FP16 && w.prepared.storage_tag == 0x56313030U) {
+            const int w_ph = w.padded_shape[1] > 0 ? w.padded_shape[1] : w.k;
+            return w.k > 0 && (w.k & 31) == 0 && (w_ph & 31) == 0;
+        }
+#endif
+        return false;
+    };
+    return tag_ok(key_weight) && tag_ok(value_weight);
+}
+
 std::size_t context_kv_materialize_workspace_capacity_bytes(const KvMaterializeSpec& spec,
                                                             std::int32_t max_tokens,
                                                             std::int32_t max_layers) {
@@ -1700,24 +1748,13 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
 
     // Validate all layers up front so we can batch consecutive compatible layers cleanly.
     for (const auto& ly : layers) {
-        if (ly.key_weight.qtype != ly.value_weight.qtype || ly.key_weight.n != kv_rows ||
-            ly.key_weight.k != spec.hidden_size || ly.value_weight.n != kv_rows ||
-            ly.value_weight.k != spec.hidden_size || !ly.key_weight.qdata || !ly.value_weight.qdata) {
+        if (ly.key_weight.n != kv_rows || ly.key_weight.k != spec.hidden_size ||
+            ly.value_weight.n != kv_rows || ly.value_weight.k != spec.hidden_size) {
             throw std::invalid_argument("context_kv_materialize: layer K/V weight geometry mismatch");
         }
-        const QType qt = ly.key_weight.qtype;
-        const bool ok_q =
-            (qt == QType::BF16 && ly.key_weight.layout == QuantLayout::Contiguous &&
-             ly.value_weight.layout == QuantLayout::Contiguous) ||
-            (qt == QType::Q8_G32_FP16 && ly.key_weight.layout == QuantLayout::RowSplit &&
-             ly.value_weight.layout == QuantLayout::RowSplit && ly.key_weight.scales &&
-             ly.value_weight.scales) ||
-            (qt == QType::FP8_E4M3FN_ROW_BF16 && ly.key_weight.layout == QuantLayout::RowScale &&
-             ly.value_weight.layout == QuantLayout::RowScale && ly.key_weight.scales &&
-             ly.value_weight.scales);
-        if (!ok_q) {
+        if (!context_kv_materialize_supports_weights(ly.key_weight, ly.value_weight)) {
             throw std::invalid_argument(
-                "context_kv_materialize: unsupported weight QType/layout (supports BF16, Q8_G32_FP16, FP8_ROW)");
+                "context_kv_materialize: unsupported weight QType/layout/storage");
         }
         if (ly.key_norm_weight.dtype != DType::BF16 && ly.key_norm_weight.dtype != DType::FP32) {
             throw std::invalid_argument("context_kv_materialize: key_norm_weight must be BF16 or FP32");
@@ -1758,17 +1795,7 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
             ly0.key_weight.padded_shape[1] > 0 ? ly0.key_weight.padded_shape[1] : spec.hidden_size;
         const int wv0_ph = ly0.value_weight.padded_shape[1] > 0 ? ly0.value_weight.padded_shape[1]
                                                                 : spec.hidden_size;
-        const bool ly0_qpn =
-#if defined(NINFER_TARGET_V100)
-            ((ly0.key_weight.prepared.storage_tag != 0U &&
-              (qt != QType::Q8_G32_FP16 || ly0.key_weight.prepared.storage_tag != 0x56313030U)) ||
-             (ly0.value_weight.prepared.storage_tag != 0U &&
-              (qt != QType::Q8_G32_FP16 || ly0.value_weight.prepared.storage_tag != 0x56313030U)));
-#else
-            false;
-#endif
-        const bool ly0_fast =
-            fast_geom_ok && !ly0_qpn && ((wk0_ph & 15) == 0) && ((wv0_ph & 15) == 0);
+        const bool ly0_fast = fast_geom_ok && ((wk0_ph & 15) == 0) && ((wv0_ph & 15) == 0);
 
         if (ly0_fast) {
             const std::size_t max_l_by_ws = std::max<std::size_t>(1, avail_ws / one_layer_k_bytes);
@@ -1784,20 +1811,8 @@ void launch_materialize_layers(const Tensor& context, const std::int32_t* positi
                 const int wv_ph = ly.value_weight.padded_shape[1] > 0
                                       ? ly.value_weight.padded_shape[1]
                                       : spec.hidden_size;
-                const bool bad_tag =
-#if defined(NINFER_TARGET_V100)
-                    ((ly.key_weight.prepared.storage_tag != 0U &&
-                      (qt != QType::Q8_G32_FP16 ||
-                       ly.key_weight.prepared.storage_tag != 0x56313030U)) ||
-                     (ly.value_weight.prepared.storage_tag != 0U &&
-                      (qt != QType::Q8_G32_FP16 ||
-                       ly.value_weight.prepared.storage_tag != 0x56313030U)));
-#else
-                    (ly.key_weight.prepared.storage_tag != 0U ||
-                     ly.value_weight.prepared.storage_tag != 0U);
-#endif
                 if (ly.key_weight.qtype != qt ||
-                    (ly.key_norm_weight.dtype == DType::FP32) != fp32_nw || bad_tag ||
+                    (ly.key_norm_weight.dtype == DType::FP32) != fp32_nw ||
                     (wk_ph & 15) != 0 || (wv_ph & 15) != 0) {
                     break;
                 }

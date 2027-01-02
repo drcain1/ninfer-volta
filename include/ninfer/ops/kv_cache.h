@@ -101,6 +101,9 @@ struct KvMaterializeSpec {
     bool store_v_as_f16      = true;
 };
 
+[[nodiscard]] bool context_kv_materialize_supports_weights(const Weight& key_weight,
+                                                           const Weight& value_weight) noexcept;
+
 [[nodiscard]] std::size_t
 context_kv_materialize_workspace_capacity_bytes(const KvMaterializeSpec& spec,
                                                 std::int32_t max_tokens,

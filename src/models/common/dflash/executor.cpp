@@ -52,19 +52,10 @@ bool can_use_context_kv_materialize(const DFlashLayerWeights& dl,
     const auto& wk     = dl.context_k;
     const auto& wv     = dl.context_v;
     const auto kv_rows = local_hk * head_dim;
-    if (wk.qtype != wv.qtype || wk.n != kv_rows || wk.k != hidden_size || wv.n != kv_rows ||
-        wv.k != hidden_size || !wk.qdata || !wv.qdata || wk.prepared.storage_tag != 0U ||
-        wv.prepared.storage_tag != 0U) {
+    if (wk.n != kv_rows || wk.k != hidden_size || wv.n != kv_rows || wv.k != hidden_size ||
+        !ops::context_kv_materialize_supports_weights(wk, wv)) {
         return false;
     }
-    const bool supported_weight =
-        (wk.qtype == QType::BF16 && wk.layout == QuantLayout::Contiguous &&
-         wv.layout == QuantLayout::Contiguous) ||
-        (wk.qtype == QType::Q8_G32_FP16 && wk.layout == QuantLayout::RowSplit &&
-         wv.layout == QuantLayout::RowSplit && wk.scales && wv.scales) ||
-        (wk.qtype == QType::FP8_E4M3FN_ROW_BF16 && wk.layout == QuantLayout::RowScale &&
-         wv.layout == QuantLayout::RowScale && wk.scales && wv.scales);
-    if (!supported_weight) { return false; }
     return dl.key_norm.data != nullptr && dl.key_norm.is_contiguous() &&
            (dl.key_norm.dtype == DType::BF16 || dl.key_norm.dtype == DType::FP32) &&
            dl.key_norm.ne[0] == head_dim;
