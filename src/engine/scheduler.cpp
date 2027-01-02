@@ -310,6 +310,7 @@ void AdaptiveSpecState::reset(std::uint32_t max_draft_tokens) noexcept {
     max_budget       = max_draft_tokens;
     current_budget   = max_draft_tokens;
     non_spec_steps   = 0;
+    low_accept_steps = 0;
 }
 
 void AdaptiveSpecState::observe_non_spec_step(
@@ -330,9 +331,12 @@ void AdaptiveSpecState::observe_non_spec_step(
                 }
             }
             if (found) { probe = best; }
+            ewma_accept_rate = std::clamp(
+                0.5 * (policy.max_accept_to_shrink + policy.min_accept_to_expand), 0.0, 1.0);
         }
-        current_budget = probe;
-        non_spec_steps = 0;
+        current_budget   = probe;
+        non_spec_steps   = 0;
+        low_accept_steps = 0;
     }
 }
 
@@ -344,9 +348,9 @@ void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
     const double rate =
         static_cast<double>(std::min(accepted, proposed)) / static_cast<double>(proposed);
     ewma_accept_rate = policy.ewma_alpha * rate + (1.0 - policy.ewma_alpha) * ewma_accept_rate;
-    const std::uint32_t floor_budget =
-        (ewma_accept_rate < 0.05) ? 0U : std::min(policy.min_adaptive_draft_tokens, max_budget);
     if (verify_widths.empty()) {
+        const std::uint32_t floor_budget =
+            (ewma_accept_rate < 0.05) ? 0U : std::min(policy.min_adaptive_draft_tokens, max_budget);
         if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > floor_budget) {
             --current_budget;
         } else if (ewma_accept_rate >= policy.min_accept_to_expand && current_budget < max_budget) {
@@ -355,8 +359,12 @@ void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
         return;
     }
 
-    const double reset_ewma =
-        std::clamp(0.5 * (policy.max_accept_to_shrink + policy.min_accept_to_expand), 0.0, 1.0);
+    low_accept_steps = (ewma_accept_rate < 0.05) ? (low_accept_steps + 1U) : 0U;
+    const std::uint32_t min_floor    = std::min(policy.min_adaptive_draft_tokens, max_budget);
+    const bool allow_zero_fallback   = (ewma_accept_rate < 0.05) &&
+                                       (min_floor == 0U || low_accept_steps >= 3U);
+    const std::uint32_t floor_budget = allow_zero_fallback ? 0U : min_floor;
+
     if (ewma_accept_rate < policy.max_accept_to_shrink && current_budget > floor_budget) {
         std::uint32_t next_down = 0U;
         bool found_down         = false;
@@ -372,9 +380,11 @@ void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
         }
         if (found_down) {
             current_budget   = next_down;
-            ewma_accept_rate = reset_ewma;
+            ewma_accept_rate = std::clamp(policy.max_accept_to_shrink, 0.0, 1.0);
+            low_accept_steps = 0;
         } else if (floor_budget == 0U) {
-            current_budget = 0U;
+            current_budget   = 0U;
+            low_accept_steps = 0;
         }
     } else if (ewma_accept_rate >= policy.min_accept_to_expand && current_budget < max_budget) {
         std::uint32_t next_up = 0U;
@@ -389,8 +399,10 @@ void AdaptiveSpecState::observe(std::uint32_t proposed, std::uint32_t accepted,
                 }
             }
         }
-        current_budget   = found_up ? next_up : max_budget;
-        ewma_accept_rate = reset_ewma;
+        current_budget = found_up ? next_up : max_budget;
+        ewma_accept_rate =
+            std::clamp(0.5 * (policy.max_accept_to_shrink + policy.min_accept_to_expand), 0.0, 1.0);
+        low_accept_steps = 0;
     }
 }
 

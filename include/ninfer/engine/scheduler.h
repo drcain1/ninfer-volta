@@ -17,7 +17,8 @@ struct AdaptiveSpecState {
     std::uint32_t current_budget = 0;
     std::uint32_t max_budget     = 0;
 
-    std::uint32_t non_spec_steps = 0;
+    std::uint32_t non_spec_steps   = 0;
+    std::uint32_t low_accept_steps = 0;
 
     void observe_non_spec_step(const SpeculativePolicy& policy,
                                std::span<const std::uint32_t> verify_widths = {}) noexcept;

@@ -1095,7 +1095,7 @@ TEST_CASE("AdaptiveSpecState snaps draft budgets to captured verify widths") {
             CHECK((st.current_budget == 7U || st.current_budget == 3U));
         }
         REQUIRE(st.current_budget == 3U);
-        CHECK(st.ewma_accept_rate == doctest::Approx(0.415));
+        CHECK(st.ewma_accept_rate == doctest::Approx(p.max_accept_to_shrink));
 
         for (int i = 0; i < 20; ++i) {
             st.observe(10U, 1U, p, dflash_widths);
@@ -1104,15 +1104,21 @@ TEST_CASE("AdaptiveSpecState snaps draft budgets to captured verify widths") {
         CHECK(st.ewma_accept_rate < p.max_accept_to_shrink);
         CHECK(st.ewma_accept_rate >= 0.05);
 
+        int below_005_at_3 = 0;
         for (int i = 0; i < 16 && st.current_budget == 3U; ++i) {
             st.observe(3U, 0U, p, dflash_widths);
+            if (st.ewma_accept_rate < 0.05) { ++below_005_at_3; }
             CHECK((st.current_budget == 3U || st.current_budget == 0U));
         }
         CHECK(st.current_budget == 0U);
+        CHECK(below_005_at_3 == 3);
         CHECK(st.ewma_accept_rate < 0.05);
 
         p.probe_interval_steps = 4U;
         for (int i = 0; i < 4; ++i) { st.observe_non_spec_step(p, dflash_widths); }
+        CHECK(st.current_budget == 3U);
+        CHECK(st.ewma_accept_rate == doctest::Approx(0.415));
+        st.observe(3U, 0U, p, dflash_widths);
         CHECK(st.current_budget == 3U);
 
         st.reset(7U);

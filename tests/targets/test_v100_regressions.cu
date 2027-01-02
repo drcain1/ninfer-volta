@@ -4978,8 +4978,8 @@ TEST_CASE("v100 regression: NVFP4 singleton and small-T gate/down cancellation")
 
 TEST_CASE("v100 regression: target device properties publish sm_70 adaptive spec defaults") {
     const auto& defaults = v100_dev().properties().adaptive_spec_defaults;
-    CHECK(defaults.min_accept_to_expand == doctest::Approx(0.55));
-    CHECK(defaults.max_accept_to_shrink == doctest::Approx(0.28));
+    CHECK(defaults.min_accept_to_expand == doctest::Approx(0.50));
+    CHECK(defaults.max_accept_to_shrink == doctest::Approx(0.22));
     CHECK(defaults.max_adaptive_verify_tokens == 16U);
     CHECK(defaults.min_adaptive_draft_tokens == 2U);
     CHECK(defaults.promote_batch_draft_budget);
@@ -7361,6 +7361,8 @@ TEST_CASE("v100 regression: prefill32 QSA indexer preserves mixed-scale BF16 ord
     const float p26 = std::ldexp(1.0F, -26);
     const float p23 = std::ldexp(1.0F, -23);
     const float p40 = std::ldexp(1.0F, -40);
+    const float p60 = std::ldexp(1.0F, 60);
+    run_case("q128_k256_normal", 128.0F, 0.5F, 256.0F, 0.25F, 256.0F, 1.0F, 1);
     run_case("q32768_k2m26", 32768.0F, 0.0F, 0.0F, 1.0F, p26, 1.0F, 1);
     run_case("q2048_k2m26", 2048.0F, 0.0F, 0.0F, 1.0F, p26, 1.0F, 1);
     run_case("q2048_k2m23_tie_break", 2048.0F, 0.0F, p23, 1.0F, 1.25F * p23, 1.0F, 1);
@@ -7369,6 +7371,8 @@ TEST_CASE("v100 regression: prefill32 QSA indexer preserves mixed-scale BF16 ord
     run_case("q2m26_k32768", p26, 1.0F, 0.0F, 1.0F, 32768.0F, 1.0F, 1);
     run_case("q2m40_k1_ftz", p40, 1.0F, -1.0F, 0.0F, 1.0F, 0.0F, 1);
     run_case("q2m23_k2048_sym", 1.25F * p23, 1.0F, -2048.0F, 1.0F, 2048.0F, 0.9296875F, 1);
+    run_case("q2p60_k2p60_high_exp", p60, 0.0F, p60, 0.0F, 1.5F * p60, 0.0F, 1);
+    run_case("q2m40_k2m40_low_exp", p40, 0.0F, p40, 0.0F, 1.5F * p40, 0.0F, 1);
 
     auto run_weighted_case = [&](const char* tag, float w0, float k0_val, float k1_val,
                                  int expected_id) {

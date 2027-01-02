@@ -936,19 +936,41 @@ __device__ __forceinline__ int v100_idx_swizzle_chunk(int row, int chunk) {
     return chunk ^ ((row & 3) | (((row >> 3) & 1) << 2));
 }
 
+__device__ __forceinline__ unsigned v100_idx_max_bf16_u4(uint4 raw) {
+    const unsigned m0 = max(raw.x & 0x7fffU, (raw.x >> 16) & 0x7fffU);
+    const unsigned m1 = max(raw.y & 0x7fffU, (raw.y >> 16) & 0x7fffU);
+    const unsigned m2 = max(raw.z & 0x7fffU, (raw.z >> 16) & 0x7fffU);
+    const unsigned m3 = max(raw.w & 0x7fffU, (raw.w >> 16) & 0x7fffU);
+    return max(max(m0, m1), max(m2, m3));
+}
+
+__device__ __forceinline__ int v100_idx_shift_from_max(unsigned max_u, float& scale_out) {
+    if (max_u == 0U) {
+        scale_out = 1.0F;
+        return 0;
+    }
+    if (max_u >= 0x7f80U) {
+        scale_out = 1.0F;
+        return 1000;
+    }
+    const int bf16_exp = static_cast<int>(max_u >> 7) - 127;
+    const int shift    = max(-110, min(110, 14 - bf16_exp));
+    scale_out          = __uint_as_float(static_cast<unsigned>(shift + 127) << 23);
+    return shift;
+}
+
 __device__ __forceinline__ void v100_idx_bf16x8_to_f16x8(uint4 raw, std::uint32_t dst_addr,
-                                                         unsigned& bad) {
-    constexpr float kPreScale = 1024.0F;
+                                                         float scale, unsigned& bad) {
     const unsigned ws[4]{raw.x, raw.y, raw.z, raw.w};
     unsigned out[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const unsigned w  = ws[j];
-        const __half2 h   = __floats2half2_rn(__uint_as_float(w << 16) * kPreScale,
-                                              __uint_as_float(w & 0xffff0000U) * kPreScale);
+        const __half2 h   = __floats2half2_rn(__uint_as_float(w << 16) * scale,
+                                              __uint_as_float(w & 0xffff0000U) * scale);
         const unsigned hu = *reinterpret_cast<const unsigned*>(&h);
         const unsigned hm = hu & 0x7fff7fffU;
-        bad |= (hm + 0x04000400U) | (((w & 0x7fff7fffU) + 0x7fff7fffU) & ~(hm + 0x7f7f7f7fU));
+        bad |= (hm + 0x04000400U) | (((w & 0x7fff7fffU) + 0x7fff7fffU) & ~(hm + 0x7f807f80U));
         out[j] = hu;
     }
     sts128(dst_addr, make_uint4(out[0], out[1], out[2], out[3]));
@@ -1207,7 +1229,8 @@ __device__ __forceinline__ void pack_soa_to_aos_inplace(Key* dst_k, unsigned* bs
 }
 
 struct PrefillTileMeta {
-    int slot, total_slots, first, count, row, splits, begin, end, n_tiles, q_issue;
+    int slot, total_slots, first, count, row, splits, begin, end, n_tiles, q_issue, q_shift;
+    unsigned q_max_u, k_max_u;
 };
 
 template <bool Weighted> struct PrefillHeadWeights {
@@ -1373,6 +1396,8 @@ __launch_bounds__(512, 1) __global__
                 sm.begin         = kKeyCols * (part * chunks / tile.splits);
                 sm.end           = min(tile.visible, kKeyCols * ((part + 1) * chunks / tile.splits));
                 sm.n_tiles       = idiv_up(sm.end - sm.begin, kKeyCols);
+                sm.q_max_u       = 0U;
+                sm.k_max_u       = 0U;
             }
         }
         __syncthreads();
@@ -1389,25 +1414,53 @@ __launch_bounds__(512, 1) __global__
         }
         __syncthreads();
 
-        unsigned q_bad = 0U;
-        for (int i = tid; i < kPrefillWidth * 4 * kChunks; i += kThreads) {
-            const int q_row = i >> 4;
-            const int chunk = i & 15;
-            const int t_rel = q_row >> 2;
-            const int head  = q_row & 3;
-            uint4 raw{0U, 0U, 0U, 0U};
-            if (s_vis[t_rel] > 0) {
-                const auto* src = static_cast<const __nv_bfloat16*>(a.index_query) +
-                                  (static_cast<std::int64_t>(sm.first + t_rel) * 4 + head) * 128 +
-                                  chunk * 8;
-                raw = common::load_ldg<uint4>(src);
+        {
+            static_assert(kPrefillWidth * 4 * kChunks == 4 * kThreads);
+            uint4 q_reg[4];
+            unsigned q_loc = 0U;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int i     = tid + u * kThreads;
+                const int q_row = i >> 4;
+                const int chunk = i & 15;
+                const int t_rel = q_row >> 2;
+                const int head  = q_row & 3;
+                uint4 raw{0U, 0U, 0U, 0U};
+                if (s_vis[t_rel] > 0) {
+                    const auto* src = static_cast<const __nv_bfloat16*>(a.index_query) +
+                                      (static_cast<std::int64_t>(sm.first + t_rel) * 4 + head) *
+                                          128 +
+                                      chunk * 8;
+                    raw = common::load_ldg<uint4>(src);
+                }
+                q_reg[u] = raw;
+                q_loc    = max(q_loc, v100_idx_max_bf16_u4(raw));
             }
-            const int swz = v100_idx_swizzle_chunk(q_row, chunk);
-            v100_idx_bf16x8_to_f16x8(raw, smem_u32(s_q + q_row * 128 + swz * 8), q_bad);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                q_loc = max(q_loc, __shfl_xor_sync(full, q_loc, off));
+            }
+            if (lane == 0) { atomicMax(&sm.q_max_u, q_loc); }
+            __syncthreads();
+            float q_scale     = 1.0F;
+            const int q_shift = v100_idx_shift_from_max(sm.q_max_u, q_scale);
+            unsigned q_bad    = 0U;
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int i     = tid + u * kThreads;
+                const int q_row = i >> 4;
+                const int chunk = i & 15;
+                const int swz   = v100_idx_swizzle_chunk(q_row, chunk);
+                v100_idx_bf16x8_to_f16x8(q_reg[u], smem_u32(s_q + q_row * 128 + swz * 8), q_scale,
+                                         q_bad);
+            }
+            const int q_any = __syncthreads_or(((q_bad & 0x80008000U) != 0U) || (q_shift > 110));
+            if (tid == 0) {
+                sm.q_issue = q_any;
+                sm.q_shift = q_shift;
+            }
+            __syncthreads();
         }
-        const int q_any = __syncthreads_or((q_bad & 0x80008000U) != 0U);
-        if (tid == 0) { sm.q_issue = q_any; }
-        __syncthreads();
 
         const int buf_slot = (sm.splits > 1) ? sm.slot : static_cast<int>(blockIdx.x);
         auto* bsc0         = reinterpret_cast<unsigned*>(
@@ -1472,14 +1525,31 @@ __launch_bounds__(512, 1) __global__
             const int k_chunk        = tid & 15;
             const std::uint32_t ksa0 = smem_u32(
                 s_k + k_row_base * 128 + v100_idx_swizzle_chunk(k_row_base, k_chunk) * 8);
-            unsigned k_bad = 0U;
+            unsigned k_loc = 0U;
+#pragma unroll
+            for (int u = 0; u < kKUnroll; ++u) {
+                k_loc = max(k_loc, v100_idx_max_bf16_u4(k_reg[u]));
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                k_loc = max(k_loc, __shfl_xor_sync(full, k_loc, off));
+            }
+            if (lane == 0) { atomicMax(&sm.k_max_u, k_loc); }
+            __syncthreads();
+            float k_scale     = 1.0F;
+            const int k_shift = v100_idx_shift_from_max(sm.k_max_u, k_scale);
+            unsigned k_bad    = 0U;
 #pragma unroll
             for (int u = 0; u < kKUnroll; ++u) {
                 v100_idx_bf16x8_to_f16x8(k_reg[u], ksa0 + static_cast<std::uint32_t>(u * 8192),
-                                         k_bad);
+                                         k_scale, k_bad);
             }
+            const int total_shift = sm.q_shift + k_shift;
+            const bool shift_bad  = (k_shift > 110) || (total_shift > 120) || (total_shift < -120);
             const bool any_issue =
-                (__syncthreads_or((k_bad & 0x80008000U) != 0U) != 0) || (sm.q_issue != 0);
+                (__syncthreads_or(((k_bad & 0x80008000U) != 0U) || shift_bad) != 0) ||
+                (sm.q_issue != 0);
+            if (tid == 0) { sm.k_max_u = 0U; }
 
             if (has_nx) { load_k_step(step + 1, k_reg); }
 
@@ -1488,6 +1558,8 @@ __launch_bounds__(512, 1) __global__
             const int vis1 = s_vis[warp * 2 + 1];
 
             if (__builtin_expect(!any_issue, true)) {
+                const float unscale =
+                    __uint_as_float(static_cast<unsigned>(127 - total_shift) << 23);
                 float acc[kNHalves][8]{};
                 {
                     const int qp               = (lane >> 2) & 3;
@@ -1523,14 +1595,14 @@ __launch_bounds__(512, 1) __global__
                         const int ql     = warp * 2 + ((lane >> 4) & 1);
                         const float w_ev = s_qw.w[ql][lane & 1];
                         const float w_od = s_qw.w[ql][(lane & 1) | 2];
-                        s0 = w_ev * __fmul_rn(fmaxf(d[0], 0.0F), 0x1p-20F) +
-                             w_od * __fmul_rn(fmaxf(d[2], 0.0F), 0x1p-20F);
-                        s1 = w_ev * __fmul_rn(fmaxf(d[1], 0.0F), 0x1p-20F) +
-                             w_od * __fmul_rn(fmaxf(d[3], 0.0F), 0x1p-20F);
-                        s4 = w_ev * __fmul_rn(fmaxf(d[4], 0.0F), 0x1p-20F) +
-                             w_od * __fmul_rn(fmaxf(d[6], 0.0F), 0x1p-20F);
-                        s5 = w_ev * __fmul_rn(fmaxf(d[5], 0.0F), 0x1p-20F) +
-                             w_od * __fmul_rn(fmaxf(d[7], 0.0F), 0x1p-20F);
+                        s0 = w_ev * __fmul_rn(fmaxf(d[0], 0.0F), unscale) +
+                             w_od * __fmul_rn(fmaxf(d[2], 0.0F), unscale);
+                        s1 = w_ev * __fmul_rn(fmaxf(d[1], 0.0F), unscale) +
+                             w_od * __fmul_rn(fmaxf(d[3], 0.0F), unscale);
+                        s4 = w_ev * __fmul_rn(fmaxf(d[4], 0.0F), unscale) +
+                             w_od * __fmul_rn(fmaxf(d[6], 0.0F), unscale);
+                        s5 = w_ev * __fmul_rn(fmaxf(d[5], 0.0F), unscale) +
+                             w_od * __fmul_rn(fmaxf(d[7], 0.0F), unscale);
                     } else {
                         s0 = fmaxf(d[0], 0.0F) + fmaxf(d[2], 0.0F);
                         s1 = fmaxf(d[1], 0.0F) + fmaxf(d[3], 0.0F);
@@ -1545,8 +1617,8 @@ __launch_bounds__(512, 1) __global__
                     float out0       = (lane & 16) ? peer : v0;
                     float out1       = (lane & 16) ? v4 : peer;
                     if constexpr (!Weighted) {
-                        out0 *= 0x1p-20F;
-                        out1 *= 0x1p-20F;
+                        out0 *= unscale;
+                        out1 *= unscale;
                     }
                     unsigned sc0, sc1;
                     if constexpr (!Weighted) {
