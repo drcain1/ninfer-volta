@@ -1453,7 +1453,7 @@ struct BackgroundTimingExecutor final : GpuStepExecutor {
         : bg_stream(ctx),
           fork_event(ctx),
           bg_done(ctx, true),
-          sink_dev(ctx.device_id(), sizeof(unsigned long long)) {}
+          sink_dev(ctx.device_id(), 2U * sizeof(unsigned long long)) {}
 
     StepSubmitStatus execute_step(const GpuStepContext& ctx) override {
         has_bg_timing = false;
@@ -1464,7 +1464,7 @@ struct BackgroundTimingExecutor final : GpuStepExecutor {
         if (submit_bg && !fork_after_compute) {
             fork_event.record(ctx.compute_stream);
             fork_event.wait(bg_stream.view());
-            bg_timing_spin_kernel<<<1, 1, 0, bstream>>>(bg_cycles, sink);
+            bg_timing_spin_kernel<<<1, 1, 0, bstream>>>(bg_cycles, sink + 1);
             bg_done.record(bg_stream.view());
             bg_outstanding = true;
             has_bg_timing  = true;
@@ -1475,7 +1475,7 @@ struct BackgroundTimingExecutor final : GpuStepExecutor {
         if (submit_bg && fork_after_compute) {
             fork_event.record(ctx.compute_stream);
             fork_event.wait(bg_stream.view());
-            bg_timing_spin_kernel<<<1, 1, 0, bstream>>>(bg_cycles, sink);
+            bg_timing_spin_kernel<<<1, 1, 0, bstream>>>(bg_cycles, sink + 1);
             bg_done.record(bg_stream.view());
             bg_outstanding = true;
             has_bg_timing  = true;

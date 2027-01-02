@@ -184,6 +184,33 @@ __device__ __forceinline__ float stage_bf16_raw_hw16_swizzled(
     return ps.inv;
 }
 
+template <bool AssumeAligned16>
+__device__ __forceinline__ uint4 load_kv_u4(const void* ptr) {
+    if constexpr (AssumeAligned16) { return common::load_vec<uint4>(ptr); }
+    if (__builtin_expect((reinterpret_cast<std::uintptr_t>(ptr) & 15U) == 0U, true)) {
+        return common::load_vec<uint4>(ptr);
+    }
+    unsigned w0, w1, w2, w3;
+    asm("{\n\t"
+        ".reg .u16 t0, t1;\n\t"
+        "ld.global.nc.u16 t0, [%4+0];\n\t"
+        "ld.global.nc.u16 t1, [%4+2];\n\t"
+        "mov.b32 %0, {t0, t1};\n\t"
+        "ld.global.nc.u16 t0, [%4+4];\n\t"
+        "ld.global.nc.u16 t1, [%4+6];\n\t"
+        "mov.b32 %1, {t0, t1};\n\t"
+        "ld.global.nc.u16 t0, [%4+8];\n\t"
+        "ld.global.nc.u16 t1, [%4+10];\n\t"
+        "mov.b32 %2, {t0, t1};\n\t"
+        "ld.global.nc.u16 t0, [%4+12];\n\t"
+        "ld.global.nc.u16 t1, [%4+14];\n\t"
+        "mov.b32 %3, {t0, t1};\n\t"
+        "}\n"
+        : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3)
+        : "l"(ptr));
+    return make_uint4(w0, w1, w2, w3);
+}
+
 template <bool IsPaged, ContextSwaVis Vis, int GroupSize, int WarpsPerCta, bool ValueIsF16>
 __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
     void context_swa_hmma_d128_kernel(ContextSwaLaunchArgs args, PagedKvDeviceDesc paged,
@@ -465,7 +492,7 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
                     if (kr < KeyBlock && sub_lane == 0) { s_k_pos[kr] = kpos_val; }
                 }
                 k_ok[j]  = (k_row != nullptr);
-                k_raw[j] = (k_row != nullptr) ? common::load_vec<uint4>(k_row + sub_lane * 8)
+                k_raw[j] = (k_row != nullptr) ? load_kv_u4<IsPaged>(k_row + sub_lane * 8)
                                               : make_uint4(0U, 0U, 0U, 0U);
             }
 #pragma unroll
@@ -540,7 +567,7 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
                                     static_cast<std::size_t>(slot) * D + sub_lane * 8;
                         }
                     }
-                    v_raw[j] = (v_src != nullptr) ? common::load_vec<uint4>(v_src)
+                    v_raw[j] = (v_src != nullptr) ? load_kv_u4<IsPaged>(v_src)
                                                   : make_uint4(0U, 0U, 0U, 0U);
                 }
 #pragma unroll
@@ -601,7 +628,7 @@ __launch_bounds__(WarpsPerCta * 32, (WarpsPerCta <= 4 ? 4 : 2)) __global__
                             }
                         }
                         v_ok[j]  = (v_src != nullptr);
-                        v_raw[j] = (v_src != nullptr) ? common::load_vec<uint4>(v_src)
+                        v_raw[j] = (v_src != nullptr) ? load_kv_u4<IsPaged>(v_src)
                                                       : make_uint4(0U, 0U, 0U, 0U);
                     }
 #pragma unroll

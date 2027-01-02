@@ -1523,10 +1523,14 @@ __launch_bounds__(512, 1) __global__
                         const int ql     = warp * 2 + ((lane >> 4) & 1);
                         const float w_ev = s_qw.w[ql][lane & 1];
                         const float w_od = s_qw.w[ql][(lane & 1) | 2];
-                        s0 = w_ev * fmaxf(d[0], 0.0F) + w_od * fmaxf(d[2], 0.0F);
-                        s1 = w_ev * fmaxf(d[1], 0.0F) + w_od * fmaxf(d[3], 0.0F);
-                        s4 = w_ev * fmaxf(d[4], 0.0F) + w_od * fmaxf(d[6], 0.0F);
-                        s5 = w_ev * fmaxf(d[5], 0.0F) + w_od * fmaxf(d[7], 0.0F);
+                        s0 = w_ev * __fmul_rn(fmaxf(d[0], 0.0F), 0x1p-20F) +
+                             w_od * __fmul_rn(fmaxf(d[2], 0.0F), 0x1p-20F);
+                        s1 = w_ev * __fmul_rn(fmaxf(d[1], 0.0F), 0x1p-20F) +
+                             w_od * __fmul_rn(fmaxf(d[3], 0.0F), 0x1p-20F);
+                        s4 = w_ev * __fmul_rn(fmaxf(d[4], 0.0F), 0x1p-20F) +
+                             w_od * __fmul_rn(fmaxf(d[6], 0.0F), 0x1p-20F);
+                        s5 = w_ev * __fmul_rn(fmaxf(d[5], 0.0F), 0x1p-20F) +
+                             w_od * __fmul_rn(fmaxf(d[7], 0.0F), 0x1p-20F);
                     } else {
                         s0 = fmaxf(d[0], 0.0F) + fmaxf(d[2], 0.0F);
                         s1 = fmaxf(d[1], 0.0F) + fmaxf(d[3], 0.0F);
@@ -1538,8 +1542,12 @@ __launch_bounds__(512, 1) __global__
                     const float v4   = ((lane & 1) ? s5 : s4) +
                                        __shfl_xor_sync(full, (lane & 1) ? s4 : s5, 1);
                     const float peer = __shfl_xor_sync(full, (lane & 16) ? v0 : v4, 16);
-                    const float out0 = ((lane & 16) ? peer : v0) * 0x1p-20F;
-                    const float out1 = ((lane & 16) ? v4 : peer) * 0x1p-20F;
+                    float out0       = (lane & 16) ? peer : v0;
+                    float out1       = (lane & 16) ? v4 : peer;
+                    if constexpr (!Weighted) {
+                        out0 *= 0x1p-20F;
+                        out1 *= 0x1p-20F;
+                    }
                     unsigned sc0, sc1;
                     if constexpr (!Weighted) {
                         sc0 = __float_as_uint(out0) | 0x80000000U;

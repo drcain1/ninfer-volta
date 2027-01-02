@@ -7063,28 +7063,34 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
     const auto exec   = dev.compute_view();
     const auto stream = cuda_stream_of(exec);
 
-    auto run_misaligned = [&](bool cyclic, bool misalign_kv, int G, int T, int B, int valid_override) {
+    auto run_misaligned = [&](bool cyclic, bool misalign_io, bool misalign_arena,
+                              std::int64_t src_off, bool v_is_f16, int G, int T, int B,
+                              int valid_override) {
         CAPTURE(cyclic);
-        CAPTURE(misalign_kv);
+        CAPTURE(misalign_io);
+        CAPTURE(misalign_arena);
+        CAPTURE(src_off);
+        CAPTURE(v_is_f16);
         CAPTURE(G);
         CAPTURE(T);
         CAPTURE(B);
         CAPTURE(valid_override);
 
         const AttentionHeadGeometry g{128, G * 2, 2};
-        const int L                 = 96;
-        const int D                 = g.head_dim;
-        const std::size_t q_per_b   = static_cast<std::size_t>(D) * g.query_heads * T;
-        const std::size_t kv_per_b  = static_cast<std::size_t>(D) * g.kv_heads * T;
-        const std::size_t q_el      = q_per_b * static_cast<std::size_t>(B);
-        const std::size_t kv_el     = kv_per_b * static_cast<std::size_t>(B);
-        const std::uint32_t bt      = 64;
-        const std::uint32_t mp      = 2;
-        const std::size_t pel       = static_cast<std::size_t>(g.kv_heads) * bt * D;
-        const std::size_t pbytes    = align256(pel * 2U);
-        const std::size_t fbytes    = align256(static_cast<std::size_t>(g.kv_heads) * L * D * 2U);
-        const std::size_t io_off    = 2U;
-        const std::size_t kv_off    = misalign_kv ? 2U : 0U;
+        const int L                = 96;
+        const int D                = g.head_dim;
+        const std::size_t q_per_b  = static_cast<std::size_t>(D) * g.query_heads * T;
+        const std::size_t kv_per_b = static_cast<std::size_t>(D) * g.kv_heads * T;
+        const std::size_t q_el     = q_per_b * static_cast<std::size_t>(B);
+        const std::size_t kv_el    = kv_per_b * static_cast<std::size_t>(B);
+        const std::uint32_t bt     = 64;
+        const std::uint32_t mp     = 2;
+        const std::size_t pel      = static_cast<std::size_t>(g.kv_heads) * bt * D;
+        const std::size_t pbytes   = align256(pel * 2U);
+        const std::size_t fbytes   = align256(static_cast<std::size_t>(g.kv_heads) * L * D * 2U);
+        const std::size_t io_off   = misalign_io ? 2U : 0U;
+        const std::size_t kv_off   = misalign_arena ? 2U : 0U;
+        const std::size_t rec_pad  = static_cast<std::size_t>(src_off);
 
         std::vector<std::uint16_t> hq(q_el), hqk(kv_el), hqv(kv_el);
         for (std::size_t i = 0; i < q_el; ++i) {
@@ -7099,9 +7105,9 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
         std::vector<std::uint16_t> log_v(static_cast<std::size_t>(L) * g.kv_heads * D);
         std::vector<std::uint16_t> rk(static_cast<std::size_t>(g.kv_heads) * L * D);
         std::vector<std::uint16_t> rv(static_cast<std::size_t>(g.kv_heads) * L * D);
-        const std::size_t arena_payload = cyclic ? (fbytes * 2U) : (mp * pbytes * 2U);
+        const std::size_t arena_payload = (cyclic ? (fbytes * 2U) : (mp * pbytes * 2U)) + rec_pad;
         std::vector<std::uint8_t> arena(arena_payload + kv_off + 16U, 0U);
-        std::uint8_t* a_dst = arena.data() + kv_off;
+        std::uint8_t* a_dst = arena.data() + kv_off + rec_pad;
 
         for (int pos = 0; pos < L; ++pos) {
             for (int h = 0; h < g.kv_heads; ++h) {
@@ -7110,8 +7116,9 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
                         (static_cast<std::uint64_t>(pos) * g.kv_heads + h) * D + d;
                     const std::uint16_t kb =
                         float_to_bf16_bits_rn(uniform_f32(id, 0xF104ULL + G, -0.6F, 0.6F));
+                    const float vf         = uniform_f32(id, 0xF105ULL + G, -0.6F, 0.6F);
                     const std::uint16_t vb =
-                        float_to_bf16_bits_rn(uniform_f32(id, 0xF105ULL + G, -0.6F, 0.6F));
+                        v_is_f16 ? detail::float_to_fp16_bits_rn(vf) : float_to_bf16_bits_rn(vf);
                     log_k[id]                                           = kb;
                     log_v[id]                                           = vb;
                     rk[(static_cast<std::size_t>(h) * L + pos) * D + d] = kb;
@@ -7152,7 +7159,7 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
 
         const int valid_v = (valid_override >= 0) ? valid_override : T;
         std::vector<std::int32_t> h_len(B, L), h_val(B, valid_v), h_tbl(B, 0);
-        std::vector<std::int64_t> h_off(B, 0);
+        std::vector<std::int64_t> h_off(B, src_off);
         std::vector<std::int32_t> h_pos(static_cast<std::size_t>(T) * B);
         for (int b = 0; b < B; ++b) {
             for (int t = 0; t < T; ++t) { h_pos[static_cast<std::size_t>(b) * T + t] = L + t; }
@@ -7180,10 +7187,11 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
 
         std::vector<double> ref_out;
         if (cyclic) {
+            const DType v_dt = v_is_f16 ? DType::FP16 : DType::BF16;
             CyclicKvRingView ring{
                 .state           = StateImageBatchView{d_arena, toff, toff, fbytes * 2U, B},
                 .k_field         = StateFieldSlice{0, fbytes, rk.size() * 2U, DType::BF16, 1},
-                .v_field         = StateFieldSlice{fbytes, fbytes, rv.size() * 2U, DType::BF16, 1},
+                .v_field         = StateFieldSlice{fbytes, fbytes, rv.size() * 2U, v_dt, 1},
                 .layer_idx       = 0,
                 .capacity        = static_cast<std::uint32_t>(L),
                 .padded_capacity = static_cast<std::uint32_t>(L),
@@ -7201,10 +7209,11 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
                 std::span<const std::uint16_t>(hqk.data(), kv_per_b),
                 std::span<const std::uint16_t>(hqv.data(), kv_per_b), T, valid_v,
                 std::span<const std::int32_t>(h_pos.data(), static_cast<std::size_t>(T)), L,
-                static_cast<std::uint32_t>(L), CyclicWindowMode::Symmetric, rk, rv, false,
+                static_cast<std::uint32_t>(L), CyclicWindowMode::Symmetric, rk, rv, v_is_f16,
                 static_cast<std::uint32_t>(L), static_cast<std::uint32_t>(L), g, {}, ref_out,
                 nullptr);
         } else {
+            const DType v_dt = v_is_f16 ? DType::FP16 : DType::BF16;
             std::vector<std::int32_t> h_pt = {0, static_cast<std::int32_t>((pbytes * 2U) >> 8)};
             DeviceBuffer d_pt(dev.device_id(), h_pt.size() * 4U);
             h2d_sync(d_pt.data(), h_pt.data(), d_pt.size());
@@ -7219,7 +7228,7 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
             track.planes[0] = {0, pbytes, DType::BF16, context::KvQuantFormat::None,
                                static_cast<std::uint32_t>(D), static_cast<std::uint32_t>(g.kv_heads),
                                1, 1};
-            track.planes[1] = {pbytes, pbytes, DType::BF16, context::KvQuantFormat::None,
+            track.planes[1] = {pbytes, pbytes, v_dt, context::KvQuantFormat::None,
                                static_cast<std::uint32_t>(D), static_cast<std::uint32_t>(g.kv_heads),
                                1, 1};
             const std::size_t ws_b = context_query_attention_workspace_capacity_bytes(
@@ -7232,7 +7241,7 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
                 std::span<const std::uint16_t>(hq.data(), q_per_b),
                 std::span<const std::uint16_t>(hqk.data(), kv_per_b),
                 std::span<const std::uint16_t>(hqv.data(), kv_per_b), T, valid_v, log_k, log_v,
-                false, L, g, true, {}, ref_out);
+                v_is_f16, L, g, true, {}, ref_out);
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
 
@@ -7247,12 +7256,22 @@ TEST_CASE("v100 regression: context_swa handles 2-byte misaligned BF16 subspans 
         }
     };
 
-    run_misaligned(false, false, 4, 4, 1, -1);
-    run_misaligned(false, true, 8, 4, 40, -1);
-    run_misaligned(false, false, 4, 4, 1, 0);
-    run_misaligned(true, false, 4, 4, 1, -1);
-    run_misaligned(true, true, 4, 16, 40, -1);
-    run_misaligned(true, false, 4, 4, 1, 0);
+    run_misaligned(false, true, false, 0, false, 4, 4, 1, -1);
+    run_misaligned(false, true, true, 0, false, 8, 4, 40, -1);
+    run_misaligned(false, true, false, 0, false, 4, 4, 1, 0);
+    run_misaligned(true, true, false, 0, false, 4, 4, 1, -1);
+    run_misaligned(true, true, true, 0, false, 4, 16, 40, -1);
+    run_misaligned(true, true, false, 0, false, 4, 4, 1, 0);
+
+    run_misaligned(false, false, true, 0, false, 4, 4, 1, -1);
+    run_misaligned(false, false, true, 0, true, 8, 4, 40, -1);
+    run_misaligned(true, false, true, 0, false, 4, 4, 1, -1);
+    run_misaligned(true, false, true, 0, true, 4, 16, 40, -1);
+
+    run_misaligned(true, false, false, 2, false, 4, 4, 1, -1);
+    run_misaligned(true, false, false, 2, true, 4, 4, 1, -1);
+    run_misaligned(true, false, false, 2, false, 4, 16, 40, -1);
+    run_misaligned(true, false, false, 2, true, 4, 16, 40, -1);
 }
 
 TEST_CASE("v100 regression: prefill32 QSA indexer preserves mixed-scale BF16 ordering") {
@@ -7350,6 +7369,86 @@ TEST_CASE("v100 regression: prefill32 QSA indexer preserves mixed-scale BF16 ord
     run_case("q2m26_k32768", p26, 1.0F, 0.0F, 1.0F, 32768.0F, 1.0F, 1);
     run_case("q2m40_k1_ftz", p40, 1.0F, -1.0F, 0.0F, 1.0F, 0.0F, 1);
     run_case("q2m23_k2048_sym", 1.25F * p23, 1.0F, -2048.0F, 1.0F, 2048.0F, 0.9296875F, 1);
+
+    auto run_weighted_case = [&](const char* tag, float w0, float k0_val, float k1_val,
+                                 int expected_id) {
+        CAPTURE(tag);
+        const SparseBlockIndexerGeometry geom_w{.head_dim     = kD,
+                                                .index_heads  = kHI,
+                                                .block_tokens = kBlockToks,
+                                                .top_k        = 1,
+                                                .weighted     = true};
+        const std::size_t page_bytes = align256(static_cast<std::size_t>(kBpp) * kD * 2U);
+        DeviceBuffer arena(dev.device_id(), page_bytes);
+        std::vector<std::uint16_t> h_page(static_cast<std::size_t>(kBpp) * kD, 0U);
+        h_page[0 * kD + 0] = float_to_bf16_bits_rn(k0_val);
+        h_page[1 * kD + 0] = float_to_bf16_bits_rn(k1_val);
+        h2d_sync(arena.data(), h_page.data(), h_page.size() * 2U);
+
+        std::int32_t h_pt = 0;
+        DeviceBuffer d_pt(dev.device_id(), 4U);
+        h2d_sync(d_pt.data(), &h_pt, 4U);
+        PagedKvTrackView tr{};
+        tr.arena_base        = arena.span();
+        tr.page_table        = Tensor(d_pt.span(), DType::I32, {1, 1});
+        tr.block_tokens      = 64;
+        tr.max_pages_per_seq = 1;
+        tr.residency         = context::TrackResidency::DeviceResident;
+        tr.num_planes        = 1;
+        tr.planes[0] = PagedPlaneView{0, 0, DType::BF16, context::KvQuantFormat::None, kD, 1, 1, 1};
+
+        std::vector<std::uint16_t> h_q(static_cast<std::size_t>(kT) * kHI * kD, 0U);
+        std::vector<float> h_w(static_cast<std::size_t>(kT) * kHI, 0.0F);
+        for (int t = 0; t < kT; ++t) {
+            h_q[static_cast<std::size_t>(t) * kHI * kD + 0] = float_to_bf16_bits_rn(1.0F);
+            h_w[static_cast<std::size_t>(t) * kHI + 0]      = w0;
+        }
+        std::vector<std::int32_t> h_pos(kT, 2 * kBlockToks - 1);
+        std::int32_t h_trow = 0;
+
+        DeviceBuffer d_q(dev.device_id(), h_q.size() * 2U);
+        DeviceBuffer d_w(dev.device_id(), h_w.size() * 4U);
+        DeviceBuffer d_pos(dev.device_id(), h_pos.size() * 4U);
+        DeviceBuffer d_tr(dev.device_id(), 4U);
+        h2d_sync(d_q.data(), h_q.data(), d_q.size());
+        h2d_sync(d_w.data(), h_w.data(), d_w.size());
+        h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+        h2d_sync(d_tr.data(), &h_trow, 4U);
+
+        CanaryDeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(kT) * 4U);
+        CanaryDeviceBuffer d_cnt(dev.device_id(), static_cast<std::size_t>(kT) * 4U);
+        const std::size_t ws_b =
+            sparse_block_indexer_workspace_capacity_bytes(geom_w, 1, 1, kT, sms);
+        CanaryDeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+        test_poison::poison_u8_ff(d_ws.span(), stream);
+
+        SparseBlockSelection sel{Tensor(d_ids.span(), DType::I32, {1, kT, 1}),
+                                 Tensor(d_cnt.span(), DType::I32, {kT, 1})};
+        WorkspaceArena ws(d_ws.span());
+        sparse_block_indexer(Tensor(d_q.span(), DType::BF16, {kD, kHI, kT, 1}),
+                             Tensor(d_w.span(), DType::FP32, {kHI, kT, 1}), tr, 0,
+                             Tensor(d_pos.span(), DType::I32, {kT, 1}), Tensor{},
+                             Tensor(d_tr.span(), DType::I32, {1}), geom_w, ws, sel, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_ws.verify_guards());
+        CHECK(d_ids.verify_guards());
+        CHECK(d_cnt.verify_guards());
+
+        std::vector<std::int32_t> got_ids(kT), got_cnt(kT);
+        CUDA_CHECK(cudaMemcpy(got_ids.data(), d_ids.span().data, got_ids.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_cnt.data(), d_cnt.span().data, got_cnt.size() * 4U,
+                              cudaMemcpyDeviceToHost));
+        for (int t = 0; t < kT; ++t) {
+            REQUIRE(got_cnt[t] == 1);
+            CHECK(got_ids[t] == expected_id);
+        }
+    };
+
+    run_weighted_case("w_2p112", std::ldexp(1.0F, 112), 1.0F, 2.0F, 1);
+    run_weighted_case("w_neg_2p112", -std::ldexp(1.0F, 112), 2.0F, 1.0F, 1);
+    run_weighted_case("w_2m120", std::ldexp(1.0F, -120), 1.0F, 2.0F, 1);
+    run_weighted_case("w_2m140_subnormal", std::ldexp(1.0F, -140), 1.0F, 2.0F, 1);
 }
 
 TEST_CASE("v100 regression: context_kv_materialize matches unfused RoPE at pos=1000000 with theta=1e7") {
@@ -7670,5 +7769,150 @@ TEST_CASE("v100 regression: qsa_prepare M-RoPE preserves accuracy for extreme ph
         const auto cik_err = compare_bf16_vs_f64(got_cik, ref_cik);
         CHECK(cik_err.rel_l2 < 0.01);
         CHECK(cik_err.max_abs < 0.05);
+    }
+}
+
+TEST_CASE("v100 regression: context_kv_materialize handles extreme inv_freq=2^93 phase reduction") {
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    const int dev0    = dev.device_id();
+
+    constexpr int kH      = 256;
+    constexpr int kHkv    = 2;
+    constexpr int kD      = 128;
+    constexpr int kKvRows = kHkv * kD;
+    constexpr int kT      = 4;
+    constexpr int kCap    = 64;
+    constexpr int kPcap   = 64;
+    constexpr float kEps  = 1e-6F;
+
+    auto wk   = make_test_weight(dev, QType::BF16, kKvRows, kH, 0xF501ULL, 0.25F, true);
+    auto wv   = make_test_weight(dev, QType::BF16, kKvRows, kH, 0xF502ULL, 0.25F, false);
+    auto h_nw = make_host_bf16(kD, 0xF503ULL, 0.5F);
+    DeviceBuffer d_knorm(dev0, static_cast<std::size_t>(kD) * 2U);
+    h2d_sync(d_knorm.data(), h_nw.data(), d_knorm.size());
+    Tensor t_knorm(d_knorm.span(), DType::BF16, {kD});
+
+    auto h_ctx = make_host_bf16(static_cast<std::size_t>(kH) * kT, 0xF504ULL, 0.6F);
+    DeviceBuffer d_ctx(dev0, h_ctx.size() * 2U);
+    h2d_sync(d_ctx.data(), h_ctx.data(), d_ctx.size());
+
+    std::vector<float> h_inv_freq(kD / 2);
+    for (int p = 0; p < kD / 2; ++p) {
+        h_inv_freq[p] = static_cast<float>(std::pow(10000.0, -2.0 * p / kD));
+    }
+    h_inv_freq[0]  = std::ldexp(1.0F, 93);
+    h_inv_freq[1]  = -std::ldexp(1.0F, 93);
+    h_inv_freq[2]  = std::ldexp(1.0F, 120);
+    h_inv_freq[31] = std::ldexp(1.0F, 93);
+    DeviceBuffer d_inv_freq(dev0, h_inv_freq.size() * 4U);
+    h2d_sync(d_inv_freq.data(), h_inv_freq.data(), d_inv_freq.size());
+    Tensor t_inv_freq(d_inv_freq.span(), DType::FP32, {kD / 2});
+
+    std::vector<std::int32_t> h_cu{0, kT};
+    std::vector<std::int32_t> h_pos{1, 2, 7, 13};
+    DeviceBuffer d_cu(dev0, h_cu.size() * 4U);
+    DeviceBuffer d_pos(dev0, h_pos.size() * 4U);
+    h2d_sync(d_cu.data(), h_cu.data(), d_cu.size());
+    h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+
+    const auto k_rows = iota_rows(kKvRows);
+    std::vector<double> k_lin_ref;
+    reference_linear_f64(wk.host_view, h_ctx.data(), kT, nullptr, nullptr, k_rows, k_lin_ref);
+
+    std::vector<double> k_ref(static_cast<std::size_t>(kT) * kHkv * kD, 0.0);
+    for (int t = 0; t < kT; ++t) {
+        for (int h = 0; h < kHkv; ++h) {
+            const std::size_t base = (static_cast<std::size_t>(t) * kHkv + h) * kD;
+            double sum_sq          = 0.0;
+            for (int d = 0; d < kD; ++d) {
+                const double x = k_lin_ref[base + d];
+                sum_sq += x * x;
+            }
+            const double inv = 1.0 / std::sqrt(sum_sq / static_cast<double>(kD) + kEps);
+            std::array<double, kD> norm{};
+            for (int d = 0; d < kD; ++d) {
+                norm[d] = k_lin_ref[base + d] * inv * static_cast<double>(bf16_bits_to_float(h_nw[d]));
+            }
+            for (int p = 0; p < kD / 2; ++p) {
+                const double phase =
+                    static_cast<double>(h_pos[t]) * static_cast<double>(h_inv_freq[p]);
+                const double sn        = std::sin(phase);
+                const double cs        = std::cos(phase);
+                k_ref[base + p]        = norm[p] * cs - norm[p + kD / 2] * sn;
+                k_ref[base + p + kD / 2] = norm[p + kD / 2] * cs + norm[p] * sn;
+            }
+        }
+    }
+
+    const std::size_t plane_bytes = static_cast<std::size_t>(kD) * kPcap * kHkv * 2ULL;
+    const std::size_t layer_str   = align256(plane_bytes);
+    const std::size_t img_bytes   = layer_str * 2U;
+    std::int64_t h_off            = 0;
+    DeviceBuffer d_off(dev0, 8U);
+    h2d_sync(d_off.data(), &h_off, 8U);
+
+    CanaryDeviceBuffer arena_got(dev0, img_bytes);
+    StateImageBatchView state_got{arena_got.span(), Tensor(d_off.span(), DType::I64, {1}),
+                                  Tensor(d_off.span(), DType::I64, {1}), img_bytes, 1};
+    StateFieldSlice kf{0, layer_str, plane_bytes, DType::BF16, 1};
+    StateFieldSlice vf{layer_str, layer_str, plane_bytes, DType::BF16, 1};
+
+    RopeSpec rspec{};
+    rspec.layout     = RopeLayout::SplitHalf;
+    rspec.rotary_dim = kD;
+    rspec.inv_freq   = &t_inv_freq;
+
+    const KvMaterializeSpec mat_spec{
+        .hidden_size    = kH,
+        .head_dim       = kD,
+        .kv_heads       = kHkv,
+        .epsilon        = kEps,
+        .rope           = rspec,
+        .unit_offset    = false,
+        .store_v_as_f16 = false,
+    };
+
+    Tensor t_ctx(d_ctx.span(), DType::BF16, {kH, kT});
+    RaggedBatchView rb{Tensor(d_cu.span(), DType::I32, {2}), {},
+                       Tensor(d_pos.span(), DType::I32, {kT}), 1, kT, kT};
+    const KvMaterializeLayer ly{wk.weight, wv.weight, t_knorm, state_got, kf, vf, 0, kCap, kPcap};
+    const std::size_t ws_b = context_kv_materialize_workspace_capacity_bytes(mat_spec, kT, 1);
+    CanaryDeviceBuffer d_ws(dev0, std::max<std::size_t>(ws_b, 256U));
+
+    std::vector<std::uint8_t> h_got(arena_got.payload_bytes);
+    for (const bool use_ws : {true, false}) {
+        CAPTURE(use_ws);
+        memset_sync(arena_got.span().data, 0xA5, arena_got.payload_bytes);
+        WorkspaceArena ws = use_ws ? WorkspaceArena(d_ws.span()) : WorkspaceArena{};
+        context_kv_materialize(t_ctx, rb, std::span<const KvMaterializeLayer>(&ly, 1), mat_spec, ws,
+                               exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(arena_got.verify_guards());
+        if (use_ws) { CHECK(d_ws.verify_guards()); }
+
+        CUDA_CHECK(
+            cudaMemcpy(h_got.data(), arena_got.span().data, h_got.size(), cudaMemcpyDeviceToHost));
+        const auto* kg = reinterpret_cast<const std::uint16_t*>(h_got.data());
+        double err_sq = 0.0, ref_sq = 0.0, max_abs = 0.0;
+        for (int t = 0; t < kT; ++t) {
+            const int slot = h_pos[t] % kCap;
+            for (int h = 0; h < kHkv; ++h) {
+                const std::size_t dst_base = (static_cast<std::size_t>(h) * kPcap + slot) * kD;
+                const std::size_t ref_base = (static_cast<std::size_t>(t) * kHkv + h) * kD;
+                for (int d = 0; d < kD; ++d) {
+                    const double rv = k_ref[ref_base + d];
+                    const double gv = bf16_bits_to_float(kg[dst_base + d]);
+                    REQUIRE(std::isfinite(gv));
+                    const double diff = std::abs(gv - rv);
+                    max_abs           = std::max(max_abs, diff);
+                    err_sq += diff * diff;
+                    ref_sq += rv * rv;
+                }
+            }
+        }
+        CHECK(std::sqrt(err_sq / std::max(ref_sq, 1e-12)) < 0.01);
+        CHECK(max_abs < 0.03);
     }
 }

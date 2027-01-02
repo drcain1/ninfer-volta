@@ -12,6 +12,7 @@
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
+#include "shared/cuda/primitives/rope_trig.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda.h>
@@ -1128,17 +1129,13 @@ kvmat_publish_key(const KvMatLayerDev& ly, std::uint64_t rec_off, int pos, unsig
         const float n0 = sm_k[i0] * inv * load_nw(i0);
         const float n1 = sm_k[i1] * inv * load_nw(i1);
         if (in_rot) {
-            const double freq  = inv_freq
-                                     ? static_cast<double>(inv_freq[pair])
-                                     : exp(-log_theta *
-                                           (2.0 * static_cast<double>(pair) /
-                                            static_cast<double>(rotary_dim)));
-            const double angle = static_cast<double>(pos) * freq;
-            const double turns = nearbyint(angle * 0.15915494309189533577);
-            const float reduced = static_cast<float>(
-                fma(-turns, 2.449293598294706414e-16, fma(-turns, 6.283185307179586232, angle)));
-            float sn = 0.0F, cs = 1.0F;
-            __sincosf(reduced, &sn, &cs);
+            const double freq = inv_freq
+                                    ? static_cast<double>(inv_freq[pair])
+                                    : exp(-log_theta *
+                                          (2.0 * static_cast<double>(pair) /
+                                           static_cast<double>(rotary_dim)));
+            float sn, cs;
+            common::sincos_reduced_f64(static_cast<double>(pos) * freq, sn, cs);
             cs *= attn_scale;
             sn *= attn_scale;
             k_dst[i0] = __float2bfloat16_rn(n0 * cs - n1 * sn);
