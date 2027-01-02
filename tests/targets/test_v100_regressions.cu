@@ -1,14 +1,18 @@
 #include "cuda_bridge.h"
 #include "common/numeric/math.h"
+#include "common/testing/attention/reference.h"
 #include "common/testing/linear/reference.h"
 #include "common/testing/linear/weight_factory.h"
+#include "common/testing/prng.h"
 #include "common/testing/residual/reference.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
+#include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/qsa.h"
+#include "ninfer/ops/attention/sliding_window.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
@@ -4974,4 +4978,309 @@ TEST_CASE("v100 regression: target device properties publish sm_70 adaptive spec
     CHECK(defaults.max_adaptive_verify_tokens == 16U);
     CHECK(defaults.min_adaptive_draft_tokens == 2U);
     CHECK(defaults.promote_batch_draft_budget);
+}
+
+TEST_CASE("v100 regression: context_swa MPerWarp=1 handles all warp configs, causal G=3, and speculative V scale re-staging") {
+    auto& dev         = v100_dev();
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+
+    // 1. Extreme BF16 Q/K/V magnitudes + multi-tile zero -> 1e-20 (need_init) -> 1.0 -> 1e20 (need_grow)
+    //    across paged context_query_attention and cyclic_sliding_window_attention (split B=1 and unsplit B=40).
+    auto run_extreme_v = [&](bool cyclic, float q_mag, float k_mag,
+                             const std::array<float, 4>& tile_v_mags, float temp_v_mag,
+                             int T, int G, int B) {
+        const AttentionHeadGeometry g{128, G * 2, 2};
+        const int L = 128;
+        const int D = g.head_dim;
+        const std::size_t q_per_b  = static_cast<std::size_t>(D) * g.query_heads * T;
+        const std::size_t kv_per_b = static_cast<std::size_t>(D) * g.kv_heads * T;
+        const std::size_t q_el     = q_per_b * static_cast<std::size_t>(B);
+        const std::size_t kv_el    = kv_per_b * static_cast<std::size_t>(B);
+        std::vector<std::uint16_t> hq(q_el), hqk(kv_el), hqv(kv_el);
+        for (std::size_t i = 0; i < q_el; ++i) {
+            hq[i] = float_to_bf16_bits_rn(q_mag * ((i & 1U) ? 0.5F : 1.0F));
+        }
+        for (std::size_t i = 0; i < kv_el; ++i) {
+            hqk[i] = float_to_bf16_bits_rn(k_mag * ((i & 3U) ? 0.5F : 1.0F));
+            hqv[i] = float_to_bf16_bits_rn(temp_v_mag * ((i & 1U) ? -0.5F : 1.0F));
+        }
+
+        const std::uint32_t bt   = 64;
+        const std::uint32_t mp   = 2;
+        const std::size_t pel    = static_cast<std::size_t>(g.kv_heads) * bt * D;
+        const std::size_t pbytes = align256(pel * 2U);
+        const std::size_t fbytes = align256(static_cast<std::size_t>(g.kv_heads) * L * D * 2U);
+        std::vector<std::uint16_t> log_k(static_cast<std::size_t>(L) * g.kv_heads * D);
+        std::vector<std::uint16_t> log_v(static_cast<std::size_t>(L) * g.kv_heads * D);
+        std::vector<std::uint16_t> rk(static_cast<std::size_t>(g.kv_heads) * L * D);
+        std::vector<std::uint16_t> rv(static_cast<std::size_t>(g.kv_heads) * L * D);
+        std::vector<std::uint8_t> arena(cyclic ? (fbytes * 2U) : (mp * pbytes * 2U), 0U);
+
+        for (int pos = 0; pos < L; ++pos) {
+            const float vm = tile_v_mags[pos / 32];
+            for (int h = 0; h < g.kv_heads; ++h) {
+                for (int d = 0; d < D; ++d) {
+                    const std::uint16_t kb =
+                        float_to_bf16_bits_rn(k_mag * (((pos + d) & 3) == 0 ? 1.0F : 0.25F));
+                    const std::uint16_t vb =
+                        float_to_bf16_bits_rn(vm * (((pos + d) & 1) ? -0.5F : 1.0F));
+                    log_k[(static_cast<std::size_t>(pos) * g.kv_heads + h) * D + d] = kb;
+                    log_v[(static_cast<std::size_t>(pos) * g.kv_heads + h) * D + d] = vb;
+                    rk[(static_cast<std::size_t>(h) * L + pos) * D + d]             = kb;
+                    rv[(static_cast<std::size_t>(h) * L + pos) * D + d]             = vb;
+                    if (!cyclic) {
+                        const std::size_t lp  = static_cast<std::size_t>(pos) / bt;
+                        const std::size_t tip = static_cast<std::size_t>(pos) % bt;
+                        auto* kp = reinterpret_cast<std::uint16_t*>(arena.data() + lp * pbytes * 2U);
+                        auto* vp =
+                            reinterpret_cast<std::uint16_t*>(arena.data() + lp * pbytes * 2U + pbytes);
+                        kp[(static_cast<std::size_t>(h) * bt + tip) * D + d] = kb;
+                        vp[(static_cast<std::size_t>(h) * bt + tip) * D + d] = vb;
+                    }
+                }
+            }
+        }
+        if (cyclic) {
+            std::memcpy(arena.data(), rk.data(), rk.size() * 2U);
+            std::memcpy(arena.data() + fbytes, rv.data(), rv.size() * 2U);
+        }
+
+        DeviceBuffer d_arena(dev.device_id(), arena.size());
+        h2d_sync(d_arena.data(), arena.data(), arena.size());
+        DeviceBuffer dq(dev.device_id(), q_el * 2U), dqk(dev.device_id(), kv_el * 2U),
+            dqv(dev.device_id(), kv_el * 2U);
+        h2d_sync(dq.data(), hq.data(), dq.size());
+        h2d_sync(dqk.data(), hqk.data(), dqk.size());
+        h2d_sync(dqv.data(), hqv.data(), dqv.size());
+        CanaryDeviceBuffer d_out(dev.device_id(), q_el * 2U);
+        test_poison::poison_bf16_qnan(d_out.span(), stream);
+
+        std::vector<std::int32_t> h_len(B, L), h_val(B, T), h_tbl(B, 0);
+        std::vector<std::int64_t> h_off(B, 0);
+        std::vector<std::int32_t> h_pos(static_cast<std::size_t>(T) * B);
+        for (int b = 0; b < B; ++b) {
+            for (int t = 0; t < T; ++t) { h_pos[static_cast<std::size_t>(b) * T + t] = L + t; }
+        }
+        DeviceBuffer d_len(dev.device_id(), static_cast<std::size_t>(B) * 4U),
+            d_val(dev.device_id(), static_cast<std::size_t>(B) * 4U),
+            d_tbl(dev.device_id(), static_cast<std::size_t>(B) * 4U),
+            d_off(dev.device_id(), static_cast<std::size_t>(B) * 8U),
+            d_pos(dev.device_id(), h_pos.size() * 4U);
+        h2d_sync(d_len.data(), h_len.data(), d_len.size());
+        h2d_sync(d_val.data(), h_val.data(), d_val.size());
+        h2d_sync(d_tbl.data(), h_tbl.data(), d_tbl.size());
+        h2d_sync(d_off.data(), h_off.data(), d_off.size());
+        h2d_sync(d_pos.data(), h_pos.data(), d_pos.size());
+
+        Tensor tq(dq.span(), DType::BF16, {D, g.query_heads, T, B});
+        Tensor tqk(dqk.span(), DType::BF16, {D, g.kv_heads, T, B});
+        Tensor tqv(dqv.span(), DType::BF16, {D, g.kv_heads, T, B});
+        Tensor tout(d_out.span(), DType::BF16, {D, g.query_heads, T, B});
+        Tensor tlen(d_len.span(), DType::I32, {B});
+        Tensor tval(d_val.span(), DType::I32, {B});
+        Tensor ttbl(d_tbl.span(), DType::I32, {B});
+        Tensor toff(d_off.span(), DType::I64, {B});
+        Tensor tpos(d_pos.span(), DType::I32, {T, B});
+
+        std::vector<double> ref_out;
+        if (cyclic) {
+            CyclicKvRingView ring{
+                .state           = StateImageBatchView{d_arena.span(), toff, toff, fbytes * 2U, B},
+                .k_field         = StateFieldSlice{0, fbytes, rk.size() * 2U, DType::BF16, 1},
+                .v_field         = StateFieldSlice{fbytes, fbytes, rv.size() * 2U, DType::BF16, 1},
+                .layer_idx       = 0,
+                .capacity        = static_cast<std::uint32_t>(L),
+                .padded_capacity = static_cast<std::uint32_t>(L),
+            };
+            const std::size_t ws_b = cyclic_sliding_window_attention_workspace_capacity_bytes(
+                g, static_cast<std::uint32_t>(L), CyclicWindowMode::Symmetric, B, T, T,
+                dev.multiprocessor_count());
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+            WorkspaceArena ws(d_ws.span());
+            cyclic_sliding_window_attention(
+                tq, tqk, tqv, CyclicWindowAnchor::from_positions(tpos), tval, g,
+                static_cast<std::uint32_t>(L), CyclicWindowMode::Symmetric, ring, ws, tout, exec);
+            reference_cyclic_swa_sequence_f64(
+                std::span<const std::uint16_t>(hq.data(), q_per_b),
+                std::span<const std::uint16_t>(hqk.data(), kv_per_b),
+                std::span<const std::uint16_t>(hqv.data(), kv_per_b), T, T,
+                std::span<const std::int32_t>(h_pos.data(), static_cast<std::size_t>(T)), L,
+                static_cast<std::uint32_t>(L), CyclicWindowMode::Symmetric, rk, rv, false,
+                static_cast<std::uint32_t>(L), static_cast<std::uint32_t>(L), g, {}, ref_out,
+                nullptr);
+        } else {
+            std::vector<std::int32_t> h_pt = {0, static_cast<std::int32_t>((pbytes * 2U) >> 8)};
+            DeviceBuffer d_pt(dev.device_id(), h_pt.size() * 4U);
+            h2d_sync(d_pt.data(), h_pt.data(), d_pt.size());
+            PagedKvTrackView track{};
+            track.arena_base        = d_arena.span();
+            track.page_table        = Tensor(d_pt.span(), DType::I32, {static_cast<int>(mp), 1});
+            track.residency         = context::TrackResidency::DeviceResident;
+            track.block_tokens      = bt;
+            track.max_pages_per_seq = mp;
+            track.record_bytes      = pbytes * 2U;
+            track.num_planes        = 2;
+            track.planes[0] = {0, pbytes, DType::BF16, context::KvQuantFormat::None,
+                               static_cast<std::uint32_t>(D), static_cast<std::uint32_t>(g.kv_heads),
+                               1, 1};
+            track.planes[1] = {pbytes, pbytes, DType::BF16, context::KvQuantFormat::None,
+                               static_cast<std::uint32_t>(D), static_cast<std::uint32_t>(g.kv_heads),
+                               1, 1};
+            const std::size_t ws_b = context_query_attention_workspace_capacity_bytes(
+                g, B, T, T, dev.multiprocessor_count());
+            DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+            WorkspaceArena ws(d_ws.span());
+            context_query_attention(tq, tqk, tqv, tlen, tval, ttbl, g, track, 0, ws, tout, exec, {},
+                                    false);
+            reference_context_query_sequence_f64(
+                std::span<const std::uint16_t>(hq.data(), q_per_b),
+                std::span<const std::uint16_t>(hqk.data(), kv_per_b),
+                std::span<const std::uint16_t>(hqv.data(), kv_per_b), T, T, log_k, log_v, false, L,
+                g, false, {}, ref_out);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> got(q_per_b);
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, q_per_b * 2U, cudaMemcpyDeviceToHost));
+        const auto err = compare_bf16_vs_f64(got, ref_out);
+        CHECK(err.rel_l2 < 2e-2);
+    };
+
+    for (const bool cyclic : {false, true}) {
+        CAPTURE(cyclic);
+        // Tiny-only V=1e-20 with Q=1e-20, K=1e20 -> tests half-warp Pow2Scale + need_init re-stage.
+        run_extreme_v(cyclic, 1.0e-20F, 1.0e20F, {0.0F, 1.0e-20F, 1.0e-20F, 1.0e-20F}, 1.0e-20F, 4, 8, 1);
+        run_extreme_v(cyclic, 1.0e-20F, 1.0e20F, {0.0F, 1.0e-20F, 1.0e-20F, 1.0e-20F}, 1.0e-20F, 4, 8, 40);
+        // Huge-only V=1e20 with Q=1e20, K=1e-20 -> tests half-warp Pow2Scale + need_grow re-stage.
+        run_extreme_v(cyclic, 1.0e20F, 1.0e-20F, {1.0e20F, 1.0e20F, 1.0e20F, 1.0e20F}, 1.0e20F, 6, 8, 1);
+        // Escalating V magnitudes across 4 tiles in one CTA: 0 -> 1e-20 -> 1.0 -> 1e20 (multi-rescaling acc).
+        run_extreme_v(cyclic, 0.5F, 0.5F, {0.0F, 1.0e-20F, 1.0F, 1.0e20F}, 1.0e20F, 2, 8, 40);
+    }
+
+    // 2. All 4 MPerWarp=1 warp counts (W=2,4,6,8) on G=8 (T=2,4,6,8) + PagedFullCausal on G=3 (T=6)
+    //    with uneven context length L=77 (tail vcnt=13) and poisoned tail pages.
+    struct ShapeCase {
+        int G, T;
+        bool causal, v_f16;
+    };
+    const std::array<ShapeCase, 6> cases{{
+        {8, 2, false, false},
+        {8, 4, false, true},
+        {8, 6, false, false},
+        {8, 8, true, true},
+        {3, 6, true, false},
+        {3, 6, true, true},
+    }};
+    for (const auto& sc : cases) {
+        CAPTURE(sc.G);
+        CAPTURE(sc.T);
+        CAPTURE(sc.causal);
+        CAPTURE(sc.v_f16);
+        const AttentionHeadGeometry g{128, sc.G * 2, 2};
+        const int L = 77;
+        const int D = g.head_dim;
+        const std::uint32_t bt   = 64;
+        const std::uint32_t mp   = 2;
+        const std::size_t q_el   = static_cast<std::size_t>(D) * g.query_heads * sc.T;
+        const std::size_t kv_el  = static_cast<std::size_t>(D) * g.kv_heads * sc.T;
+        const std::size_t pel    = static_cast<std::size_t>(g.kv_heads) * bt * D;
+        const std::size_t pbytes = align256(pel * 2U);
+
+        std::vector<std::uint16_t> hq(q_el), hqk(kv_el), hqv(kv_el);
+        for (std::size_t i = 0; i < q_el; ++i)
+            hq[i] = float_to_bf16_bits_rn(uniform_f32(i, 9101ULL + sc.T, -0.7F, 0.7F));
+        for (std::size_t i = 0; i < kv_el; ++i) {
+            hqk[i] = float_to_bf16_bits_rn(uniform_f32(i, 9201ULL + sc.T, -0.7F, 0.7F));
+            hqv[i] = float_to_bf16_bits_rn(uniform_f32(i, 9301ULL + sc.T, -0.7F, 0.7F));
+        }
+
+        std::vector<std::uint8_t> arena(mp * pbytes * 2U, test_poison::kU8AllOnes);
+        std::vector<std::uint16_t> log_k(static_cast<std::size_t>(L) * g.kv_heads * D);
+        std::vector<std::uint16_t> log_v(static_cast<std::size_t>(L) * g.kv_heads * D);
+        for (int pos = 0; pos < L; ++pos) {
+            const std::size_t lp  = static_cast<std::size_t>(pos) / bt;
+            const std::size_t tip = static_cast<std::size_t>(pos) % bt;
+            auto* kp = reinterpret_cast<std::uint16_t*>(arena.data() + lp * pbytes * 2U);
+            auto* vp = reinterpret_cast<std::uint16_t*>(arena.data() + lp * pbytes * 2U + pbytes);
+            for (int h = 0; h < g.kv_heads; ++h) {
+                for (int d = 0; d < D; ++d) {
+                    const std::uint64_t id =
+                        (static_cast<std::uint64_t>(pos) * g.kv_heads + h) * D + d;
+                    const std::uint16_t kb =
+                        float_to_bf16_bits_rn(uniform_f32(id, 9401ULL + sc.G, -0.6F, 0.6F));
+                    const float vf = uniform_f32(id, 9501ULL + sc.G, -0.6F, 0.6F);
+                    const std::uint16_t vb =
+                        sc.v_f16 ? float_to_fp16_bits_rn(vf) : float_to_bf16_bits_rn(vf);
+                    log_k[id] = kb;
+                    log_v[id] = vb;
+                    kp[(static_cast<std::size_t>(h) * bt + tip) * D + d] = kb;
+                    vp[(static_cast<std::size_t>(h) * bt + tip) * D + d] = vb;
+                }
+            }
+        }
+
+        DeviceBuffer d_arena(dev.device_id(), arena.size());
+        h2d_sync(d_arena.data(), arena.data(), arena.size());
+        std::vector<std::int32_t> h_pt = {0, static_cast<std::int32_t>((pbytes * 2U) >> 8)};
+        DeviceBuffer d_pt(dev.device_id(), h_pt.size() * 4U);
+        h2d_sync(d_pt.data(), h_pt.data(), d_pt.size());
+        DeviceBuffer dq(dev.device_id(), q_el * 2U), dqk(dev.device_id(), kv_el * 2U),
+            dqv(dev.device_id(), kv_el * 2U);
+        h2d_sync(dq.data(), hq.data(), dq.size());
+        h2d_sync(dqk.data(), hqk.data(), dqk.size());
+        h2d_sync(dqv.data(), hqv.data(), dqv.size());
+        CanaryDeviceBuffer d_out(dev.device_id(), q_el * 2U);
+        test_poison::poison_bf16_qnan(d_out.span(), stream);
+
+        std::int32_t h_len = L, h_val = sc.T - 1, h_tbl = 0;
+        DeviceBuffer d_len(dev.device_id(), 4U), d_val(dev.device_id(), 4U),
+            d_tbl(dev.device_id(), 4U);
+        h2d_sync(d_len.data(), &h_len, 4U);
+        h2d_sync(d_val.data(), &h_val, 4U);
+        h2d_sync(d_tbl.data(), &h_tbl, 4U);
+
+        PagedKvTrackView track{};
+        track.arena_base        = d_arena.span();
+        track.page_table        = Tensor(d_pt.span(), DType::I32, {static_cast<int>(mp), 1});
+        track.residency         = context::TrackResidency::DeviceResident;
+        track.block_tokens      = bt;
+        track.max_pages_per_seq = mp;
+        track.record_bytes      = pbytes * 2U;
+        track.num_planes        = 2;
+        track.planes[0] = {0, pbytes, DType::BF16, context::KvQuantFormat::None,
+                           static_cast<std::uint32_t>(D), static_cast<std::uint32_t>(g.kv_heads), 1,
+                           1};
+        track.planes[1] = {pbytes, pbytes, sc.v_f16 ? DType::FP16 : DType::BF16,
+                           context::KvQuantFormat::None, static_cast<std::uint32_t>(D),
+                           static_cast<std::uint32_t>(g.kv_heads), 1, 1};
+
+        const std::size_t ws_b = context_query_attention_workspace_capacity_bytes(
+            g, 1, sc.T, sc.T, dev.multiprocessor_count());
+        DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_b, 256U));
+        WorkspaceArena ws(d_ws.span());
+
+        Tensor tq(dq.span(), DType::BF16, {D, g.query_heads, sc.T, 1});
+        Tensor tqk(dqk.span(), DType::BF16, {D, g.kv_heads, sc.T, 1});
+        Tensor tqv(dqv.span(), DType::BF16, {D, g.kv_heads, sc.T, 1});
+        Tensor tout(d_out.span(), DType::BF16, {D, g.query_heads, sc.T, 1});
+        Tensor tlen(d_len.span(), DType::I32, {1});
+        Tensor tval(d_val.span(), DType::I32, {1});
+        Tensor ttbl(d_tbl.span(), DType::I32, {1});
+
+        context_query_attention(tq, tqk, tqv, tlen, tval, ttbl, g, track, 0, ws, tout, exec, {},
+                                sc.causal);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> got(q_el);
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.span().data, q_el * 2U, cudaMemcpyDeviceToHost));
+        std::vector<double> ref_out;
+        reference_context_query_sequence_f64(hq, hqk, hqv, sc.T, h_val, log_k, log_v, sc.v_f16, L,
+                                             g, sc.causal, {}, ref_out);
+        const auto err = compare_bf16_vs_f64(got, ref_out);
+        CHECK(err.max_abs < 8e-3);
+        CHECK(err.rel_l2 < 4e-3);
+    }
 }
